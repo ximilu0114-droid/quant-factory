@@ -1,0 +1,59 @@
+[project]
+name = "quant-factory"
+version = "0.1.0"
+description = "AI-first quantitative strategy factory: given a stock pool, generate strategies, backtest with strict overfitting control, and run paper trading."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Mavis" },
+]
+dependencies = [
+    "pyqlib>=0.9.7",
+    "tushare>=1.4.0",
+    "pandas>=2.0",
+    "numpy>=2.0",
+    "scipy>=1.10",
+    "pyarrow>=15.0",
+    "python-dotenv>=1.0",
+    "PyYAML>=6.0",
+    "optuna>=3.5",
+    "scikit-learn>=1.4",
+    "lightgbm>=4.0",
+    "plotly>=5.18",
+    "matplotlib>=3.8",
+    "loguru>=0.7",
+    "rich>=13.0",
+    "tqdm>=4.65",
+]
+
+[project.optional-dependencies]
+dev = [
+    "jupyter>=1.0",
+    "pytest>=8.0",
+    "black>=24.0",
+    "ruff>=0.4",
+]
+llm = [
+    "openai>=1.30",
+    "anthropic>=0.25",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.black]
+line-length = 100
+target-version = ["py311"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"

@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 虚拟环境
+venv/
+env/
+.env
+
+# 数据（不提交）
+data/raw/
+data/qlib/
+data/universe/
+*.parquet
+*.bin
+*.pkl
+
+# 报告（不提交）
+reports/
+
+# 密钥
+.env
+*.pem
+*.key
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 日志
+logs/
+*.log

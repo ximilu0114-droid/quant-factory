@@ -1,0 +1,41 @@
+# QuantFactory 核心依赖
+# Python 3.11 / conda 环境: quant_factory
+#
+# 安装：pip install -r requirements.txt
+
+# === 核心数据/回测 ===
+pyqlib>=0.9.7
+tushare>=1.4.0
+pandas>=2.0
+numpy>=2.0
+scipy>=1.10
+pyarrow>=15.0
+
+# === 配置 / IO ===
+python-dotenv>=1.0
+PyYAML>=6.0
+
+# === 优化 / ML ===
+optuna>=3.5
+scikit-learn>=1.4
+lightgbm>=4.0
+
+# === 可视化 / 报告 ===
+plotly>=5.18
+matplotlib>=3.8
+kaleido>=0.2  # plotly 静态导出
+
+# === 工具 ===
+loguru>=0.7
+rich>=13.0
+tqdm>=4.65
+
+# === 测试 / 开发 ===
+jupyter>=1.0
+pytest>=8.0
+black>=24.0
+ruff>=0.4
+
+# === AI 客户端 (P3 用) ===
+openai>=1.30
+anthropic>=0.25
