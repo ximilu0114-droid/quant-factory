@@ -47,21 +47,31 @@ ls -la  # 目录结构对得上 ARCHITECTURE.md
 
 ### P0.2 Tushare 日线拉数 + Parquet 缓存
 **交付**：
-- `src/data_layer/tushare_fetcher.py`：封装 Tushare Pro API
-- 支持日线（日线行情 + 复权因子）、股票列表、交易日历
-- 拉数 → 存为 `data/raw/<table>/<date>.parquet`
-- 增量拉取（按最后日期判断）
-- 失败重试 + 限流处理
+- `src/utils/tushare_client.py`：Tushare Pro 单例 + .env 加载
+- `src/data_layer/tushare_fetcher.py`：封装拉数逻辑
+  - 日线（行情 + 复权因子）
+  - 股票基础信息
+  - 交易日历
+  - 增量拉取 + 限流处理 + 失败重试
+- `cli/data.py`：CLI 入口（pull / check / list-universe）
+- `data/universe/stock_pool.csv`：10 只多行业股票池
+  - 范围：2023-01-01 ~ 2025-12-31
 
 **验证**：
 ```bash
-python -m cli.data pull --table daily --start 2024-01-01 --end 2024-12-31
+python -m cli.data list-universe
+# 应输出 10 只股票清单
+python -m cli.data pull --table daily --start 2023-01-01 --end 2025-12-31
 ls data/raw/daily/  # 应有 parquet 文件
 python -m cli.data check --table daily
-# 输出：总行数、股票数、起止日期、空值比例
+# 输出：每只股票行数、起止日期、空值比例
 ```
 
-**通过门槛**：能拉到 2024 一整年的日线，至少 4000 只股票，零空值。
+**通过门槛**：
+- 10 只股票 3 年日线全部拉取成功
+- 每只股票 ≥ 700 交易日（3 年 × 244 ≈ 732）
+- 关键字段（open/high/low/close/volume/amount）零空值
+- 复权因子完整
 
 ---
 
