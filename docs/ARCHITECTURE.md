@@ -385,3 +385,28 @@ quant_factory/                            # 项目根
 4. **然后再上 AI 生成层**
 
 **预计 1 周内可以给你看第一个完整报告（基于手写 baseline 策略）。**
+
+---
+
+## 附录 A：技术栈实际版本（P0.1 落地后）
+
+| 组件 | 实际版本 | 备注 |
+|------|----------|------|
+| Python | 3.11.15 | conda 环境 `quant_factory` |
+| Qlib | pyqlib 0.9.7 | **PyPI 包名是 `pyqlib`，模块名仍是 `qlib`**。注意区别于同名小库 `qlib 0.0.2.dev20`（已废弃） |
+| Tushare | 1.4.29 | |
+| pandas | 3.0.5 | 跨大版本，注意与 Qlib 的兼容性 |
+| numpy | 2.4.6 | 较新 |
+| optuna | 4.9.0 | 参数寻优 |
+| plotly | 6.9.0 | 图表 |
+
+### Qlib 0.9.7 API 路径变化（与官方旧文档对比）
+
+| 旧版路径 | 0.9.7 新路径 |
+|----------|--------------|
+| `qlib.contrib.strategy.strategy.TopkDropoutStrategy` | `qlib.contrib.strategy.signal_strategy.TopkDropoutStrategy` |
+| `qlib.contrib.evaluate.backtest` | `qlib.backtest.backtest` / `qlib.backtest.backtest_loop` |
+| `qlib.contrib.evaluate.analysis` | `qlib.contrib.evaluate_portfolio`（工具函数） |
+| 老的 `R` 实验管理 | `qlib.workflow.R`（保留） |
+
+代码中遇到老路径找不到时，按上表替换。
