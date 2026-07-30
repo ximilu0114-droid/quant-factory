@@ -151,6 +151,28 @@ def cmd_run(args):
         import json
         with open(out_dir / "summary.json", "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
+
+        # 生成 HTML 报告
+        if args.html:
+            from src.evaluation.metrics import compute_metrics
+            from src.evaluation.reports.html_report import render_html_report, save_report
+
+            metrics = compute_metrics(
+                nav=result.daily["nav"],
+                trades=result.trades,
+            )
+            html = render_html_report(
+                nav=result.daily["nav"],
+                trades=result.trades,
+                holdings=result.holdings,
+                metrics=metrics,
+                strategy_name=args.strategy,
+                start_date=result.start_date,
+                end_date=result.end_date,
+            )
+            html_path = save_report(html, out_dir / "report.html")
+            print(f"📊 HTML 报告: {html_path}")
+
         print(f"\n📁 报告已保存到: {out_dir}")
 
 
@@ -169,6 +191,7 @@ def main():
     p_run.add_argument("--slippage", type=float, default=0.001, help="滑点（默认 0.1%）")
     p_run.add_argument("--volume-cap", type=float, default=0.10, help="成交量参与率上限")
     p_run.add_argument("--save", action="store_true", help="保存到 reports/")
+    p_run.add_argument("--html", action="store_true", help="生成 HTML 报告（聚宽风格）")
     p_run.set_defaults(func=cmd_run)
 
     args = parser.parse_args()
