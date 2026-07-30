@@ -75,19 +75,11 @@ python -m cli.data check --table daily
 
 ---
 
-### P0.3 财务/基本面数据（按 P0.2 同样模式）
-**交付**：
-- `src/data_layer/fundamentals.py`：拉取财务数据（利润表/资产负债表/现金流量表 + 关键指标）
-- 存 `data/raw/fundamentals/`
+### P0.3 财务/基本面数据 ~~（用户已选择跳过 P0.3）~~
 
-**验证**：
-```bash
-python -m cli.data pull --table fundamentals --year 2024
-python -m cli.data check --table fundamentals
-# 输出：覆盖股票数、关键字段缺失率
-```
+**状态**：⏸️ 跳过。用户选择 P0.3 财务数据延后处理，先做价量策略。基本面的 PE/PB 已经在 P0.2 的 `daily_basic` 里拉到了，足够支撑当前阶段。
 
-**通过门槛**：关键字段（ROE、营收增速、PE、PB）缺失率 < 5%。
+**后续**：如果后续策略需要 ROE/营收增速等，需要再回来补这步。
 
 ---
 

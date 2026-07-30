@@ -35,6 +35,7 @@ from src.data_layer.tushare_fetcher import (  # noqa: E402
     fetch_daily_basic,
     check_daily,
 )
+from src.data_layer.qlib_converter import convert as qlib_convert  # noqa: E402
 
 
 def _setup_logger():
@@ -102,6 +103,17 @@ def cmd_status(args):
             print(f"  {d.name}/  {len(files)} 文件, {total_size/1024:.1f} KB")
 
 
+def cmd_convert(args):
+    """把 Parquet 转 Qlib bin 格式。"""
+    ensure_dirs()
+    pool = _resolve_pool(args) if args.pool else None
+    fields = None
+    if args.fields:
+        fields = [f.strip() for f in args.fields.split(",") if f.strip()]
+    report = qlib_convert(pool=pool, fields=fields, clean=args.clean)
+    print(pformat(report, sort_dicts=False, width=120))
+
+
 def main():
     _setup_logger()
     parser = argparse.ArgumentParser(description="QuantFactory 数据层 CLI")
@@ -123,6 +135,12 @@ def main():
     p_check.set_defaults(func=cmd_check)
 
     sub.add_parser("status", help="快速状态总览").set_defaults(func=cmd_status)
+
+    p_conv = sub.add_parser("convert", help="Parquet → Qlib bin")
+    p_conv.add_argument("--pool", default=None, help="股票池 CSV 路径（None=用全部）")
+    p_conv.add_argument("--fields", default=None, help="逗号分隔字段列表，None=默认")
+    p_conv.add_argument("--clean", action="store_true", help="清空 target_dir 再转换")
+    p_conv.set_defaults(func=cmd_convert)
 
     args = parser.parse_args()
     args.func(args)
