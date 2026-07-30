@@ -1,0 +1,7 @@
+[
+  {"request": "动量策略：买入过去 20 日涨幅最大的 5 只", "form": "func"},
+  {"request": "反转策略：买入过去 5 日跌幅最大的 3 只", "form": "expr"},
+  {"request": "均线策略：买入短期均线上穿长期均线的股票", "form": "class"},
+  {"request": "低估值策略：买入 PE 和 PB 都低的 5 只", "form": "func"},
+  {"request": "波动率策略：买入近期波动率最低的 5 只", "form": "expr"}
+]
