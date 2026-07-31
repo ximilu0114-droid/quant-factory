@@ -53,9 +53,62 @@ def _load_daily_basic() -> pd.DataFrame:
     return df
 
 
-def _build_calendar(daily: pd.DataFrame) -> list[str]:
-    """从所有交易日构建排序去重的日历（YYYY-MM-DD 字符串）。"""
-    cal = pd.DatetimeIndex(sorted(daily["trade_date"].unique()))
+def _build_calendar(
+    daily: pd.DataFrame,
+    *,
+    allow_daily_fallback: bool = False,
+) -> list[str]:
+    """用官方开市日构建日历，保留股票池全体停牌的交易日。"""
+    daily_dates = pd.DatetimeIndex(
+        pd.to_datetime(daily["trade_date"], errors="coerce").dropna().unique()
+    ).normalize().sort_values()
+    if daily_dates.empty:
+        raise ValueError("daily 没有有效 trade_date")
+
+    calendar_path = RAW_DIR / "trade_cal" / "all.parquet"
+    if calendar_path.exists():
+        frame = pd.read_parquet(calendar_path)
+        date_column = next(
+            (
+                name
+                for name in ("cal_date", "trade_date", "date")
+                if name in frame.columns
+            ),
+            None,
+        )
+        if date_column is None:
+            raise ValueError(f"{calendar_path} 缺少日期列")
+        if "is_open" in frame.columns:
+            is_open = pd.to_numeric(frame["is_open"], errors="coerce").fillna(0)
+            frame = frame[is_open.eq(1)]
+        parsed = pd.to_datetime(
+            frame[date_column].astype(str),
+            format="%Y%m%d",
+            errors="coerce",
+        )
+        official = pd.DatetimeIndex(parsed.dropna()).normalize().unique().sort_values()
+        if official.empty:
+            raise ValueError("trade_cal 没有有效开市日")
+        # 使用缓存中的完整官方区间，不按窄股票池 daily 的首尾裁切；否则池内
+        # 全体在区间首尾停牌/退市时，那些交易日仍会被静默删除。
+        cal = official
+        missing_daily_dates = daily_dates.difference(official)
+        if not missing_daily_dates.empty:
+            preview = ", ".join(
+                day.strftime("%Y-%m-%d") for day in missing_daily_dates[:5]
+            )
+            raise ValueError(f"daily 含 trade_cal 未标为开市的日期: {preview}")
+    elif allow_daily_fallback:
+        logger.warning(
+            "缺少官方 trade_cal，显式降级为 daily 日期并集；"
+            "股票池全体停牌日可能丢失"
+        )
+        cal = daily_dates
+    else:
+        raise FileNotFoundError(
+            f"未找到 {calendar_path}；先拉取 trade_cal，"
+            "或显式启用 allow_daily_fallback（低置信度）"
+        )
     return [d.strftime("%Y-%m-%d") for d in cal]
 
 
@@ -139,6 +192,62 @@ def _write_calendar(calendar: list[str], provider_uri: Path) -> None:
     (cal_dir / "day.txt").write_text("\n".join(calendar) + "\n", encoding="utf-8")
 
 
+def _resolve_calendar_update(
+    calendar: list[str],
+    provider_uri: Path,
+) -> list[str]:
+    """保证增量转换不改变既有 bin 的日期索引。"""
+    path = provider_uri / "calendars" / "day.txt"
+    features_dir = provider_uri / "features"
+    if not path.exists():
+        if features_dir.exists() and any(features_dir.iterdir()):
+            raise RuntimeError("目标目录有 feature bin 但缺少 calendar；请使用 clean 全量重建")
+        return calendar
+
+    existing = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not existing:
+        raise RuntimeError("既有 calendar 为空；请使用 clean 全量重建")
+    if existing == calendar:
+        return existing
+
+    existing_index = pd.DatetimeIndex(pd.to_datetime(existing, errors="raise"))
+    new_index = pd.DatetimeIndex(pd.to_datetime(calendar, errors="raise"))
+    # 新转换只是既有日期范围的子集时，沿用完整旧日历。
+    if new_index.difference(existing_index).empty:
+        return existing
+
+    extra_dates = new_index.difference(existing_index)
+    # 只允许在尾部追加；向前扩历或在中间补日会改变旧 bin 的 start index/位置。
+    if (extra_dates > existing_index.max()).all():
+        merged = existing_index.union(extra_dates).sort_values()
+        return [day.strftime("%Y-%m-%d") for day in merged]
+    raise RuntimeError(
+        "新交易日历会向前扩展或在既有区间插入日期，旧 feature bin 将错位；"
+        "请使用 clean 全量重建"
+    )
+
+
+def _load_existing_instruments(
+    provider_uri: Path,
+) -> dict[str, tuple[str, str]]:
+    path = provider_uri / "instruments" / "all.txt"
+    if not path.exists():
+        return {}
+    instruments: dict[str, tuple[str, str]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise RuntimeError(f"无法解析既有 instruments 行: {line!r}")
+        instruments[parts[0]] = (parts[1], parts[2])
+    return instruments
+
+
 def _write_instruments(
     instruments: dict[str, tuple[str, str]],
     provider_uri: Path,
@@ -157,14 +266,16 @@ def convert(
     fields: list[str] | None = None,
     target_dir: Path | None = None,
     clean: bool = False,
+    allow_calendar_fallback: bool = False,
 ) -> dict:
     """把 Parquet 数据转成 Qlib bin 格式。
 
     Args:
         pool: 限制股票池，None = 用所有 daily 里有的股票
-        fields: 要写入的字段列表，None = 默认 [open, high, low, close, volume, amount, adj_factor]
+        fields: 要写入的字段列表，None = 默认行情字段 + factor/adj_factor
         target_dir: 输出目录，None = data/qlib
         clean: True = 先清空 target_dir
+        allow_calendar_fallback: 缺少官方日历时显式使用 daily 日期并集
 
     Returns:
         转换报告 dict
@@ -182,9 +293,20 @@ def convert(
         if daily.empty:
             raise ValueError(f"pool 在 daily 中无数据: {pool}")
 
-    calendar = _build_calendar(daily)
-    instruments = _build_instruments(daily)
-    logger.info(f"交易日历: {len(calendar)} 天, 股票: {len(instruments)}")
+    calendar = _build_calendar(
+        daily,
+        allow_daily_fallback=allow_calendar_fallback,
+    )
+    calendar = _resolve_calendar_update(calendar, target_dir)
+    converted_instruments = _build_instruments(daily)
+    instruments = {
+        **_load_existing_instruments(target_dir),
+        **converted_instruments,
+    }
+    logger.info(
+        f"交易日历: {len(calendar)} 天, "
+        f"本次股票: {len(converted_instruments)}, 目录股票: {len(instruments)}"
+    )
 
     _write_calendar(calendar, target_dir)
     _write_instruments(instruments, target_dir)
@@ -192,13 +314,14 @@ def convert(
     if fields is None:
         # 注意：bin 里字段名是最终名，Qlib 通过 $field 引用。
         # 我们的 vol 列在 daily 里叫 "vol"，但 Qlib 期望 "volume"，所以下面重命名映射。
-        fields = ["open", "high", "low", "close", "volume", "amount"]
+        fields = ["open", "high", "low", "close", "pre_close", "volume", "amount"]
         # daily_basic 里有 PE/PB 等基本面
         if (RAW_DIR / "daily_basic" / "all.parquet").exists():
             fields.extend(["turnover_rate", "pe", "pe_ttm", "pb", "total_mv", "circ_mv"])
         # 复权因子
         if (RAW_DIR / "adj_factor" / "all.parquet").exists():
-            fields.append("adj_factor")
+            # factor 是回测层标准字段；adj_factor 保留用于兼容 Qlib/历史脚本。
+            fields.extend(["factor", "adj_factor"])
 
     # 准备每个 field 的数据
     daily_basic = _load_daily_basic() if (RAW_DIR / "daily_basic" / "all.parquet").exists() else pd.DataFrame()
@@ -209,6 +332,7 @@ def convert(
         "high": daily,
         "low": daily,
         "close": daily,
+        "pre_close": daily,
         "volume": daily.rename(columns={"vol": "volume"}),  # Qlib 期望的字段名
         "amount": daily,  # amount 在 daily 里有
     }
@@ -217,6 +341,7 @@ def convert(
             if f in daily_basic.columns:
                 field_frames[f] = daily_basic
     if not adj.empty:
+        field_frames["factor"] = adj.rename(columns={"adj_factor": "factor"})
         field_frames["adj_factor"] = adj
 
     written = []
@@ -234,18 +359,25 @@ def convert(
             arr = _build_features_matrix(sub, field, calendar)
             _write_bin(code, field, arr, calendar, target_dir)
         written.append(field)
-        logger.info(f"  ✅ {field}: 写入 {len(instruments)} 只股票")
+        logger.info(f"  ✅ {field}: 写入 {len(converted_instruments)} 只股票")
 
     report = {
         "target_dir": str(target_dir),
         "calendar_days": len(calendar),
         "calendar_start": calendar[0],
         "calendar_end": calendar[-1],
+        "calendar_source": (
+            "tushare_trade_cal"
+            if (RAW_DIR / "trade_cal" / "all.parquet").exists()
+            else "daily_union_fallback"
+        ),
         "instruments": list(instruments.keys()),
+        "converted_instruments": list(converted_instruments.keys()),
         "fields_written": written,
         "fields_skipped": skipped,
     }
     logger.info(
-        f"✅ Qlib bin 转换完成: {len(calendar)} 天 × {len(instruments)} 股 × {len(written)} 字段"
+        f"✅ Qlib bin 转换完成: {len(calendar)} 天 × "
+        f"{len(converted_instruments)} 股 × {len(written)} 字段"
     )
     return report

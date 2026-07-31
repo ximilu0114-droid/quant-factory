@@ -10,8 +10,16 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# 项目根目录 = 含 .env 的目录
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# 源码运行时使用仓库根；wheel 安装态默认使用当前工作目录。也可用
+# QUANT_FACTORY_HOME 显式指定稳定、可写的数据与配置根目录。
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+_CONFIGURED_ROOT = os.getenv("QUANT_FACTORY_HOME")
+if _CONFIGURED_ROOT:
+    _PROJECT_ROOT = Path(_CONFIGURED_ROOT).expanduser().resolve()
+elif (_SOURCE_ROOT / "pyproject.toml").exists():
+    _PROJECT_ROOT = _SOURCE_ROOT
+else:
+    _PROJECT_ROOT = Path.cwd().resolve()
 _ENV_PATH = _PROJECT_ROOT / ".env"
 
 # 在导入时自动加载 .env（幂等）

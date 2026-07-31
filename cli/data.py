@@ -33,6 +33,7 @@ from src.data_layer.tushare_fetcher import (  # noqa: E402
     fetch_daily,
     fetch_adj_factor,
     fetch_daily_basic,
+    fetch_st_status,
     check_daily,
 )
 from src.data_layer.qlib_converter import convert as qlib_convert  # noqa: E402
@@ -47,7 +48,10 @@ def cmd_list_universe(args):
     """列出可用股票池。"""
     files = list_universes()
     if not files:
-        print("未找到任何股票池 CSV。请在 data/universe/ 下放一个 .csv（含 ts_code 列）。")
+        pool = get_default_universe()
+        print(f"📋 stock_pool.csv（包内默认，只读）  ({len(pool)} 只)")
+        for code in pool:
+            print(f"   - {code}")
         return
     for f in files:
         pool = load_universe_from_csv(f)
@@ -79,6 +83,8 @@ def cmd_pull(args):
         fetch_adj_factor(pool, args.start, args.end)
     if args.table in ("all", "daily_basic"):
         fetch_daily_basic(pool, args.start, args.end)
+    if args.table in ("all", "st_status"):
+        fetch_st_status(pool, args.start, args.end)
     logger.info("✅ 拉取完成")
 
 
@@ -110,7 +116,12 @@ def cmd_convert(args):
     fields = None
     if args.fields:
         fields = [f.strip() for f in args.fields.split(",") if f.strip()]
-    report = qlib_convert(pool=pool, fields=fields, clean=args.clean)
+    report = qlib_convert(
+        pool=pool,
+        fields=fields,
+        clean=args.clean,
+        allow_calendar_fallback=args.allow_calendar_fallback,
+    )
     print(pformat(report, sort_dicts=False, width=120))
 
 
@@ -123,7 +134,10 @@ def main():
 
     p_pull = sub.add_parser("pull", help="拉取数据")
     p_pull.add_argument("--table", default="all",
-                       choices=["all", "stock_basic", "trade_cal", "daily", "adj_factor", "daily_basic"])
+                       choices=[
+                           "all", "stock_basic", "trade_cal", "daily",
+                           "adj_factor", "daily_basic", "st_status",
+                       ])
     p_pull.add_argument("--start", default="2023-01-01")
     p_pull.add_argument("--end", default="2025-12-31")
     p_pull.add_argument("--pool", default=None, help="股票池 CSV 路径")
@@ -140,6 +154,11 @@ def main():
     p_conv.add_argument("--pool", default=None, help="股票池 CSV 路径（None=用全部）")
     p_conv.add_argument("--fields", default=None, help="逗号分隔字段列表，None=默认")
     p_conv.add_argument("--clean", action="store_true", help="清空 target_dir 再转换")
+    p_conv.add_argument(
+        "--allow-calendar-fallback",
+        action="store_true",
+        help="缺少官方 trade_cal 时显式降级为 daily 日期并集（低置信度）",
+    )
     p_conv.set_defaults(func=cmd_convert)
 
     args = parser.parse_args()

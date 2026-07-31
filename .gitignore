@@ -17,16 +17,17 @@ venv/
 env/
 .env
 
-# 数据（不提交）
-data/raw/
-data/qlib/
-data/universe/
+# 数据（原始数据和本地 Qlib 库不提交；默认股票池随代码交付）
+/data/raw/
+/data/qlib/
+/data/universe/*
+!/data/universe/stock_pool.csv
 *.parquet
 *.bin
 *.pkl
 
 # 报告（不提交）
-reports/
+/reports/
 
 # 密钥
 .env

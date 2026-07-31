@@ -24,18 +24,10 @@
 """
 from __future__ import annotations
 
-import sys
-from dataclasses import dataclass, asdict
-from pathlib import Path
-from typing import Optional
+from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
 
 TRADING_DAYS = 244
 DEFAULT_RF_RATE = 0.02  # 2%
@@ -61,9 +53,19 @@ class MetricsReport:
         return asdict(self)
 
 
+def _clean_series(series: pd.Series) -> pd.Series:
+    """返回按日期排序、去重且只含有限数值的副本。"""
+    if not isinstance(series, pd.Series):
+        raise TypeError("净值必须是 pandas.Series")
+    clean = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    if clean.index.has_duplicates:
+        clean = clean[~clean.index.duplicated(keep="last")]
+    return clean.sort_index().astype(float)
+
+
 def _daily_returns(nav: pd.Series) -> pd.Series:
     """日收益率序列。"""
-    return nav.pct_change().dropna()
+    return nav.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan).dropna()
 
 
 def _max_drawdown(nav: pd.Series) -> tuple[float, pd.Timestamp, pd.Timestamp]:
@@ -89,27 +91,30 @@ def _max_consecutive_loss(daily_ret: pd.Series) -> int:
 
 
 def _beta_alpha(
-    daily_ret: pd.Series, bench_ret: pd.Series, rf: float
+    daily_ret: pd.Series,
+    bench_ret: pd.Series,
+    rf: float,
+    trading_days_per_year: int,
 ) -> tuple[float, float]:
     """Beta 和 Alpha（CAPM，年化 Alpha）。"""
     if bench_ret.empty or daily_ret.empty:
-        return 0.0, 0.0
+        return float("nan"), float("nan")
     # 对齐
     aligned = pd.DataFrame({"s": daily_ret, "b": bench_ret}).dropna()
     if len(aligned) < 2:
-        return 0.0, 0.0
+        return float("nan"), float("nan")
     s = aligned["s"].values
     b = aligned["b"].values
     cov = np.cov(s, b)
     if cov[1, 1] < 1e-12:
-        return 0.0, 0.0
+        return float("nan"), float("nan")
     beta = cov[0, 1] / cov[1, 1]
     # 年化 alpha = (mean(s) - rf) - beta * (mean(b) - rf)
-    daily_rf = rf / TRADING_DAYS
+    daily_rf = (1 + rf) ** (1 / trading_days_per_year) - 1
     excess_s = s.mean() - daily_rf
     excess_b = b.mean() - daily_rf
     alpha_daily = excess_s - beta * excess_b
-    alpha_annual = (1 + alpha_daily) ** TRADING_DAYS - 1
+    alpha_annual = (1 + alpha_daily) ** trading_days_per_year - 1
     return float(beta), float(alpha_annual)
 
 
@@ -129,26 +134,31 @@ def _profit_loss_ratio(daily_ret: pd.Series) -> float:
     return float(wins.mean() / abs(losses.mean()))
 
 
-def _turnover(trades, n_days: int, avg_nav: float) -> float:
+def _turnover(
+    trades,
+    n_periods: int,
+    avg_nav: float,
+    trading_days_per_year: int,
+) -> float:
     """年化换手率 = sum(|成交金额|) / 2 / 平均 nav / 年数。
 
     注：买入 + 卖出总成交额的一半算换手（避免重复计算）。
     """
-    if not trades or avg_nav <= 0 or n_days <= 0:
+    if not trades or avg_nav <= 0 or n_periods <= 0:
         return 0.0
     total_amount = sum(abs(t.amount) for t in trades)
-    years = n_days / TRADING_DAYS
+    years = n_periods / trading_days_per_year
     if years <= 0:
         return 0.0
     return float(total_amount / 2 / avg_nav / years)
 
 
-def _sharpe(daily_ret: pd.Series, rf: float) -> float:
+def _sharpe(daily_ret: pd.Series, rf: float, trading_days_per_year: int) -> float:
     if len(daily_ret) < 2 or daily_ret.std() < 1e-12:
         return 0.0
-    daily_rf = rf / TRADING_DAYS
+    daily_rf = (1 + rf) ** (1 / trading_days_per_year) - 1
     excess = daily_ret - daily_rf
-    return float(excess.mean() / excess.std() * np.sqrt(TRADING_DAYS))
+    return float(excess.mean() / excess.std() * np.sqrt(trading_days_per_year))
 
 
 def _calmar(annual_return: float, max_drawdown: float) -> float:
@@ -157,17 +167,21 @@ def _calmar(annual_return: float, max_drawdown: float) -> float:
     return float(annual_return / abs(max_drawdown))
 
 
-def _information_ratio(daily_ret: pd.Series, bench_ret: pd.Series) -> float:
+def _information_ratio(
+    daily_ret: pd.Series,
+    bench_ret: pd.Series,
+    trading_days_per_year: int,
+) -> float:
     """信息比率：超额收益 / 跟踪误差（年化）。"""
     if bench_ret.empty or daily_ret.empty:
-        return 0.0
+        return float("nan")
     aligned = pd.DataFrame({"s": daily_ret, "b": bench_ret}).dropna()
     if len(aligned) < 2:
-        return 0.0
+        return float("nan")
     excess = aligned["s"] - aligned["b"]
     if excess.std() < 1e-12:
-        return 0.0
-    return float(excess.mean() / excess.std() * np.sqrt(TRADING_DAYS))
+        return float("nan")
+    return float(excess.mean() / excess.std() * np.sqrt(trading_days_per_year))
 
 
 def compute_metrics(
@@ -175,6 +189,7 @@ def compute_metrics(
     trades: list | None = None,
     benchmark: pd.Series | None = None,
     risk_free_rate: float = DEFAULT_RF_RATE,
+    trading_days_per_year: int = TRADING_DAYS,
 ) -> MetricsReport:
     """计算 13 个核心指标。
 
@@ -183,21 +198,34 @@ def compute_metrics(
         trades: TradeRecord 列表（用于换手）
         benchmark: 基准净值（可选）
         risk_free_rate: 年化无风险利率
+        trading_days_per_year: 年化使用的交易日数，默认 A 股口径 244
     """
-    nav = nav.dropna()
+    if trading_days_per_year <= 0:
+        raise ValueError("trading_days_per_year 必须为正数")
+    if risk_free_rate <= -1:
+        raise ValueError("risk_free_rate 必须大于 -1")
+
+    nav = _clean_series(nav)
     if len(nav) < 2:
         return MetricsReport(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    if nav.iloc[0] <= 0 or (nav < 0).any():
+        raise ValueError("净值必须以正数开始，且不能为负数")
 
     daily_ret = _daily_returns(nav)
-    n_days = len(nav)
-    n_years = n_days / TRADING_DAYS
+    n_periods = len(nav) - 1
 
     # 收益
     total_return = float(nav.iloc[-1] / nav.iloc[0] - 1)
-    annual_return = float((1 + total_return) ** (1 / max(n_years, 1e-6)) - 1)
+    annual_return = float(
+        (nav.iloc[-1] / nav.iloc[0]) ** (trading_days_per_year / n_periods) - 1
+    )
     max_dd, _, _ = _max_drawdown(nav)
-    volatility = float(daily_ret.std() * np.sqrt(TRADING_DAYS)) if len(daily_ret) > 0 else 0.0
-    sharpe = _sharpe(daily_ret, risk_free_rate)
+    volatility = (
+        float(daily_ret.std() * np.sqrt(trading_days_per_year))
+        if len(daily_ret) > 1
+        else 0.0
+    )
+    sharpe = _sharpe(daily_ret, risk_free_rate, trading_days_per_year)
     calmar = _calmar(annual_return, max_dd)
     win_rate = _win_rate(daily_ret)
     pl_ratio = _profit_loss_ratio(daily_ret)
@@ -205,12 +233,26 @@ def compute_metrics(
 
     # 换手
     avg_nav = float(nav.mean())
-    turnover = _turnover(trades or [], n_days, avg_nav)
+    turnover = _turnover(
+        trades or [],
+        n_periods,
+        avg_nav,
+        trading_days_per_year,
+    )
 
     # 基准相关
-    bench_ret = _daily_returns(benchmark) if benchmark is not None else pd.Series(dtype=float)
-    info_ratio = _information_ratio(daily_ret, bench_ret)
-    beta, alpha = _beta_alpha(daily_ret, bench_ret, risk_free_rate)
+    bench_ret = (
+        _daily_returns(_clean_series(benchmark))
+        if benchmark is not None
+        else pd.Series(dtype=float)
+    )
+    info_ratio = _information_ratio(daily_ret, bench_ret, trading_days_per_year)
+    beta, alpha = _beta_alpha(
+        daily_ret,
+        bench_ret,
+        risk_free_rate,
+        trading_days_per_year,
+    )
 
     return MetricsReport(
         total_return=total_return,
@@ -237,25 +279,35 @@ def compute_drawdown_series(nav: pd.Series) -> pd.Series:
 
 def compute_monthly_returns(nav: pd.Series) -> pd.DataFrame:
     """月度收益热力图数据：行=年，列=月，值=月收益率。"""
+    nav = _clean_series(nav)
     if nav.empty:
         return pd.DataFrame()
-    df = pd.DataFrame({"nav": nav})
-    df["year"] = df.index.year
-    df["month"] = df.index.month
-    # 月末净值
-    monthly = df.groupby(["year", "month"])["nav"].last()
-    # 月收益
-    monthly_ret = monthly.groupby(level="year").pct_change()
-    # 整理成 12 列
-    pivot = monthly_ret.unstack(level="month")
-    return pivot
+    try:
+        dates = pd.DatetimeIndex(pd.to_datetime(nav.index))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("净值索引必须可转换为日期") from exc
+
+    dated_nav = pd.Series(nav.to_numpy(), index=dates, dtype=float).sort_index()
+    month_period = dated_nav.index.to_period("M")
+    month_end_nav = dated_nav.groupby(month_period).last()
+    monthly_ret = month_end_nav.pct_change(fill_method=None)
+
+    # 第一个月没有上月月末；以回测首日净值作为该月的期初净值。
+    monthly_ret.iloc[0] = month_end_nav.iloc[0] / dated_nav.iloc[0] - 1
+    monthly_ret.index = pd.MultiIndex.from_arrays(
+        [monthly_ret.index.year, monthly_ret.index.month],
+        names=["year", "month"],
+    )
+    return monthly_ret.unstack("month").reindex(columns=range(1, 13))
 
 
 def compute_daily_returns_pivot(nav: pd.Series) -> pd.DataFrame:
     """每日收益热力图：行=年，列=日(每月第几天)，值=日收益。"""
+    nav = _clean_series(nav)
     if nav.empty:
         return pd.DataFrame()
     df = pd.DataFrame({"nav": nav})
+    df.index = pd.to_datetime(df.index)
     df["year"] = df.index.year
     df["month"] = df.index.month
     df["day"] = df.index.day

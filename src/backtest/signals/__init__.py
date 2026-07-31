@@ -1,14 +1,17 @@
-"""信号适配器：把 AI 产出的 3 种形态包装成 Strategy。
+"""信号适配器：把 AI 产出的三种受控形态包装成 ``Strategy``。
 
-1. expr_signal: Alpha 表达式（Qlib 算子字符串）
-2. func_signal: Python 因子函数
-3. class_signal: 完整策略类（直接是 Strategy）
+``expr`` 使用本模块的 AST 解释器；``func`` 和 ``class`` 生成代码只会交给
+``strategy_factory.validator`` 中的隔离子进程执行。策略计算失败会显式抛出异常，
+不会再用空目标字典伪装成一次成功的“全清仓”信号。
 """
 from __future__ import annotations
 
+import ast
+import operator
 import sys
+from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
@@ -18,154 +21,455 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from src.backtest.runner import Strategy
+from src.strategy_factory.validator import (
+    QLIB_PLACEHOLDER_TO_FIELD,
+    RestrictedExecutionError,
+    execute_factor_code,
+    execute_strategy_code,
+    get_strategy_class_name,
+    parse_qlib_expression,
+)
+
+
+class StrategyExecutionError(RuntimeError):
+    """策略没有成功产生可执行目标；调用方不应把它解释成主动空仓。"""
+
+
+# ============= 公共目标构造 =============
+
+def _validate_selection_config(
+    top_n: int,
+    weight_per_stock: float | None,
+) -> tuple[int, float]:
+    if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0:
+        raise ValueError("top_n 必须是正整数")
+    weight = 1.0 / top_n if weight_per_stock is None else float(weight_per_stock)
+    if not np.isfinite(weight) or weight < 0:
+        raise ValueError("weight_per_stock 必须是有限非负数")
+    if weight * top_n > 1.0 + 1e-9:
+        raise ValueError("top_n * weight_per_stock 不能超过 1.0")
+    return top_n, weight
+
+
+def _targets_from_signal(
+    signal: pd.Series,
+    *,
+    top_n: int,
+    weight_per_stock: float,
+) -> dict[str, float]:
+    if not isinstance(signal, pd.Series):
+        raise StrategyExecutionError(
+            f"因子返回类型必须是 pd.Series，实际是 {type(signal).__name__}"
+        )
+    if not isinstance(signal.index, pd.MultiIndex):
+        raise StrategyExecutionError("因子结果必须使用 MultiIndex")
+    if "datetime" not in signal.index.names or "instrument" not in signal.index.names:
+        raise StrategyExecutionError(
+            "因子结果索引必须包含 datetime 和 instrument 两层"
+        )
+    if signal.empty:
+        raise StrategyExecutionError("因子结果为空，无法区分无信号与主动空仓")
+
+    datetimes = signal.index.get_level_values("datetime")
+    if len(datetimes) == 0:
+        raise StrategyExecutionError("因子结果没有交易日期")
+    last_day = datetimes.max()
+    today = signal.xs(last_day, level="datetime")
+    if isinstance(today.index, pd.MultiIndex):
+        # 除 datetime/instrument 外的层不属于策略契约。
+        raise StrategyExecutionError("因子结果包含额外索引层")
+    today = pd.to_numeric(today, errors="coerce").replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
+    today = today.dropna().sort_values(ascending=False)
+    if today.empty:
+        raise StrategyExecutionError(
+            "最新交易日没有有限因子值，拒绝把计算失败解释为清仓"
+        )
+
+    top = today.head(top_n)
+    return {str(code): weight_per_stock for code in top.index}
+
+
+def _validate_target(target) -> dict[str, float]:
+    if not isinstance(target, dict):
+        raise StrategyExecutionError(
+            f"generate_target 必须返回 dict，实际是 {type(target).__name__}"
+        )
+    normalized: dict[str, float] = {}
+    for code, weight in target.items():
+        if not isinstance(code, str):
+            raise StrategyExecutionError("目标持仓代码必须是字符串")
+        if isinstance(weight, bool):
+            raise StrategyExecutionError(f"{code} 的目标权重不是数值")
+        try:
+            number = float(weight)
+        except (TypeError, ValueError) as exc:
+            raise StrategyExecutionError(f"{code} 的目标权重不是数值") from exc
+        if not np.isfinite(number):
+            raise StrategyExecutionError(f"{code} 的目标权重不是有限数值")
+        normalized[code] = number
+    return normalized
 
 
 # ============= 1. Alpha 表达式 -> Strategy =============
 
+@lru_cache(maxsize=256)
+def _parsed_expression(expression: str) -> ast.Expression:
+    return parse_qlib_expression(expression)
+
+
+def _window(value, operator_name: str, *, allow_zero: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer, float)):
+        raise StrategyExecutionError(f"{operator_name} 的窗口必须是整数")
+    if not np.isfinite(float(value)):
+        raise StrategyExecutionError(f"{operator_name} 的窗口必须是有限整数")
+    number = int(value)
+    if float(value) != number:
+        raise StrategyExecutionError(f"{operator_name} 的窗口必须是整数")
+    minimum = 0 if allow_zero else 1
+    if number < minimum:
+        if operator_name == "Ref":
+            raise StrategyExecutionError("Ref 不允许负窗口（会引入未来数据）")
+        raise StrategyExecutionError(f"{operator_name} 的窗口必须大于 0")
+    return number
+
+
+def _first_observation(value):
+    if not isinstance(value, (pd.DataFrame, pd.Series)):
+        raise StrategyExecutionError("Ref/Delta 只能作用于 Series/DataFrame")
+    if value.empty:
+        return value.copy()
+    if isinstance(value, pd.DataFrame):
+        repeated = np.broadcast_to(value.iloc[0].to_numpy(), value.shape)
+        return pd.DataFrame(repeated, index=value.index, columns=value.columns)
+    return pd.Series(value.iloc[0], index=value.index, name=value.name)
+
+
+def _rank(value, window: int):
+    if isinstance(value, (pd.DataFrame, pd.Series)):
+        return value.rolling(window, min_periods=1).rank(pct=True)
+    raise StrategyExecutionError("Rank 只能作用于 Series/DataFrame")
+
+
+def _if(condition, true_value, false_value):
+    result = np.where(condition, true_value, false_value)
+    if isinstance(condition, pd.DataFrame):
+        return pd.DataFrame(
+            result,
+            index=condition.index,
+            columns=condition.columns,
+        )
+    if isinstance(condition, pd.Series):
+        return pd.Series(result, index=condition.index, name=condition.name)
+    return result
+
+
+_BINARY_IMPL = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+}
+_UNARY_IMPL = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_COMPARE_IMPL = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
+
+
+def _call_qlib_operator(name: str, args: list):
+    if name == "Ref":
+        window = _window(args[1], name, allow_zero=True)
+        return _first_observation(args[0]) if window == 0 else args[0].shift(window)
+    if name in {"Mean", "Std", "Sum", "Max", "Min"}:
+        window = _window(args[1], name)
+        rolling = args[0].rolling(window, min_periods=1)
+        method = {
+            "Mean": "mean",
+            "Std": "std",
+            "Sum": "sum",
+            "Max": "max",
+            "Min": "min",
+        }[name]
+        return getattr(rolling, method)()
+    if name == "Delta":
+        window = _window(args[1], name, allow_zero=True)
+        reference = (
+            _first_observation(args[0])
+            if window == 0
+            else args[0].shift(window)
+        )
+        return args[0] - reference
+    if name == "Corr":
+        window = _window(args[2], name)
+        result = args[0].rolling(window, min_periods=1).corr(args[1])
+        left_std = args[0].rolling(window, min_periods=1).std()
+        right_std = args[1].rolling(window, min_periods=1).std()
+        return result.mask(
+            np.isclose(left_std, 0, atol=2e-5)
+            | np.isclose(right_std, 0, atol=2e-5)
+        )
+    if name == "Cov":
+        return args[0].rolling(
+            _window(args[2], name),
+            min_periods=1,
+        ).cov(args[1])
+    if name == "Rank":
+        return _rank(args[0], _window(args[1], name))
+    if name == "Quantile":
+        return args[0].rolling(
+            _window(args[1], name),
+            min_periods=1,
+        ).quantile(float(args[2]))
+    if name == "Abs":
+        return np.abs(args[0])
+    if name == "Log":
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.log(args[0])
+    if name == "Sign":
+        value = args[0].astype(np.float32) if hasattr(args[0], "astype") else args[0]
+        return np.sign(value)
+    if name == "Greater":
+        return np.greater(args[0], args[1])
+    if name == "Less":
+        return np.less(args[0], args[1])
+    if name == "Eq":
+        return np.equal(args[0], args[1])
+    if name == "And":
+        return np.logical_and(args[0], args[1])
+    if name == "Or":
+        return np.logical_or(args[0], args[1])
+    if name == "Not":
+        return np.logical_not(args[0])
+    if name == "If":
+        return _if(args[0], args[1], args[2])
+    raise StrategyExecutionError(f"未实现的表达式算子: {name}")
+
+
+def _interpret_expression(node: ast.AST, fields: dict[str, pd.DataFrame]):
+    if isinstance(node, ast.Expression):
+        return _interpret_expression(node.body, fields)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        field = QLIB_PLACEHOLDER_TO_FIELD.get(node.id)
+        if field is None:
+            raise StrategyExecutionError(f"表达式名称不是行情字段: {node.id}")
+        try:
+            return fields[field]
+        except KeyError as exc:
+            raise StrategyExecutionError(f"历史行情缺少字段 {field}") from exc
+    if isinstance(node, ast.BinOp):
+        left = _interpret_expression(node.left, fields)
+        right = _interpret_expression(node.right, fields)
+        return _BINARY_IMPL[type(node.op)](left, right)
+    if isinstance(node, ast.UnaryOp):
+        value = _interpret_expression(node.operand, fields)
+        return _UNARY_IMPL[type(node.op)](value)
+    if isinstance(node, ast.Compare):
+        left = _interpret_expression(node.left, fields)
+        right = _interpret_expression(node.comparators[0], fields)
+        return _COMPARE_IMPL[type(node.ops[0])](left, right)
+    if isinstance(node, ast.Call):
+        args = [_interpret_expression(arg, fields) for arg in node.args]
+        return _call_qlib_operator(node.func.id, args)
+    raise StrategyExecutionError(f"未实现的表达式节点: {type(node).__name__}")
+
+
 def _eval_qlib_expression(expr: str, history: pd.DataFrame) -> pd.Series:
-    """用 Qlib 算子计算 Alpha 表达式。
+    """安全解释一个已白名单化的 Qlib 风格表达式。"""
+    if not isinstance(history, pd.DataFrame):
+        raise StrategyExecutionError("history 必须是 pd.DataFrame")
+    if not isinstance(history.index, pd.MultiIndex):
+        raise StrategyExecutionError("history 必须使用 MultiIndex")
+    if "datetime" not in history.index.names or "instrument" not in history.index.names:
+        raise StrategyExecutionError(
+            "history 索引必须包含 datetime 和 instrument 两层"
+        )
 
-    history: MultiIndex (datetime, instrument)
-    返回: pd.Series, 同样的 MultiIndex, 值是因子值
-    """
-    # 把 $field 映射到 history 的列
-    # 简单实现：用 qlib.data 算子（不走 D.features）
-    from qlib.data.dataset.handler import DataHandlerLP  # noqa: F401
-    # 实际我们直接用 pandas 模拟常见算子
-    # 因为 Qlib 的算子是类，我们直接用 lambda 实现最常用的
-    closes = history["$close"].unstack(level="instrument")
-    opens = history["$open"].unstack(level="instrument")
-    highs = history["$high"].unstack(level="instrument")
-    lows = history["$low"].unstack(level="instrument")
-    volumes = history["$volume"].unstack(level="instrument")
-    amounts = history["$amount"].unstack(level="instrument")
-    changes = history["$change"].unstack(level="instrument")
-    factors = history["$factor"].unstack(level="instrument")
-    turnover_rates = history["$turnover_rate"].unstack(level="instrument")
-    pes = history["$pe"].unstack(level="instrument")
-    pbs = history["$pb"].unstack(level="instrument")
+    try:
+        tree = _parsed_expression(expr)
+    except (TypeError, ValueError) as exc:
+        raise StrategyExecutionError(str(exc)) from exc
+    referenced = {
+        QLIB_PLACEHOLDER_TO_FIELD[node.id]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id in QLIB_PLACEHOLDER_TO_FIELD
+    }
+    missing = sorted(referenced - set(history.columns))
+    if missing:
+        raise StrategyExecutionError(f"历史行情缺少字段: {', '.join(missing)}")
 
-    # 算子命名空间（lambda 形式）
-    Ref = lambda x, n: x.shift(n)
-    Mean = lambda x, n: x.rolling(n).mean()
-    Std = lambda x, n: x.rolling(n).std()
-    Sum = lambda x, n: x.rolling(n).sum()
-    Max = lambda x, n: x.rolling(n).max()
-    Min = lambda x, n: x.rolling(n).min()
-    Delta = lambda x, n: x - x.shift(n)
-    Corr = lambda x, y, n: x.rolling(n).corr(y)
-    Cov = lambda x, y, n: x.rolling(n).cov(y)
-    Rank = lambda x: x.rank(axis=1, pct=True)
-    Quantile = lambda x, n: x.rolling(n).quantile(0.5)
-    Abs = lambda x: x.abs()
-    Log = lambda x: np.log(x)
-    Sign = lambda x: np.sign(x)
-    Greater = lambda x, y: (x > y).astype(float)
-    Less = lambda x, y: (x < y).astype(float)
-    Eq = lambda x, y: (x == y).astype(float)
-    And = lambda x, y: ((x > 0) & (y > 0)).astype(float)
-    Or = lambda x, y: ((x > 0) | (y > 0)).astype(float)
-    Not = lambda x: (x <= 0).astype(float)
-    Where = lambda c, x, y: np.where(c > 0, x, y)
-    If = Where  # alias
-    # 复合算子
-    def signed_power(x, e):
-        return np.sign(x) * (np.abs(x) ** e)
-    SignedPower = signed_power
+    fields = {
+        field: history[field].unstack(level="instrument")
+        for field in referenced
+    }
+    value = _interpret_expression(tree, fields)
+    if not isinstance(value, (pd.DataFrame, pd.Series)):
+        raise StrategyExecutionError("表达式结果必须是 Series/DataFrame")
 
-    # 评估
-    val = eval(expr, {
-        "__builtins__": {},
-        "np": np,
-    }, {
-        "$open": opens, "$high": highs, "$low": lows, "$close": closes,
-        "$volume": volumes, "$amount": amounts, "$change": changes,
-        "$factor": factors, "$turnover_rate": turnover_rates, "$pe": pes, "$pb": pbs,
-        "Ref": Ref, "Mean": Mean, "Std": Std, "Sum": Sum,
-        "Max": Max, "Min": Min, "Delta": Delta, "Corr": Corr, "Cov": Cov,
-        "Rank": Rank, "Quantile": Quantile, "Abs": Abs, "Log": Log, "Sign": Sign,
-        "Greater": Greater, "Less": Less, "Eq": Eq,
-        "And": And, "Or": Or, "Not": Not, "Where": Where, "If": If,
-        "SignedPower": SignedPower,
-    })
-    # 转回 MultiIndex Series
-    val = val.stack().rename("signal")
-    val.index.names = ["datetime", "instrument"]
-    return val
+    if isinstance(value, pd.DataFrame):
+        try:
+            signal = value.stack(future_stack=True)
+        except TypeError:
+            signal = value.stack(dropna=False)
+    elif isinstance(value.index, pd.MultiIndex):
+        signal = value
+    else:
+        raise StrategyExecutionError("表达式结果无法映射回股票 MultiIndex")
+
+    signal = signal.rename("signal")
+    signal.index.names = ["datetime", "instrument"]
+    return signal.sort_index()
 
 
 class ExprStrategy(Strategy):
     """把 Alpha 表达式包装成 Strategy。"""
 
-    def __init__(self, expression: str, top_n: int = 5, weight_per_stock: float | None = None):
+    def __init__(
+        self,
+        expression: str,
+        top_n: int = 5,
+        weight_per_stock: float | None = None,
+    ):
+        # 构造时即验证，避免跑到回测中途才发现表达式非法。
+        _parsed_expression(expression)
         self.expression = expression
-        self.top_n = top_n
-        self.weight_per_stock = weight_per_stock or (1.0 / top_n)
+        self.top_n, self.weight_per_stock = _validate_selection_config(
+            top_n,
+            weight_per_stock,
+        )
 
     def generate_target(
-        self, trade_date, current_holdings, history, cash,
+        self,
+        trade_date,
+        current_holdings,
+        history,
+        cash,
     ) -> dict[str, float]:
-        try:
-            sig = _eval_qlib_expression(self.expression, history)
-        except Exception as e:
-            return {}
-        # 取最新一天
-        last_day = sig.index.get_level_values("datetime").max()
-        today = sig.xs(last_day, level="datetime").dropna().sort_values(ascending=False)
-        if today.empty:
-            return {}
-        # TopN
-        top = today.head(self.top_n)
-        return {code: self.weight_per_stock for code in top.index}
+        signal = _eval_qlib_expression(self.expression, history)
+        return _targets_from_signal(
+            signal,
+            top_n=self.top_n,
+            weight_per_stock=self.weight_per_stock,
+        )
 
 
 # ============= 2. Python 因子函数 -> Strategy =============
 
 class FuncStrategy(Strategy):
-    """把 Python 因子函数包装成 Strategy。"""
+    """包装可信 callable，或在受限子进程运行生成的函数源码。"""
 
-    def __init__(self, factor_func: Callable, top_n: int = 5, weight_per_stock: float | None = None):
-        self.factor_func = factor_func
-        self.top_n = top_n
-        self.weight_per_stock = weight_per_stock or (1.0 / top_n)
+    def __init__(
+        self,
+        factor_func: Callable | str,
+        top_n: int = 5,
+        weight_per_stock: float | None = None,
+        execution_timeout: int = 15,
+    ):
+        if not callable(factor_func) and not isinstance(factor_func, str):
+            raise TypeError("factor_func 必须是 callable 或源码字符串")
+        self.factor_func = factor_func if callable(factor_func) else None
+        self.code = factor_func if isinstance(factor_func, str) else None
+        self.top_n, self.weight_per_stock = _validate_selection_config(
+            top_n,
+            weight_per_stock,
+        )
+        self.execution_timeout = execution_timeout
 
     def generate_target(
-        self, trade_date, current_holdings, history, cash,
+        self,
+        trade_date,
+        current_holdings,
+        history,
+        cash,
     ) -> dict[str, float]:
-        try:
-            sig = self.factor_func(history)
-        except Exception as e:
-            return {}
-        if not isinstance(sig, pd.Series):
-            return {}
-        # 取最新一天
-        if not isinstance(sig.index, pd.MultiIndex):
-            return {}
-        last_day = sig.index.get_level_values("datetime").max()
-        today = sig.xs(last_day, level="datetime").dropna().sort_values(ascending=False)
-        if today.empty:
-            return {}
-        top = today.head(self.top_n)
-        return {code: self.weight_per_stock for code in top.index}
+        if self.code is not None:
+            try:
+                signal = execute_factor_code(
+                    self.code,
+                    history,
+                    timeout=self.execution_timeout,
+                )
+            except RestrictedExecutionError as exc:
+                raise StrategyExecutionError(str(exc)) from exc
+        else:
+            # 兼容调用方显式传入的可信本地函数；异常故意不吞掉。
+            signal = self.factor_func(history)
+
+        return _targets_from_signal(
+            signal,
+            top_n=self.top_n,
+            weight_per_stock=self.weight_per_stock,
+        )
 
 
-# ============= 3. 完整类 -> 直接是 Strategy =============
+# ============= 3. 完整策略类 -> Strategy =============
 
 class ClassStrategy(Strategy):
-    """把用户写的完整策略类包装。"""
+    """包装可信实例，或在受限子进程运行生成的完整类源码。"""
 
-    def __init__(self, instance):
-        self.instance = instance
+    def __init__(
+        self,
+        instance_or_code,
+        class_name: str | None = None,
+        execution_timeout: int = 20,
+    ):
+        if isinstance(instance_or_code, str):
+            self.code = instance_or_code
+            self.class_name = class_name or get_strategy_class_name(instance_or_code)
+            self.instance = None
+            self.state: dict | None = None
+        else:
+            if class_name is not None:
+                raise ValueError("可信实例不需要 class_name")
+            self.code = None
+            self.class_name = None
+            self.instance = instance_or_code
+            self.state = None
+        self.execution_timeout = execution_timeout
 
     def generate_target(
-        self, trade_date, current_holdings, history, cash,
+        self,
+        trade_date,
+        current_holdings,
+        history,
+        cash,
     ) -> dict[str, float]:
-        try:
-            return self.instance.generate_target(
+        if self.code is not None:
+            try:
+                target, updated_state = execute_strategy_code(
+                    self.code,
+                    self.class_name,
+                    trade_date=trade_date,
+                    current_holdings=current_holdings,
+                    history=history,
+                    cash=cash,
+                    state=self.state,
+                    return_state=True,
+                    timeout=self.execution_timeout,
+                )
+                self.state = updated_state
+            except RestrictedExecutionError as exc:
+                raise StrategyExecutionError(str(exc)) from exc
+        else:
+            # 可信实例抛出的异常同样向上传播，不再静默转换为 {}。
+            target = self.instance.generate_target(
                 trade_date=trade_date,
                 current_holdings=current_holdings,
                 history=history,
                 cash=cash,
             )
-        except Exception as e:
-            return {}
+        return _validate_target(target)

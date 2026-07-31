@@ -6,7 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.utils.qlib_init import init_qlib
-init_qlib(provider_uri="data/qlib", region="cn")
+from src.utils.paths import QLIB_DIR
+init_qlib(provider_uri=QLIB_DIR, region="cn")
 
 from qlib.data import D
 

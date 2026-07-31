@@ -23,7 +23,8 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
-from src.utils.qlib_init import init_qlib
+from src.utils.qlib_init import QLIB_STATE_LOCK, init_qlib
+from src.utils.paths import QLIB_DIR
 
 
 class FileQuoteProvider:
@@ -40,6 +41,7 @@ class FileQuoteProvider:
         "high",
         "low",
         "close",
+        "pre_close",
         "volume",
         "amount",
         "factor",  # 复权因子
@@ -47,33 +49,63 @@ class FileQuoteProvider:
         "pe",
         "pb",
     )
+    OPTIONAL_FIELDS = ("open_volume",)
+    CRITICAL_FIELDS = ("open", "close", "volume")
+
+    FIELD_ALIASES = {
+        # 旧版转换器把 Tushare 复权因子写成 adj_factor；读取时兼容旧数据，
+        # 新版转换器会同时写入标准的 factor 字段。
+        "factor": ("factor", "adj_factor"),
+    }
 
     def __init__(
         self,
         codes: list[str],
         start_time: str | pd.Timestamp,
         end_time: str | pd.Timestamp,
-        provider_uri: str | Path = "data/qlib",
+        provider_uri: str | Path | None = None,
+        coverage_start_time: str | pd.Timestamp | None = None,
     ) -> None:
-        init_qlib(provider_uri=provider_uri, region="cn")
+        self.provider_uri = Path(provider_uri or QLIB_DIR).expanduser().resolve()
+        with QLIB_STATE_LOCK:
+            init_qlib(provider_uri=self.provider_uri, region="cn")
+
+            # 延迟 import：必须在 init_qlib 之后
+            from qlib.data.storage.file_storage import (
+                FileCalendarStorage,
+                FileFeatureStorage,
+            )
+
+            self._FileFeatureStorage = FileFeatureStorage
+            self._FileCalendarStorage = FileCalendarStorage
 
         self.codes = list(codes)
         self.start_time = pd.Timestamp(start_time)
         self.end_time = pd.Timestamp(end_time)
-
-        # 延迟 import：必须在 init_qlib 之后
-        from qlib.data.storage.file_storage import FileFeatureStorage, FileCalendarStorage
-
-        self._FileFeatureStorage = FileFeatureStorage
-        self._FileCalendarStorage = FileCalendarStorage
+        self.coverage_start_time = pd.Timestamp(
+            coverage_start_time if coverage_start_time is not None else start_time
+        )
+        if self.coverage_start_time < self.start_time:
+            raise ValueError("coverage_start_time 不能早于行情加载起点")
+        if self.coverage_start_time > self.end_time:
+            raise ValueError("coverage_start_time 不能晚于 end_time")
 
     def _read_field(self, code: str, field: str) -> pd.Series:
         """读单只股票单字段的 pd.Series（index=datetime）。"""
-        fs = self._FileFeatureStorage(instrument=code, field=field, freq="day")
-        data = fs.data
-        if data is None or len(data) == 0:
-            return pd.Series(dtype="float64", name=code)
-        return data
+        candidates = self.FIELD_ALIASES.get(field, (field,))
+        for candidate in candidates:
+            try:
+                fs = self._FileFeatureStorage(
+                    instrument=code,
+                    field=candidate,
+                    freq="day",
+                )
+                data = fs.data
+            except (FileNotFoundError, OSError, ValueError):
+                continue
+            if data is not None and len(data) > 0:
+                return data
+        return pd.Series(dtype="float64", name=code)
 
     def _build_calendar(self) -> pd.DatetimeIndex:
         cal = self._FileCalendarStorage(freq="day", future=False)
@@ -81,17 +113,33 @@ class FileQuoteProvider:
         return pd.DatetimeIndex([pd.Timestamp(d) for d in cal.data])
 
     def build_quote_df(self) -> pd.DataFrame:
-        """构造 Qlib 期望的 quote_df。"""
+        """构造 Qlib 期望的 quote_df，并在整个读取期间锁定数据源。"""
+        with QLIB_STATE_LOCK:
+            # Provider 的构造和读取可能被其他 Provider 穿插；实际读取前必须
+            # 重新激活自己的目录，不能假定构造时的全局 Qlib 状态仍然有效。
+            provider_uri = getattr(self, "provider_uri", None)
+            if provider_uri is not None:
+                init_qlib(provider_uri=provider_uri, region="cn")
+            return self._build_quote_df_locked()
+
+    def _build_quote_df_locked(self) -> pd.DataFrame:
+        """在 ``QLIB_STATE_LOCK`` 内构造 quote_df。"""
+        if not self.codes:
+            raise ValueError("股票列表为空，无法构造 quote_df")
+
         full_cal = self._build_calendar()
         if len(full_cal) == 0:
             raise ValueError("Calendar 为空")
 
         # 1. 读每只股票每字段的数据
         records: dict[str, pd.DataFrame] = {}
+        source_availability: dict[str, dict[str, bool]] = {}
         for code in self.codes:
             rows = {}
-            for field in self.REQUIRED_FIELDS:
+            code_sources: dict[str, bool] = {}
+            for field in (*self.REQUIRED_FIELDS, *self.OPTIONAL_FIELDS):
                 series = self._read_field(code, field)
+                code_sources[field] = not series.empty
                 if series.empty:
                     rows[f"${field}"] = pd.Series(np.nan, index=full_cal)
                     continue
@@ -115,7 +163,10 @@ class FileQuoteProvider:
                 rows[f"${field}"] = series.reindex(full_cal)
             df = pd.DataFrame(rows)
             df["instrument"] = code
+            # 记录“该证券是否有因子数据源”，而不是在合并后窥看未来区间来判断。
+            df["_factor_source_available"] = code_sources["factor"]
             records[code] = df
+            source_availability[code] = code_sources
 
         # 2. 合并所有股票
         all_df = pd.concat(records.values(), axis=0)
@@ -123,18 +174,65 @@ class FileQuoteProvider:
         all_df = all_df.reset_index().set_index(["datetime", "instrument"])
         all_df = all_df.sort_index()
 
-        # 3. 计算 $change（涨跌幅）：(close - pre_close) / pre_close
+        # 3. 先整理复权因子。有效行情日必须有当天原始因子；只有停牌/无行情行
+        # 可以沿用上一值。否则除权日的因子缺口会被旧值掩盖，既破坏复权价格，
+        # 也会漏记公司行动。
         all_df = all_df.sort_index()
-        pre_close = all_df["$close"].groupby(level="instrument").shift(1)
+        raw_factor = pd.to_numeric(all_df["$factor"], errors="coerce")
+        valid_raw_factor = raw_factor.where(
+            np.isfinite(raw_factor) & raw_factor.gt(0)
+        )
+        filled_factor = valid_raw_factor.groupby(level="instrument").ffill()
+        active_quote = (
+            pd.to_numeric(all_df["$open"], errors="coerce").gt(0)
+            | pd.to_numeric(all_df["$close"], errors="coerce").gt(0)
+        )
+        # 整只证券都没有因子时才按“不复权”处理。若只是前段缺失，则保留 NaN，
+        # 这样不会在首个可用因子日凭空制造一次公司行动。
+        factor_source_available = all_df.pop(
+            "_factor_source_available"
+        ).astype(bool)
+        factor_observed = valid_raw_factor.notna()
+        factor_value = filled_factor.where(~active_quote, valid_raw_factor)
+        all_df["factor_source_available"] = factor_source_available
+        all_df["factor_observed"] = factor_observed
+        # 兼容旧调用方；新校验必须同时检查上面两个维度。
+        all_df["factor_data_available"] = factor_source_available
+        all_df["$factor"] = factor_value.where(
+            factor_source_available,
+            1.0,
+        )
+
+        # 4. 补前收并计算 $change（涨跌幅）。旧 Qlib 缓存可能没有 pre_close.bin；
+        # 此时用上一有效真实收盘和相邻复权因子反推出除权口径前收：
+        #     theoretical_pre_close = previous_close * previous_factor / current_factor
+        # 这比直接 shift(close) 更能正确处理除权日和连续停牌。
+        previous_valid_close = (
+            pd.to_numeric(all_df["$close"], errors="coerce")
+            .groupby(level="instrument")
+            .transform(lambda values: values.ffill().shift(1))
+        )
+        previous_factor = all_df["$factor"].groupby(level="instrument").shift(1)
+        derived_pre_close = previous_valid_close * previous_factor / all_df["$factor"]
+        derived_pre_close = derived_pre_close.where(
+            np.isfinite(derived_pre_close) & (derived_pre_close > 0)
+        )
+        if "$pre_close" not in all_df.columns:
+            all_df["$pre_close"] = derived_pre_close
+        else:
+            official_pre_close = pd.to_numeric(all_df["$pre_close"], errors="coerce")
+            all_df["$pre_close"] = all_df["$pre_close"].where(
+                np.isfinite(official_pre_close) & (official_pre_close > 0),
+                derived_pre_close,
+            )
+        pre_close = all_df["$pre_close"]
         all_df["$change"] = (all_df["$close"] - pre_close) / pre_close
         # 第一天 $change 设为 0
         all_df["$change"] = all_df["$change"].fillna(0.0)
 
-        # 4. 缺 $factor 的填 1.0（不复权）
-        if "$factor" in all_df.columns:
-            all_df["$factor"] = all_df["$factor"].fillna(1.0)
-        else:
-            all_df["$factor"] = 1.0
+        # 策略使用的连续价格。成交和账户估值仍使用真实未复权 OHLC。
+        for field in ("open", "high", "low", "close", "pre_close"):
+            all_df[f"$adj_{field}"] = all_df[f"${field}"] * all_df["$factor"]
 
         # 5. 标记停牌（$close 为 NaN）
         suspended = all_df["$close"].isna()
@@ -150,6 +248,85 @@ class FileQuoteProvider:
             (all_df.index.get_level_values("datetime") >= self.start_time)
             & (all_df.index.get_level_values("datetime") <= self.end_time)
         ]
+        if all_df.empty:
+            raise ValueError(
+                "Qlib calendar 与请求区间没有交集："
+                f"{self.start_time.date()} ~ {self.end_time.date()}"
+            )
+
+        # 7. 行情完整性。关键文件缺失或请求区间完全没有可用开收盘时，
+        # 不能把证券当作“永久停牌”后静默缩小股票池。
+        coverage_start = getattr(
+            self,
+            "coverage_start_time",
+            self.start_time,
+        )
+        coverage_df = all_df[
+            all_df.index.get_level_values("datetime") >= coverage_start
+        ]
+        coverage: dict[str, dict[str, object]] = {}
+        fatal_issues: list[str] = []
+        for code in self.codes:
+            try:
+                code_df = coverage_df.xs(code, level="instrument")
+            except KeyError:
+                fatal_issues.append(f"{code}: 请求区间无任何记录")
+                continue
+
+            valid_open = pd.to_numeric(
+                code_df["$open"], errors="coerce"
+            ).gt(0)
+            valid_close = pd.to_numeric(
+                code_df["$close"], errors="coerce"
+            ).gt(0)
+            valid_volume = pd.to_numeric(
+                code_df["$volume"], errors="coerce"
+            ).notna()
+            active = valid_open & valid_close
+            market_activity = valid_open | valid_close
+            missing_sources = [
+                field
+                for field in self.CRITICAL_FIELDS
+                if not source_availability[code][field]
+            ]
+            missing_open_rows = int((valid_close & ~valid_open).sum())
+            missing_close_rows = int((valid_open & ~valid_close).sum())
+            missing_volume_rows = int(
+                (market_activity & ~valid_volume).sum()
+            )
+            coverage[code] = {
+                "rows": int(len(code_df)),
+                "active_rows": int(active.sum()),
+                "missing_critical_sources": missing_sources,
+                "close_without_open_rows": missing_open_rows,
+                "open_without_close_rows": missing_close_rows,
+                "active_without_volume_rows": missing_volume_rows,
+                "source_fields": source_availability[code],
+            }
+
+            reasons: list[str] = []
+            if missing_sources:
+                reasons.append("缺文件 " + "/".join(missing_sources))
+            if not active.any():
+                reasons.append("区间内无有效 open+close")
+            if missing_open_rows:
+                reasons.append(f"{missing_open_rows} 行有 close 无 open")
+            if missing_close_rows:
+                reasons.append(f"{missing_close_rows} 行有 open 无 close")
+            if missing_volume_rows:
+                reasons.append(f"{missing_volume_rows} 个活跃行情行缺 volume")
+            if reasons:
+                fatal_issues.append(f"{code}: " + "；".join(reasons))
+
+        self.coverage_diagnostics = coverage
+        if fatal_issues:
+            preview = "；".join(fatal_issues[:8])
+            suffix = f"；另有 {len(fatal_issues) - 8} 只" if len(fatal_issues) > 8 else ""
+            raise ValueError(
+                "回测区间行情数据完整性校验失败，"
+                "拒绝以缩小后的幸存子池继续回测："
+                f"{preview}{suffix}"
+            )
 
         logger.info(
             f"quote_df 构建完成: {all_df.shape[0]} 行 × {all_df.shape[1]} 列, "

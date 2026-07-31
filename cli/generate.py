@@ -25,6 +25,7 @@ from src.strategy_factory.generator import generate_strategy, generate_batch  # 
 from src.backtest.file_exchange import FileFeatureExchange  # noqa: E402
 from src.backtest.runner import DailyBacktestRunner  # noqa: E402
 from src.backtest.costs import CostConfig  # noqa: E402
+from src.utils.paths import QLIB_DIR, REPORTS_DIR  # noqa: E402
 
 
 def _setup_logger():
@@ -33,20 +34,35 @@ def _setup_logger():
 
 
 def _backtest_strategy(strategy, pool, start, end, init_cash, slippage):
-    """跑一次回测，返回 result。"""
+    """跑一次回测，返回 result。参数与 cli/backtest.py 的默认值保持一致。"""
+    import pandas as pd
+
+    history_start = (pd.Timestamp(start) - pd.Timedelta(days=365)).strftime("%Y-%m-%d")
     ex = FileFeatureExchange(
-        codes=pool, start_time=start, end_time=end, provider_uri="data/qlib",
+        codes=pool, start_time=start, end_time=end, provider_uri=QLIB_DIR,
+        history_start_time=history_start,
         deal_price=("$open", "$open"),
+        # open_cost/close_cost 是 Qlib Exchange 遗留参数，实际成本由 CostConfig 计算。
         open_cost=0.0003, close_cost=0.0013,
+        unknown_st_policy="assume_non_st",
     )
-    cost_cfg = CostConfig(commission_rate=0.00015, commission_min=5.0,
-                         stamp_tax_rate=0.001, transfer_fee_rate=0.00001,
-                         slippage_rate=slippage, trade_unit=100,
-                         volume_participation=0.10)
+    cost_cfg = CostConfig(
+        commission_rate=0.00015,
+        commission_min=5.0,
+        stamp_tax_mode="historical",
+        stamp_tax_rate=0.001,
+        transfer_fee_mode="historical",
+        transfer_fee_rate=0.00001,
+        slippage_rate=slippage,
+        trade_unit=100,
+        volume_participation=0.10,
+    )
     runner = DailyBacktestRunner(
         exchange=ex, strategy=strategy,
         init_cash=init_cash, cost_cfg=cost_cfg,
         start_date=start, end_date=end,
+        use_adjusted_signal_prices=True,
+        corporate_action_mode="factor_receivable",
     )
     return runner.run()
 
@@ -141,7 +157,10 @@ def cmd_batch(args):
 
     # 保存 summary
     if args.save:
-        out = Path(f"reports/generate_{Path(args.requests_json).stem if args.requests_json else 'batch'}.json")
+        filename = (
+            f"generate_{Path(args.requests_json).stem if args.requests_json else 'batch'}.json"
+        )
+        out = REPORTS_DIR / filename
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
         print(f"\n📁 摘要: {out}")

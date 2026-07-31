@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Literal
 
 import pandas as pd
 from loguru import logger
@@ -32,34 +32,108 @@ class FileFeatureExchange(Exchange):
         codes: list[str],
         start_time: str | pd.Timestamp,
         end_time: str | pd.Timestamp,
-        provider_uri: str | Path = "data/qlib",
+        provider_uri: str | Path | None = None,
         deal_price: tuple[str, str] = ("$open", "$open"),
         limit_threshold: float = 0.095,  # 默认 9.5%（容忍四舍五入）
         volume_threshold: tuple | None = None,
-        open_cost: float = 0.0003,  # 佣金 + 过户费 买入
-        close_cost: float = 0.0013,  # 佣金 + 印花税 + 过户费 卖出
-        min_cost: float = 5.0,
+        # ⚠ 以下 open_cost / close_cost / min_cost 是 Qlib Exchange 父类遗留参数，
+        # 本项目的实际交易成本全部由 runner 的 CostConfig 独立计算（佣金/印花税/
+        # 过户费/冲击成本）。这些值不会被 DailyBacktestRunner 使用，仅为满足父类
+        # 构造器签名而保留。如需调整成本，请改 CostConfig 而非这里。
+        open_cost: float = 0.0003,  # 未使用：Qlib Exchange 遗留
+        close_cost: float = 0.0013,  # 未使用：Qlib Exchange 遗留
+        min_cost: float = 5.0,  # 未使用：Qlib Exchange 遗留
         impact_cost: float = 0.0,
         trade_unit: int = 100,
         subscribe_fields: list | None = None,
+        history_start_time: str | pd.Timestamp | None = None,
+        unknown_st_policy: Literal["assume_non_st", "block", "raise"] = "assume_non_st",
         **kwargs,
     ) -> None:
         # 1. 构造 quote_df（在调用父类之前）
         provider = FileQuoteProvider(
             codes=codes,
-            start_time=start_time,
+            start_time=history_start_time or start_time,
             end_time=end_time,
             provider_uri=provider_uri,
+            coverage_start_time=start_time,
         )
         self._quote_df_raw = provider.build_quote_df()
+        self.coverage_diagnostics = provider.coverage_diagnostics
         # 计算 A 股涨跌停 flag
-        self._quote_df_raw = compute_limit_flags(self._quote_df_raw)
+        self._quote_df_raw = compute_limit_flags(
+            self._quote_df_raw,
+            unknown_st_policy=unknown_st_policy,
+        )
+        self.unknown_st_policy = unknown_st_policy
+        self.rule_diagnostics = {
+            "rows": int(len(self._quote_df_raw)),
+            "st_status_unknown_rows": int(
+                (~self._quote_df_raw["st_status_known"].astype(bool)).sum()
+            ),
+            "limit_rule_unknown_rows": int(
+                (~self._quote_df_raw["limit_rule_known"].astype(bool)).sum()
+            ),
+        }
+        active_quote = (
+            pd.to_numeric(
+                self._quote_df_raw["$open"],
+                errors="coerce",
+            ).gt(0)
+            | pd.to_numeric(
+                self._quote_df_raw["$close"],
+                errors="coerce",
+            ).gt(0)
+        )
+        factor_available = self._quote_df_raw[
+            "factor_source_available"
+        ].astype(bool)
+        factor_observed = self._quote_df_raw["factor_observed"].astype(bool)
+        factor_value = pd.to_numeric(
+            self._quote_df_raw["$factor"],
+            errors="coerce",
+        )
+        missing_factor = active_quote & (
+            ~factor_available
+            | ~factor_observed
+            | factor_value.isna()
+            | factor_value.le(0)
+        )
+        self.factor_diagnostics = {
+            "active_rows": int(active_quote.sum()),
+            "missing_factor_rows": int(missing_factor.sum()),
+            "missing_factor_codes": sorted(
+                set(
+                    self._quote_df_raw.index.get_level_values("instrument")[
+                        missing_factor.to_numpy()
+                    ].astype(str)
+                )
+            ),
+        }
+        if (
+            unknown_st_policy == "assume_non_st"
+            and self.rule_diagnostics["limit_rule_unknown_rows"] > 0
+        ):
+            logger.warning(
+                "涨跌停规则有 "
+                f"{self.rule_diagnostics['limit_rule_unknown_rows']}/"
+                f"{self.rule_diagnostics['rows']} 行不完整；"
+                "当前按非 ST 假设运行，结果会标记为低置信度。"
+                "可先执行 `python -m cli.data pull --table st_status ...`"
+            )
 
         # 默认订阅的额外字段（$前缀是 Qlib 约定）
         if subscribe_fields is None:
             subscribe_fields = [
-                "$high", "$low", "$amount", "$turnover_rate", "$pe", "$pb",
-                "suspended", "limit_up", "limit_down",
+                "$high", "$low", "$pre_close", "$amount", "$open_volume",
+                "$turnover_rate", "$pe", "$pb",
+                "$adj_open", "$adj_high", "$adj_low", "$adj_close", "$adj_pre_close",
+                "factor_data_available", "factor_source_available", "factor_observed",
+                "suspended", "open_suspended", "close_unavailable",
+                "limit_up", "limit_down",
+                "open_limit_up", "open_limit_down",
+                "limit_up_price", "limit_down_price", "price_limit_rate",
+                "st_status_known", "limit_rule_known",
             ]
 
         # 2. 跳过父类的 get_quote_from_qlib 调用

@@ -12,9 +12,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Optional
-
-import pandas as pd
+from typing import Literal
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -22,19 +20,19 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from loguru import logger
 
+from src.backtest.signals import (
+    ClassStrategy,
+    ExprStrategy,
+    FuncStrategy,
+)
 from src.strategy_factory.llm_client import LLMClient, create_client
 from src.strategy_factory.validator import (
     ValidationResult,
+    get_strategy_class_name,
     validate_expr,
     validate_factor_func,
     validate_full_strategy,
 )
-from src.backtest.signals import (
-    ExprStrategy,
-    FuncStrategy,
-    ClassStrategy,
-)
-
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
 
@@ -76,14 +74,8 @@ def _strip_code_block(text: str) -> str:
         if first_nl > 0:
             text = text[first_nl + 1 :]
         # 去掉结尾的 ```
-        if text.endswith("```"):
-            text = text[:-3]
+        text = text.removesuffix("```")
     return text.strip()
-
-
-def _strip_class_header(text: str) -> str:
-    """从类代码里去掉 Strategy 继承（如果模型加了）。"""
-    return text.replace("(Strategy)", "").replace("(Strategy,)", "")
 
 
 # ============= 主入口 =============
@@ -93,7 +85,7 @@ def generate_strategy(
     form: StrategyForm = "func",
     backend: str = "mock",
     top_n: int = 5,
-    client: Optional[LLMClient] = None,
+    client: LLMClient | None = None,
 ) -> GenerationResult:
     """生成一个策略。
 
@@ -122,7 +114,7 @@ def generate_strategy(
             system=f"请只返回代码，不要解释。form={form}",
             temperature=0.7, max_tokens=2048,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - LLM backend exceptions are not uniform.
         logger.error(f"LLM 调用失败: {e}")
         return GenerationResult(
             form=form, code="", strategy=None, validation=ValidationResult(ok=False, error=str(e)),
@@ -154,38 +146,16 @@ def generate_strategy(
         if form == "expr":
             strategy = ExprStrategy(code, top_n=top_n)
         elif form == "func":
-            namespace: dict = {"pd": pd, "np": __import__("numpy")}
-            exec(code, namespace)
-            func = namespace.get("factor_func")
-            if func is None:
-                raise ValueError("未找到 factor_func")
-            strategy = FuncStrategy(func, top_n=top_n)
+            # 源码保留为数据，验证期和回测期都只在受限子进程执行。
+            strategy = FuncStrategy(code, top_n=top_n)
         else:  # class
-            # 注入 Strategy 基类
-            from src.backtest.runner import Strategy
-            namespace = {"pd": pd, "np": __import__("numpy"), "Strategy": Strategy}
-            code = _strip_class_header(code)
-            # 记录 namespace 里的 class 数（before）
-            before_classes = {k: v for k, v in namespace.items() if isinstance(v, type)}
-            exec(code, namespace)
-            # 找新增的 class
-            new_classes = {
-                k: v for k, v in namespace.items()
-                if isinstance(v, type) and k not in before_classes
-            }
-            if not new_classes:
-                # 兜底：找名字不是 Strategy 的类
-                new_classes = {
-                    k: v for k, v in namespace.items()
-                    if isinstance(v, type) and k != "Strategy"
-                }
-            if not new_classes:
-                raise ValueError("未找到用户策略类")
-            # 取第一个
-            user_cls = next(iter(new_classes.values()))
-            instance = user_cls()
-            strategy = ClassStrategy(instance)
-    except Exception as e:
+            class_name = (
+                validation.parsed
+                if isinstance(validation.parsed, str)
+                else get_strategy_class_name(code)
+            )
+            strategy = ClassStrategy(code, class_name=class_name)
+    except Exception as e:  # noqa: BLE001 - return a structured generation failure.
         logger.error(f"适配失败: {e}")
         return GenerationResult(
             form=form, code=code, strategy=None,
@@ -194,7 +164,7 @@ def generate_strategy(
             error=str(e),
         )
 
-    logger.info(f"✅ 策略生成成功")
+    logger.info("✅ 策略生成成功")
     return GenerationResult(
         form=form, code=code, strategy=strategy, validation=validation,
         backend=client.backend, model=resp.model, user_request=user_request,
