@@ -1,0 +1,106 @@
+# QuantFactory ResearchProtocol (PLAN §7 M0)
+# name: default
+# version: 0.0.1
+# content_hash: <由 to_yaml 写入时自动重算>
+# created_at: <写入时自动填>
+# author: <签字人>
+#
+# 此文件是 ResearchProtocol 的"出生证明"——所有标 TBD-USER 的字段
+# 必须在 M0 阶段由用户签字后才能用于 RESEARCH 运行。当前所有 9 项
+# 决策（PLAN §1.3）均未决，因此本协议 is_decided() = False。
+#
+# 9 项 TBD-USER 决策项（必须由用户回答后才能晋级 RESEARCH_CANDIDATE）：
+#   1. backtest_kernel        回测内核：self_built / qlib_native
+#   2. default_universe       默认股票池（指数成分 / 静态清单 / 条件筛选）
+#   3. benchmark              默认基准（代码 + 是否全收益指数）
+#   4. aum                    研究资金规模（元）
+#   5. single_name_weight_cap 单票权重上限（0~1）
+#   6. turnover_cap           日 / 年换手上限
+#   7. liquidity_floor        最低日成交额 + 最大成交参与率
+#   8. locked_oos_window      锁定 OOS 区间 + 最低有效样本量
+#   9. web_deployment_scope   Web 部署范围：local_only / lan / public
+#
+# 维护建议：修改本文件后用 ``cli.protocol`` 重写并重算 hash；不要
+# 手改 content_hash / version 字段。
+
+# ============= 9 项 TBD-USER 决策 =============
+
+backtest_kernel: TBD-USER          # 1
+default_universe: TBD-USER         # 2
+
+benchmark:                          # 3
+  code: TBD-USER                   # 例 "000300.SH"（沪深300）
+  total_return: TBD-USER           # True=全收益指数, False=价格指数
+  risk_free_code: ""               # 例 "国债ETF"；可空
+
+aum: TBD-USER                       # 4（元）
+
+single_name_weight_cap: TBD-USER    # 5（0~1）
+
+turnover_cap:                       # 6
+  daily_max: TBD-USER               # 0~1
+  annual_max: TBD-USER              # 0~1
+
+liquidity_floor:                    # 7
+  min_avg_daily_amount: TBD-USER    # 元
+  max_participation_rate: TBD-USER  # 0~1
+
+locked_oos_window:                  # 8
+  train_start: TBD-USER
+  train_end: TBD-USER
+  valid_end: TBD-USER
+  locked_oos_start: TBD-USER
+  locked_oos_end: TBD-USER
+  min_effective_n: TBD-USER
+
+web_deployment_scope: TBD-USER     # 9
+
+# ============= 已硬性确认的约束（PLAN §1.2 / §7 M0） =============
+
+name: default
+version: 0.0.1
+content_hash: ""
+created_at: ""
+author: ""
+
+tushare_credit_limit: 2100         # 积分上限（白名单强制）
+no_short: true                      # 无做空
+no_leverage: true                   # 无杠杆
+ai_locked_oos_blocked: true         # AI 不得接触锁定测试集
+shadow_no_real_orders: true         # 影子验证不下单
+
+# ============= 已硬性确认的具体规则 =============
+
+cost:                               # PLAN §6.3 成本模型
+  commission_bps: 15.0              # 佣金 万1.5
+  commission_min: 5.0               # 最低 5 元
+  stamp_tax_bps: 10.0               # 印花税 千1（卖出）
+  transfer_fee_bps: 1.0             # 过户费 万0.1
+  slippage_bps: 10.0                # 滑点 0.1%
+  impact_enabled: true
+  stress_multiplier: 2.0            # 压力测试 = 基础 × 2
+
+execution:                          # PLAN §7 M2 时序
+  signal_decision_time: close
+  execution_time: open_next
+  holding_period_days: TBD-USER     # 与 turnover_cap 联动
+  rebalance_freq_days: TBD-USER
+
+trial_budget:                       # PLAN §7 M6 试验预算
+  max_candidates: 200
+  max_wallclock_seconds: 3600
+  max_family_size: 50
+
+promotion_gate:                     # PLAN §7 M7 晋级硬门禁
+  min_wf_robustness: 0.6
+  min_cpcv_ci_low: 0.0
+  max_holm_p_adjusted: 0.05
+  min_param_plateau: 0.4
+  min_capacity_aum: 10000000.0
+  min_locked_oos_effective_n: 60
+
+human_approval:                     # PLAN §7 M8 / M9 人工审批
+  freeze_requires_signature: true
+  export_requires_signature: true
+  forward_observation_days: 60
+  engineering_observation_days: 20
