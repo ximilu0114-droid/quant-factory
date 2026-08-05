@@ -42,6 +42,7 @@ from src.anti_overfit.cpcv import (
     t_test_sharpe_gt_zero,
 )
 from src.anti_overfit.composite import OverfitRiskReport, compute_overfit_risk
+from src.anti_overfit.credibility import EXPERIMENTAL, is_promotable
 from src.anti_overfit.robustness import ParamSpec, parameter_plateau
 from src.anti_overfit.splitter import (
     DateRange,
@@ -96,6 +97,10 @@ class OrchestratorReport:
     risk_level: str = ""
     risk_notes: list[str] = field(default_factory=list)
 
+    # 新增（PLAN §10 P1）：可信度标签 + 晋级开关
+    credibility: str = EXPERIMENTAL
+    promotion_allowed: bool = False
+
     # 时间
     started_at: str = ""
     finished_at: str = ""
@@ -121,9 +126,15 @@ class OrchestratorReport:
             "risk_score": self.risk_score,
             "risk_level": self.risk_level,
             "risk_notes": list(self.risk_notes),
+            "credibility": self.credibility,
+            "promotion_allowed": self.promotion_allowed,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
+
+    def can_promote(self) -> bool:
+        """是否允许晋级。PLAN §10 P1：当前必返回 False。"""
+        return is_promotable(self)
 
 
 async def _run_p51_test_segment(
@@ -432,6 +443,10 @@ async def run_full_anti_overfit(
     report.risk_score = risk.score
     report.risk_level = risk.risk_level
     report.risk_notes = risk.notes
+    # 防御性兜底：万一上游改坏了 credibility，强制回到 EXPERIMENTAL。
+    # PLAN §10 P1：在 M0–M4 完整门禁落地前，P5 结果禁止晋级。
+    report.credibility = EXPERIMENTAL
+    report.promotion_allowed = is_promotable(report)
     report.finished_at = datetime.now().isoformat()
     _emit("done", score=risk.score, level=risk.risk_level)
     return report

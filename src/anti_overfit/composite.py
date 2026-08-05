@@ -29,6 +29,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from src.anti_overfit.credibility import EXPERIMENTAL, is_promotable
+
 
 @dataclass
 class DefenseScores:
@@ -55,7 +57,15 @@ class DefenseScores:
 
 @dataclass
 class OverfitRiskReport:
-    """综合过拟合风险评估报告。"""
+    """综合过拟合风险评估报告。
+
+    新增字段（PLAN §10 P1）：
+    - ``credibility``: 可信度标签。``compute_overfit_risk`` 当前固定写
+      ``"EXPERIMENTAL"``，因为 CPCV/WF/Holm/容量算法在 M0–M4 门禁落
+      地前有已知缺陷（PLAN §4 #1–4），综合分不可用于晋级判断。
+    - ``promotion_allowed``: 是否允许晋级到 ``RESEARCH_CANDIDATE``。
+      当前永远为 ``False``，由 ``credibility`` 白名单统一控制。
+    """
     strategy_name: str
     score: float  # 0=高风险, 1=低风险
     risk_level: str  # "low" / "medium" / "high"
@@ -63,6 +73,9 @@ class OverfitRiskReport:
     subscores: dict[str, float]
     raw: DefenseScores
     notes: list[str]
+    # 新增（PLAN §10 P1）
+    credibility: str = EXPERIMENTAL
+    promotion_allowed: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -73,7 +86,13 @@ class OverfitRiskReport:
             "subscores": self.subscores,
             "raw": self.raw.to_dict(),
             "notes": list(self.notes),
+            "credibility": self.credibility,
+            "promotion_allowed": self.promotion_allowed,
         }
+
+    def can_promote(self) -> bool:
+        """是否允许晋级到下一步研究流程。PLAN §10 P1：当前必返回 False。"""
+        return is_promotable(self)
 
 
 WEIGHTS: dict[str, float] = {
@@ -200,11 +219,13 @@ def compute_overfit_risk(
     if s56 < 0.4:
         notes.append(f"⚠ P5.6 plateau_ratio {p56_plateau_ratio:.2f} < 0.4，参数高原小，可能过拟合最优")
     if level == "low":
-        notes.append(f"✅ 综合过拟合风险 {score:.2f} 较低，可考虑小规模实盘")
+        # NOTE（PLAN §10 P1）：risk_level 仅描述反过拟合防线得分的高低，
+        # 不构成"可实盘"建议；本报告被强制打 EXPERIMENTAL 标签、禁止晋级。
+        notes.append(f"⚠ 综合过拟合防线分 {score:.2f} 较低，但本结果仍属 EXPERIMENTAL，禁止晋级")
     elif level == "medium":
-        notes.append(f"🟡 综合过拟合风险 {score:.2f} 中等，建议更多验证（如增加 WF 窗口数）")
+        notes.append(f"⚠ 综合过拟合风险 {score:.2f} 中等，建议更多验证（如增加 WF 窗口数）")
     else:
-        notes.append(f"❌ 综合过拟合风险 {score:.2f} 较高，**强烈不建议实盘**")
+        notes.append(f"⚠ 综合过拟合风险 {score:.2f} 较高，**不构成晋级依据**")
 
     raw = DefenseScores(
         p51_test_sharpe=p51_test_sharpe,

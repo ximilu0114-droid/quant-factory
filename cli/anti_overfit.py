@@ -212,6 +212,14 @@ async def cmd_run(args):
 
 
 def _print_text_summary(report):
+    # PLAN §10 P1：当前 P5 输出必须打 EXPERIMENTAL 标签并禁止晋级。
+    # 这条 banner 必须在头部最显眼位置，避免"risk_level=low ⇒ 可实盘"的误读。
+    print()
+    print("!" * 70)
+    print("!  ⚠  EXPERIMENTAL — 当前 P5 反过拟合输出禁止晋级 (PLAN §10 P1)")
+    print(f"!  credibility: {report.credibility}  |  promotion_allowed: {report.promotion_allowed}")
+    print(f"!  can_promote(): {report.can_promote()}")
+    print("!" * 70)
     print("\n" + "=" * 70)
     print(f"  策略: {report.strategy_name}")
     print(f"  区间: {report.start} ~ {report.end}")
@@ -237,6 +245,13 @@ def _print_text_summary(report):
         print("\n  提示:")
         for note in report.risk_notes:
             print(f"    {note}")
+    # 尾部再次提醒：不要把 low/medium 当作可实盘结论
+    print()
+    print("!" * 70)
+    print("!  再次提醒：以上所有指标仅供方法调试，禁止据此晋级或实盘")
+    print(f"!  credibility={report.credibility}  promotion_allowed={report.promotion_allowed}")
+    print("!  完成 M0–M4 门禁前 (PLAN §10)，本输出永久标记为实验性")
+    print("!" * 70)
     print()
 
 

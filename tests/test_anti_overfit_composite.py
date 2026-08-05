@@ -88,7 +88,8 @@ def test_compute_perfect_strategy():
     assert r.score == 1.0
     assert r.risk_level == "low"
     assert r.subscores["p5.1"] == 1.0
-    assert any("可考虑小规模实盘" in n for n in r.notes)
+    # PLAN §10 P1：低分也禁止晋级；notes 文案必须明确表达这点
+    assert any("EXPERIMENTAL" in n and "禁止晋级" in n for n in r.notes)
 
 
 def test_compute_bad_strategy():

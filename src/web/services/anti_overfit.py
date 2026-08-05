@@ -219,4 +219,7 @@ async def run(
         "p56_plateau_ratio": report.p56_plateau_ratio,
         "p56_rating": report.p56_rating,
         "risk_notes": list(report.risk_notes),
+        # PLAN §10 P1：P5 当前为 EXPERIMENTAL，禁止晋级
+        "credibility": report.credibility,
+        "promotion_allowed": report.promotion_allowed,
     }

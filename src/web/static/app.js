@@ -1514,11 +1514,23 @@ function renderAntiOverfitSummary(result) {
   const fmt = (v, unit = "") => (v == null || !isFinite(v)) ? "—" : `${Number(v).toFixed(3)}${unit}`;
   const pct = v => v == null ? "—" : `${(v * 100).toFixed(1)}%`;
 
+  // PLAN §10 P1：P5 输出当前为 EXPERIMENTAL，禁止晋级。
+  // 用顶部醒目 banner 阻断 "low risk ⇒ 可实盘" 的误读。
+  const credibility = result.credibility || "EXPERIMENTAL";
+  const promotionAllowed = result.promotion_allowed === true;
+  const bannerStyle = promotionAllowed
+    ? "background:#1a3d1a;border:1px solid #2a5a2a;color:#7fd07f;padding:10px 14px;border-radius:6px;margin-bottom:12px;font-weight:600;"
+    : "background:#3d1a1a;border:1px solid #7a2a2a;color:#ff9b9b;padding:10px 14px;border-radius:6px;margin-bottom:12px;font-weight:600;";
+  const bannerText = promotionAllowed
+    ? `✅ credibility=${esc(credibility)}，允许晋级`
+    : `⚠ EXPERIMENTAL — 当前 P5 输出禁止晋级 (credibility=${esc(credibility)}, promotion_allowed=false)。详见 PLAN §10 P1。`;
+
   box.innerHTML = `
+    <div style="${bannerStyle}">${bannerText}</div>
     <div class="kv-grid">
       <div class="kv"><div class="kv-label">综合风险分</div>
         <div class="kv-value ${color}" style="font-size: 32px;">${fmt(score)}</div>
-        <div class="kv-sub">${level === "low" ? "✅ 低风险" : level === "medium" ? "🟡 中等" : "❌ 高风险"}</div>
+        <div class="kv-sub">${level === "low" ? "⚠ 低分（仍属 EXPERIMENTAL）" : level === "medium" ? "🟡 中等" : "❌ 高风险"}</div>
       </div>
       <div class="kv"><div class="kv-label">P5.1 test 夏普</div><div class="kv-value">${fmt(result.p51_test_sharpe)}</div></div>
       <div class="kv"><div class="kv-label">P5.2 WF 稳健性</div><div class="kv-value">${fmt(result.p52_robustness)}</div></div>
