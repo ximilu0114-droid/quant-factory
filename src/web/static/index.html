@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuantFactory</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@300;400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+</head>
+<body>
+  <div class="app">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <span class="mark-dot"></span>
+          <span class="mark-dot"></span>
+          <span class="mark-dot"></span>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">QuantFactory</div>
+          <div class="brand-sub">AI Strategy Factory</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <a href="#dashboard" class="nav-item" data-panel="dashboard">
+          <span class="nav-icon">◉</span><span>Dashboard</span>
+        </a>
+        <a href="#data" class="nav-item" data-panel="data">
+          <span class="nav-icon">▤</span><span>数据</span>
+        </a>
+        <a href="#universe" class="nav-item" data-panel="universe">
+          <span class="nav-icon">◇</span><span>股票池</span>
+        </a>
+        <a href="#generate" class="nav-item" data-panel="generate">
+          <span class="nav-icon">✦</span><span>AI 工厂</span>
+        </a>
+        <a href="#strategies" class="nav-item" data-panel="strategies">
+          <span class="nav-icon">▣</span><span>策略库</span>
+        </a>
+        <a href="#backtest" class="nav-item" data-panel="backtest">
+          <span class="nav-icon">▶</span><span>回测</span>
+        </a>
+        <a href="#optimize" class="nav-item" data-panel="optimize">
+          <span class="nav-icon">⟳</span><span>优化</span>
+        </a>
+        <a href="#anti-overfit" class="nav-item" data-panel="anti-overfit">
+          <span class="nav-icon">⛨</span><span>反过拟合</span>
+        </a>
+        <a href="#reports" class="nav-item" data-panel="reports">
+          <span class="nav-icon">▥</span><span>报告</span>
+        </a>
+        <a href="#settings" class="nav-item" data-panel="settings">
+          <span class="nav-icon">⚙</span><span>设置</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-dot" id="ws-status"></div>
+        <span class="status-text" id="ws-status-text">未连接</span>
+      </div>
+    </aside>
+
+    <!-- Main -->
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title" id="topbar-title">Dashboard</div>
+        <div class="topbar-right">
+          <span class="ts" id="ts-now"></span>
+        </div>
+      </header>
+
+      <div class="content" id="content">
+        <!-- 各 panel 容器 -->
+        <section class="panel" id="panel-dashboard"></section>
+        <section class="panel hidden" id="panel-data"></section>
+        <section class="panel hidden" id="panel-universe"></section>
+        <section class="panel hidden" id="panel-generate"></section>
+        <section class="panel hidden" id="panel-strategies"></section>
+        <section class="panel hidden" id="panel-backtest"></section>
+        <section class="panel hidden" id="panel-optimize"></section>
+        <section class="panel hidden" id="panel-anti-overfit"></section>
+        <section class="panel hidden" id="panel-reports"></section>
+        <section class="panel hidden" id="panel-settings"></section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
