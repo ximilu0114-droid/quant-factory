@@ -1268,14 +1268,21 @@ RENDERERS.optimize = function () {
             <input id="opt-trials" type="number" value="20" min="1" max="500" />
           </div>
           <div class="field">
-            <label>train_end</label>
-            <input id="opt-train-end" placeholder="2024-09-30" />
+            <label>train 比例 (默认 0.7)</label>
+            <input id="opt-train-ratio" type="number" step="0.05" min="0.05" max="0.95" value="0.7" />
           </div>
         </div>
-        <div class="field">
-          <label>valid_end</label>
-          <input id="opt-valid-end" placeholder="2024-12-31" />
+        <div class="field-row">
+          <div class="field">
+            <label>train_end <span class="dim">(留空 = 按 train 比例推导)</span></label>
+            <input id="opt-train-end" placeholder="例 2024-09-30；留空则按 train 比例 + start/end 自动切 (PLAN §10 P2)" />
+          </div>
+          <div class="field">
+            <label>valid_end</label>
+            <input id="opt-valid-end" placeholder="2024-12-31" />
+          </div>
         </div>
+        <div id="opt-train-split-preview" class="dim mt-1" style="font-size:12px;"></div>
         <button class="btn btn-primary" id="opt-param-btn">开始寻优</button>
         <div class="progress mt-2"><div class="progress-bar" id="opt-param-bar"></div></div>
         <div class="log mt-2" id="opt-param-log"></div>
@@ -1341,6 +1348,12 @@ RENDERERS.optimize = function () {
   populatePoolSelect("#opt-pool", "opt-pool-hint");
   populatePoolSelect("#ci-pool", "ci-pool-hint");
   restoreActiveJobsForPanel("optimize");
+  // PLAN §10 P2：start/end/train_ratio 变化时刷新 train/valid 切分预览
+  ["bt-start", "bt-end", "opt-train-ratio"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("input", _previewTrainSplit);
+  });
+  _previewTrainSplit();
 };
 
 function _poolPayload(selectId) {
@@ -1350,6 +1363,29 @@ function _poolPayload(selectId) {
   return { pool_name: null, pool_csv: "" };
 }
 
+// PLAN §10 P2：纯前端预览，按 start/end + train_ratio 推导 train_end，
+// 与后端 make_default_train_end 行为一致（取整 + 夹紧到 [start+1, end-1]）。
+function _previewTrainSplit() {
+  // 优化面板没有自己的 start/end 输入，共享 backtest 面板的 bt-start / bt-end
+  const start = (document.getElementById("bt-start") || {}).value || "";
+  const end = (document.getElementById("bt-end") || {}).value || "";
+  const ratio = parseFloat((document.getElementById("opt-train-ratio") || {}).value) || 0.7;
+  const out = document.getElementById("opt-train-split-preview");
+  if (!start || !end || !out) return;
+  const s = new Date(start);
+  const e = new Date(end);
+  if (!(s < e)) {
+    out.textContent = "⚠ start 必须早于 end";
+    return;
+  }
+  const totalDays = Math.floor((e - s) / 86400000);
+  let cutDays = Math.floor(totalDays * ratio);
+  cutDays = Math.max(1, Math.min(totalDays - 1, cutDays));
+  const cutDate = new Date(s.getTime() + cutDays * 86400000);
+  const validStart = new Date(cutDate.getTime() + 86400000);
+  out.textContent = `[PLAN §10 P2] 推导：train ${start} ~ ${cutDate.toISOString().slice(0, 10)}  |  valid ${validStart.toISOString().slice(0, 10)} ~ ${end}  (ratio=${ratio})`;
+}
+
 async function startOptParam() {
   const strategy = $("#opt-strategy").value;
   const mode = $("#opt-mode").value;
@@ -1357,6 +1393,7 @@ async function startOptParam() {
   const objective = $("#opt-objective").value;
   const train_end = $("#opt-train-end").value.trim();
   const valid_end = $("#opt-valid-end").value.trim();
+  const train_ratio = parseFloat($("#opt-train-ratio").value) || 0.7;
   const logEl = $("#opt-param-log");
   const barEl = $("#opt-param-bar");
   const resultsEl = $("#opt-param-results");
@@ -1366,7 +1403,7 @@ async function startOptParam() {
     title: `参数寻优 (${strategy}, ${mode})`,
     panel: "optimize",
     start: () => api.post("/api/optimize/param", {
-      strategy, mode, trials, objective, train_end, valid_end,
+      strategy, mode, trials, objective, train_end, valid_end, train_ratio,
       ..._poolPayload("#opt-pool"),
     }),
     logEl, progressBarEl: barEl, progressEl: null, metricEl: null,
