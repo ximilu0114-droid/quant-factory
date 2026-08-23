@@ -5,54 +5,71 @@
 每个路由处理同步 API 即可；长任务（拉数/回测/AI）通过 ``jobs.run_coro_as_job``
 调度，客户端用 ``/ws/{job_id}`` 收实时进度。
 """
+
 from __future__ import annotations
 
-import asyncio
 import json
-import shutil
 import sys
-from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from fastapi import (
     Body,
     FastAPI,
     File,
+    Header,
     HTTPException,
     Query,
-    Request,
     UploadFile,
 )
-from fastapi.responses import JSONResponse
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from loguru import logger  # noqa: E402
 
-from src.utils.paths import (  # noqa: E402
+from src.data_access import DataAccessDenied
+from src.utils.paths import (
     BACKTEST_REPORTS_DIR,
-    DATA_DIR,
-    QLIB_DIR,
-    RAW_DIR,
     REPORTS_DIR,
-    UNIVERSE_DIR,
-    ensure_dirs,
 )
-from src.web import jobs  # noqa: E402
-from src.web.services import (  # noqa: E402
-    dashboard as dashboard_svc,
-    data as data_svc,
-    universe as universe_svc,
-    strategies as strategies_svc,
-    generate as generate_svc,
-    backtest as backtest_svc,
-    optimize as optimize_svc,
-    reports as reports_svc,
-    settings as settings_svc,
+from src.web import jobs
+from src.web.job_registry import PersistentJobError
+from src.web.services import (
     anti_overfit as anti_overfit_svc,
+)
+from src.web.services import (
+    backtest as backtest_svc,
+)
+from src.web.services import (
+    dashboard as dashboard_svc,
+)
+from src.web.services import (
+    data as data_svc,
+)
+from src.web.services import (
+    generate as generate_svc,
+)
+from src.web.services import (
+    optimize as optimize_svc,
+)
+from src.web.services import (
+    reports as reports_svc,
+)
+from src.web.services import (
+    settings as settings_svc,
+)
+from src.web.services import (
+    strategies as strategies_svc,
+)
+from src.web.services import (
+    universe as universe_svc,
+)
+from src.web.services import (
+    workflow as workflow_svc,
+)
+from src.web.services._paths import (
+    UnsafeWebPath,
+    resolve_descendant,
 )
 
 
@@ -71,26 +88,45 @@ def register_routers(app: FastAPI) -> None:
     ) -> dict:
         return await dashboard_svc.nav_history(run_id)
 
+    @app.get("/api/workflow")
+    async def api_workflow() -> dict:
+        """Return the fail-closed seven-stage workbench projection."""
+        return await workflow_svc.summary()
+
     # ============= 数据 =============
 
     @app.get("/api/data/status")
     async def api_data_status() -> dict:
-        return await data_svc.status()
+        try:
+            return await data_svc.status()
+        except DataAccessDenied as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
 
     @app.post("/api/data/pull")
-    async def api_data_pull(payload: dict = Body(default={})) -> dict:
+    async def api_data_pull(
+        payload: dict = Body(default={}),  # noqa: B008
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
         """触发 Tushare 拉数。返回 job_id，前端订阅 /ws/{job_id}。"""
-        job = await jobs.run_coro_as_job("data.pull", lambda j: data_svc.pull(j, **payload))
+        job = await _run_persistent_job(
+            "data.pull",
+            payload,
+            idempotency_key,
+            lambda j: data_svc.pull(j, **payload),
+        )
         return {"job_id": job.job_id, "name": job.name}
 
     @app.post("/api/data/convert")
-    async def api_data_convert(payload: dict = Body(default={})) -> dict:
-        job = await jobs.run_coro_as_job("data.convert", lambda j: data_svc.convert(j, **payload))
-        return {"job_id": job.job_id, "name": job.name}
-
-    @app.post("/api/data/pull-st-status")
-    async def api_data_pull_st(payload: dict = Body(default={})) -> dict:
-        job = await jobs.run_coro_as_job("data.pull_st", lambda j: data_svc.pull_st_status(j, **payload))
+    async def api_data_convert(
+        payload: dict = Body(default={}),  # noqa: B008
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        job = await _run_persistent_job(
+            "data.convert",
+            payload,
+            idempotency_key,
+            lambda j: data_svc.convert(j, **payload),
+        )
         return {"job_id": job.job_id, "name": job.name}
 
     # ============= 股票池 =============
@@ -104,13 +140,13 @@ def register_routers(app: FastAPI) -> None:
         return await universe_svc.get_one(name)
 
     @app.post("/api/universe/upload")
-    async def api_universe_upload(file: UploadFile = File(...)) -> dict:
+    async def api_universe_upload(file: UploadFile = File(...)) -> dict:  # noqa: B008
         """上传自定义股票池 CSV。"""
         contents = await file.read()
         return await universe_svc.upload_csv(contents, file.filename or "stock_pool.csv")
 
     @app.put("/api/universe")
-    async def api_universe_set(payload: dict = Body(...)) -> dict:
+    async def api_universe_set(payload: dict = Body(...)) -> dict:  # noqa: B008
         return await universe_svc.set_active(payload)
 
     # ============= 策略库 =============
@@ -129,34 +165,74 @@ def register_routers(app: FastAPI) -> None:
     # ============= AI 工厂 =============
 
     @app.post("/api/generate")
-    async def api_generate(payload: dict = Body(...)) -> dict:
-        job = await jobs.run_coro_as_job("generate", lambda j: generate_svc.generate(j, **payload))
+    async def api_generate(
+        payload: dict = Body(...),  # noqa: B008
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        job = await _run_persistent_job(
+            "generate",
+            payload,
+            idempotency_key,
+            lambda j: generate_svc.generate(j, **payload),
+        )
         return {"job_id": job.job_id, "name": job.name}
 
     # ============= 回测 =============
 
     @app.post("/api/backtest")
-    async def api_backtest(payload: dict = Body(...)) -> dict:
-        job = await jobs.run_coro_as_job("backtest", lambda j: backtest_svc.run(j, **payload))
+    async def api_backtest(
+        payload: dict = Body(...),  # noqa: B008
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        job = await _run_persistent_job(
+            "backtest",
+            payload,
+            idempotency_key,
+            lambda j: backtest_svc.run(j, **payload),
+        )
         return {"job_id": job.job_id, "name": job.name}
 
     # ============= 优化 =============
 
     @app.post("/api/optimize/param")
-    async def api_optimize_param(payload: dict = Body(...)) -> dict:
-        job = await jobs.run_coro_as_job("optimize.param", lambda j: optimize_svc.param(j, **payload))
+    async def api_optimize_param(
+        payload: dict = Body(...),  # noqa: B008
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        job = await _run_persistent_job(
+            "optimize.param",
+            payload,
+            idempotency_key,
+            lambda j: optimize_svc.param(j, **payload),
+        )
         return {"job_id": job.job_id, "name": job.name}
 
     @app.post("/api/optimize/code-iter")
-    async def api_optimize_code_iter(payload: dict = Body(...)) -> dict:
-        job = await jobs.run_coro_as_job("optimize.code_iter", lambda j: optimize_svc.code_iter(j, **payload))
+    async def api_optimize_code_iter(
+        payload: dict = Body(...),  # noqa: B008
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        job = await _run_persistent_job(
+            "optimize.code_iter",
+            payload,
+            idempotency_key,
+            lambda j: optimize_svc.code_iter(j, **payload),
+        )
         return {"job_id": job.job_id, "name": job.name}
 
     # ============= P5 反过拟合 =============
 
     @app.post("/api/anti-overfit/run")
-    async def api_anti_overfit_run(payload: dict = Body(...)) -> dict:
-        job = await jobs.run_coro_as_job("anti_overfit.run", lambda j: anti_overfit_svc.run(j, **payload))
+    async def api_anti_overfit_run(
+        payload: dict = Body(...),  # noqa: B008
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        job = await _run_persistent_job(
+            "anti_overfit.run",
+            payload,
+            idempotency_key,
+            lambda j: anti_overfit_svc.run(j, **payload),
+        )
         return {"job_id": job.job_id, "name": job.name}
 
     @app.get("/api/anti-overfit/list")
@@ -178,7 +254,13 @@ def register_routers(app: FastAPI) -> None:
 
     @app.get("/api/anti-overfit/{strategy}/{run_id}")
     async def api_anti_overfit_get(strategy: str, run_id: str) -> dict:
-        f = BACKTEST_REPORTS_DIR / "anti_overfit" / strategy / f"{run_id}.json"
+        try:
+            f = resolve_descendant(
+                BACKTEST_REPORTS_DIR / "anti_overfit",
+                Path(strategy) / f"{run_id}.json",
+            )
+        except UnsafeWebPath:
+            raise HTTPException(404, "报告不存在") from None
         if not f.exists():
             raise HTTPException(404, f"报告不存在: {f}")
         return json.loads(f.read_text(encoding="utf-8"))
@@ -213,7 +295,7 @@ def register_routers(app: FastAPI) -> None:
         return await settings_svc.get()
 
     @app.put("/api/settings")
-    async def api_settings_set(payload: dict = Body(...)) -> dict:
+    async def api_settings_set(payload: dict = Body(...)) -> dict:  # noqa: B008
         return await settings_svc.set(payload)
 
     # ============= Jobs 状态查询 =============
@@ -222,7 +304,31 @@ def register_routers(app: FastAPI) -> None:
     async def api_jobs_list() -> dict:
         return {"jobs": jobs.list_jobs()}
 
+    @app.get("/api/jobs/{job_id}")
+    async def api_jobs_get(job_id: str) -> dict:
+        try:
+            history = jobs.get_job_history(job_id)
+        except PersistentJobError:
+            history = None
+        if history is None:
+            raise HTTPException(404, "job 不存在")
+        return history
+
     @app.post("/api/jobs/{job_id}/cancel")
     async def api_jobs_cancel(job_id: str) -> dict:
         ok = await jobs.cancel_job(job_id)
         return {"ok": ok, "job_id": job_id}
+
+
+async def _run_persistent_job(name: str, payload: dict, idempotency_key: str, factory):
+    """Bind the exact request to one durable Web job identity."""
+    request_hash = jobs.canonical_job_request_hash(name, payload)
+    try:
+        return await jobs.run_coro_as_job(
+            name,
+            factory,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+        )
+    except PersistentJobError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None

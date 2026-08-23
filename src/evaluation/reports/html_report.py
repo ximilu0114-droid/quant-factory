@@ -1,7 +1,10 @@
-"""HTML 报告生成（聚宽风格）。"""
+"""HTML 量化研究报告生成。"""
+
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 
@@ -14,16 +17,13 @@ from src.evaluation.metrics import (
     compute_drawdown_series,
     compute_monthly_returns,
 )
-from src.evaluation.attribution import (
-    compute_industry_exposure,
-)
 from src.evaluation.reports.charts.plotly_charts import (
-    equity_curve,
+    daily_returns_hist,
     drawdown_curve,
-    monthly_heatmap,
+    equity_curve,
     industry_exposure_stacked,
     industry_pie,
-    daily_returns_hist,
+    monthly_heatmap,
 )
 
 
@@ -54,9 +54,16 @@ def _metric_color(metric_name: str, value: float) -> str:
     """根据指标和值决定颜色。"""
     if np.isnan(value):
         return "#7f7f7f"
-    if metric_name in ("total_return", "annual_return", "sharpe", "calmar",
-                       "information_ratio", "win_rate", "profit_loss_ratio",
-                       "alpha"):
+    if metric_name in (
+        "total_return",
+        "annual_return",
+        "sharpe",
+        "calmar",
+        "information_ratio",
+        "win_rate",
+        "profit_loss_ratio",
+        "alpha",
+    ):
         return "#2ca02c" if value > 0 else "#d62728"
     if metric_name in ("max_drawdown",):
         return "#d62728" if value < 0 else "#7f7f7f"
@@ -76,8 +83,10 @@ def render_html_report(
     orders: list | None = None,
     corporate_actions: list | None = None,
     assumptions: dict | None = None,
+    point_in_time_industry_exposure: pd.DataFrame | None = None,
+    industry_provenance: Mapping[str, object] | None = None,
 ) -> str:
-    """渲染聚宽风格 HTML 报告。"""
+    """渲染本地量化研究 HTML 报告。"""
     safe_strategy_name = escape(str(strategy_name))
     plotly_js_version = escape(get_plotlyjs_version())
     orders = orders or []
@@ -88,7 +97,31 @@ def render_html_report(
     daily_ret = nav.pct_change(fill_method=None).dropna()
     drawdown = compute_drawdown_series(nav)
     monthly_ret = compute_monthly_returns(nav)
-    industry_expo = compute_industry_exposure(holdings, nav)
+    if (point_in_time_industry_exposure is None) != (industry_provenance is None):
+        raise ValueError("逐日行业暴露与 industry_provenance 必须同时提供")
+    if point_in_time_industry_exposure is None:
+        industry_expo = pd.DataFrame()
+        industry_disclosure = (
+            "INDETERMINATE：未提供带不可变来源证明的逐日可得行业分类；"
+            "为防止用当前行业倒灌历史，本报告不生成行业图。"
+        )
+    else:
+        if not isinstance(point_in_time_industry_exposure, pd.DataFrame):
+            raise TypeError("point_in_time_industry_exposure 必须是 DataFrame")
+        provenance = dict(industry_provenance or {})
+        if provenance.get("classification_timing") != "point_in_time":
+            raise ValueError("行业分类必须声明 classification_timing=point_in_time")
+        manifest_hash = provenance.get("manifest_hash")
+        if (
+            not isinstance(manifest_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", manifest_hash) is None
+        ):
+            raise ValueError("行业分类必须绑定完整 manifest_hash")
+        industry_expo = point_in_time_industry_exposure.copy()
+        industry_disclosure = (
+            "PIT 行业暴露；来源身份 "
+            f"{manifest_hash[:12]}，分类源 {provenance.get('source', '未声明')}。"
+        )
     industry_avg = (
         industry_expo.mean().sort_values(ascending=False)
         if not industry_expo.empty
@@ -99,35 +132,54 @@ def render_html_report(
     fig_equity = equity_curve(nav, benchmark)
     fig_dd = drawdown_curve(drawdown)
     fig_heatmap = monthly_heatmap(monthly_ret)
-    fig_industry_stack = industry_exposure_stacked(industry_expo)
-    fig_industry_pie = industry_pie(industry_avg)
+    fig_industry_stack = industry_exposure_stacked(industry_expo) if not industry_expo.empty else ""
+    fig_industry_pie = industry_pie(industry_avg) if not industry_avg.empty else ""
     fig_ret_hist = daily_returns_hist(daily_ret)
 
     # 3. 指标卡
-    cards = "".join([
-        _metric_card("总收益", _fmt_pct(metrics.total_return),
-                     _metric_color("total_return", metrics.total_return)),
-        _metric_card("年化收益", _fmt_pct(metrics.annual_return),
-                     _metric_color("annual_return", metrics.annual_return)),
-        _metric_card("最大回撤", _fmt_pct(metrics.max_drawdown),
-                     _metric_color("max_drawdown", metrics.max_drawdown)),
-        _metric_card("夏普比率", _fmt_float(metrics.sharpe),
-                     _metric_color("sharpe", metrics.sharpe)),
-        _metric_card("卡玛比率", _fmt_float(metrics.calmar),
-                     _metric_color("calmar", metrics.calmar)),
-        _metric_card("信息比率", _fmt_float(metrics.information_ratio),
-                     _metric_color("information_ratio", metrics.information_ratio)),
-        _metric_card("年化波动", _fmt_pct(metrics.volatility), "#1f77b4"),
-        _metric_card("日胜率", _fmt_pct(metrics.win_rate, 1),
-                     _metric_color("win_rate", metrics.win_rate)),
-        _metric_card("盈亏比", _fmt_float(metrics.profit_loss_ratio),
-                     _metric_color("profit_loss_ratio", metrics.profit_loss_ratio)),
-        _metric_card("年化换手", _fmt_float(metrics.turnover), "#1f77b4"),
-        _metric_card("最大连亏天数", f"{metrics.max_consecutive_loss} 天", "#d62728"),
-        _metric_card("贝塔", _fmt_float(metrics.beta), "#1f77b4"),
-        _metric_card("阿尔法", _fmt_pct(metrics.alpha),
-                     _metric_color("alpha", metrics.alpha)),
-    ])
+    cards = "".join(
+        [
+            _metric_card(
+                "总收益",
+                _fmt_pct(metrics.total_return),
+                _metric_color("total_return", metrics.total_return),
+            ),
+            _metric_card(
+                "年化收益",
+                _fmt_pct(metrics.annual_return),
+                _metric_color("annual_return", metrics.annual_return),
+            ),
+            _metric_card(
+                "最大回撤",
+                _fmt_pct(metrics.max_drawdown),
+                _metric_color("max_drawdown", metrics.max_drawdown),
+            ),
+            _metric_card(
+                "夏普比率", _fmt_float(metrics.sharpe), _metric_color("sharpe", metrics.sharpe)
+            ),
+            _metric_card(
+                "卡玛比率", _fmt_float(metrics.calmar), _metric_color("calmar", metrics.calmar)
+            ),
+            _metric_card(
+                "信息比率",
+                _fmt_float(metrics.information_ratio),
+                _metric_color("information_ratio", metrics.information_ratio),
+            ),
+            _metric_card("年化波动", _fmt_pct(metrics.volatility), "#1f77b4"),
+            _metric_card(
+                "日胜率", _fmt_pct(metrics.win_rate, 1), _metric_color("win_rate", metrics.win_rate)
+            ),
+            _metric_card(
+                "盈亏比",
+                _fmt_float(metrics.profit_loss_ratio),
+                _metric_color("profit_loss_ratio", metrics.profit_loss_ratio),
+            ),
+            _metric_card("年化换手", _fmt_float(metrics.turnover), "#1f77b4"),
+            _metric_card("最大连亏天数", f"{metrics.max_consecutive_loss} 天", "#d62728"),
+            _metric_card("贝塔", _fmt_float(metrics.beta), "#1f77b4"),
+            _metric_card("阿尔法", _fmt_pct(metrics.alpha), _metric_color("alpha", metrics.alpha)),
+        ]
+    )
 
     # 4. 交易明细表
     trades_rows = ""
@@ -176,22 +228,15 @@ def render_html_report(
     partial_orders = int(order_status.get("partial", 0))
     rejected_orders = int(order_status.get("rejected", 0))
     action_receivable = float(
-        sum(
-            float(getattr(action, "receivable_adjustment", 0.0))
-            for action in corporate_actions
-        )
+        sum(float(getattr(action, "receivable_adjustment", 0.0)) for action in corporate_actions)
     )
     action_note = (
-        "复权因子只能给出不可交易的应收权益近似，不能区分现金分红、送转、"
-        "配股、派息日和红利税。"
+        "复权因子只能给出不可交易的应收权益近似，不能区分现金分红、送转、" "配股、派息日和红利税。"
         if corporate_actions
         else "本区间未记录因子推导的公司行动应收权益。"
     )
     assumptions_rows = "".join(
-        "<tr>"
-        f"<td>{escape(str(key))}</td>"
-        f"<td>{escape(str(value))}</td>"
-        "</tr>"
+        "<tr>" f"<td>{escape(str(key))}</td>" f"<td>{escape(str(value))}</td>" "</tr>"
         for key, value in assumptions.items()
     )
 
@@ -245,7 +290,7 @@ def render_html_report(
 <body>
     <div class="header">
         <h1>📊 {safe_strategy_name} 回测报告</h1>
-        <div class="meta">区间：{s_d} ~ {e_d}  ·  初始净值：{initial_nav_text}  ·  报告生成：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</div>
+        <div class="meta">区间：{s_d} ~ {e_d}  ·  初始净值：{initial_nav_text}  ·  报告生成：{datetime.now(UTC).astimezone().strftime('%Y-%m-%d %H:%M:%S')}</div>
     </div>
 
     <div class="container">
@@ -296,10 +341,8 @@ def render_html_report(
         <!-- 行业与现金暴露 -->
         <div class="section">
             <h2>🏭 行业与现金暴露</h2>
-            <div class="chart-row-2">
-                <div>{fig_industry_pie}</div>
-                <div>{fig_industry_stack}</div>
-            </div>
+            <p style="font-size: 12px; color: #7f7f7f;">{escape(industry_disclosure)}</p>
+            {f'<div class="chart-row-2"><div>{fig_industry_pie}</div><div>{fig_industry_stack}</div></div>' if fig_industry_pie and fig_industry_stack else ''}
         </div>
 
         <!-- 期末持仓 + 交易明细 -->

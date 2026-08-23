@@ -28,16 +28,18 @@
 - 不模拟"放大 AUM 跑回测"——那需要重跑回测（P5.5 完整版要做）。
 - 简化版：返回 3 个容量分项和总容量。
 """
+
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from typing import Sequence
 
 
 @dataclass
 class PoolLiquidity:
     """股票池的流动性信息（按代码）。"""
+
     code: str
     avg_daily_amount: float  # 平均日成交额（元）
     avg_daily_volume: float = 0.0  # 平均日成交量（股）；可选
@@ -49,6 +51,7 @@ class PoolLiquidity:
 @dataclass
 class CapacityEstimate:
     """策略容量估计结果。"""
+
     strategy_name: str
     n_stocks: int
     total_participation_capacity: float  # pool 的总参与率容量（元）
@@ -129,7 +132,7 @@ def estimate_volatility_capacity(
     if sharpe <= 0:
         # 无收益策略 → 容量为 0
         return 0.0
-    return safety_factor * (sharpe ** 2) / (volatility ** 2)
+    return safety_factor * (sharpe**2) / (volatility**2)
 
 
 def estimate_capacity(
@@ -180,9 +183,7 @@ def estimate_capacity(
             f"换手率约束使容量显著缩小（仅 {t_cap / 1e6:.1f}M）"
         )
     if sharpe < 1.0:
-        notes.append(
-            f"夏普 {sharpe:.2f} 偏低，波动率约束限制容量"
-        )
+        notes.append(f"夏普 {sharpe:.2f} 偏低，波动率约束限制容量")
     return CapacityEstimate(
         strategy_name=strategy_name,
         n_stocks=len(pool_liquidity),

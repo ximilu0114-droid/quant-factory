@@ -7,14 +7,19 @@
 
 只有行业权重和行业收益齐全时，才使用 Brinson-Fachler 三因子分解。
 """
+
 from __future__ import annotations
 
-from collections.abc import Mapping
+import hashlib
+import json
+import math
 import warnings
+from collections.abc import Mapping
+from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 import pandas as pd
-
 
 UNKNOWN_INDUSTRY = "未知"
 CASH_LABEL = "现金"
@@ -22,52 +27,40 @@ RECEIVABLE_LABEL = "公司行动应收"
 RESIDUAL_LABEL = "现金/交易/费用残差"
 
 
-def _load_industry_map() -> dict[str, str]:
-    """加载 ``{ts_code: industry}`` 映射。"""
-    from src.data_layer.universe import load_default_universe_frame
-    from src.utils.paths import RAW_DIR
+class AttributionReconciliationError(ValueError):
+    """Attribution inputs cannot be reconciled to active return."""
 
-    candidates = [
-        (
-            RAW_DIR / "stock_basic" / "all.parquet",
-            pd.read_parquet,
-            {"columns": ["ts_code", "industry"]},
-        ),
-    ]
-    for path, reader, kwargs in candidates:
-        if not path.exists():
-            continue
-        try:
-            df = reader(path, **kwargs)
-        except (OSError, ValueError, KeyError) as exc:
-            warnings.warn(f"无法读取行业映射 {path}: {exc}", RuntimeWarning, stacklevel=2)
-            continue
-        valid = df.dropna(subset=["ts_code"])
+
+@dataclass(frozen=True, slots=True)
+class AttributionReconciliation:
+    """Daily Brinson effects with an explicit active-return identity check."""
+
+    effects: pd.DataFrame
+    active_return: pd.Series
+    residual: pd.Series
+    max_abs_residual: float
+    absolute_tolerance: float
+    reconciliation_hash: str
+
+    @property
+    def passed(self) -> bool:
+        return self.max_abs_residual <= self.absolute_tolerance
+
+    def diagnostics(self) -> dict[str, object]:
         return {
-            str(code): (
-                str(industry)
-                if pd.notna(industry) and str(industry).strip()
-                else UNKNOWN_INDUSTRY
-            )
-            for code, industry in zip(valid["ts_code"], valid["industry"])
+            "schema_version": "quantfactory.attribution-reconciliation.v1",
+            "status": "PASS" if self.passed else "FAIL",
+            "session_count": len(self.effects),
+            "first_session": (
+                self.effects.index[0].strftime("%Y-%m-%d") if len(self.effects) else None
+            ),
+            "last_session": (
+                self.effects.index[-1].strftime("%Y-%m-%d") if len(self.effects) else None
+            ),
+            "max_abs_residual": self.max_abs_residual,
+            "absolute_tolerance": self.absolute_tolerance,
+            "reconciliation_hash": self.reconciliation_hash,
         }
-
-    try:
-        df = load_default_universe_frame()
-    except (OSError, ValueError, FileNotFoundError) as exc:
-        warnings.warn(f"无法读取默认行业映射: {exc}", RuntimeWarning, stacklevel=2)
-        return {}
-    if "industry" not in df.columns:
-        return {}
-    valid = df.dropna(subset=["ts_code"])
-    return {
-        str(code): (
-            str(industry)
-            if pd.notna(industry) and str(industry).strip()
-            else UNKNOWN_INDUSTRY
-        )
-        for code, industry in zip(valid["ts_code"], valid["industry"])
-    }
 
 
 def _as_date(value) -> pd.Timestamp | None:
@@ -159,7 +152,9 @@ def compute_industry_exposure(
     if not snapshots:
         return pd.DataFrame()
 
-    resolved_map = dict(industry_map) if industry_map is not None else _load_industry_map()
+    if industry_map is None:
+        raise ValueError("industry_map 必须显式提供；禁止用当前静态行业倒灌历史")
+    resolved_map = dict(industry_map)
     nav_by_date = _normalise_nav(nav)
     rows: list[dict] = []
 
@@ -182,9 +177,7 @@ def compute_industry_exposure(
             invested_value += value
 
         if include_cash:
-            receivable = _as_finite_float(
-                snap.get("corporate_action_receivable")
-            )
+            receivable = _as_finite_float(snap.get("corporate_action_receivable"))
             receivable = receivable if receivable is not None else 0.0
             cash = _as_finite_float(snap.get("cash"))
             if cash is None:
@@ -229,7 +222,9 @@ def compute_industry_contribution(
     if len(snapshots) < 2:
         return pd.DataFrame()
 
-    resolved_map = dict(industry_map) if industry_map is not None else _load_industry_map()
+    if industry_map is None:
+        raise ValueError("industry_map 必须显式提供；禁止用当前静态行业倒灌历史")
+    resolved_map = dict(industry_map)
     nav_by_date = _normalise_nav(nav)
     codes: set[str] = set()
     for _, snap in snapshots:
@@ -252,7 +247,7 @@ def compute_industry_contribution(
         return shares, value / shares
 
     rows: list[dict] = []
-    for (previous_date, previous), (date, current) in zip(snapshots, snapshots[1:]):
+    for (previous_date, previous), (date, current) in pairwise(snapshots):
         previous_nav = _snapshot_nav(previous_date, previous, nav_by_date)
         current_nav = _snapshot_nav(date, current, nav_by_date)
         if previous_nav is None or current_nav is None:
@@ -270,9 +265,7 @@ def compute_industry_contribution(
                 or current_price is None
             ):
                 continue
-            contribution = (
-                previous_shares * (current_price - previous_price) / previous_nav
-            )
+            contribution = previous_shares * (current_price - previous_price) / previous_nav
             industry = _industry_for(code, resolved_map)
             row[industry] = float(row.get(industry, 0.0)) + contribution
             explained += contribution
@@ -349,9 +342,7 @@ def brinson_decomposition(
     br = aligned(bench_returns)
 
     benchmark_total_return = (bw * br).sum(axis=1)
-    allocation = (
-        (pw - bw) * br.sub(benchmark_total_return, axis=0)
-    ).sum(axis=1)
+    allocation = ((pw - bw) * br.sub(benchmark_total_return, axis=0)).sum(axis=1)
     selection = (bw * (pr - br)).sum(axis=1)
     interaction = ((pw - bw) * (pr - br)).sum(axis=1)
 
@@ -363,4 +354,111 @@ def brinson_decomposition(
         }
     )
     result["total"] = result.sum(axis=1)
+    return result
+
+
+def reconcile_brinson_active_returns(
+    port_weights: pd.DataFrame,
+    bench_weights: pd.DataFrame,
+    port_returns: pd.DataFrame,
+    bench_returns: pd.DataFrame,
+    *,
+    absolute_tolerance: float,
+) -> AttributionReconciliation:
+    """Require daily Brinson effects to sum to independently computed active return."""
+    if isinstance(absolute_tolerance, bool) or not isinstance(absolute_tolerance, (int, float)):
+        raise AttributionReconciliationError("absolute_tolerance 必须显式提供")
+    tolerance = float(absolute_tolerance)
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise AttributionReconciliationError("absolute_tolerance 必须是有限非负数")
+    frames = {
+        "port_weights": port_weights,
+        "bench_weights": bench_weights,
+        "port_returns": port_returns,
+        "bench_returns": bench_returns,
+    }
+    for name, frame in frames.items():
+        if not isinstance(frame, pd.DataFrame):
+            raise AttributionReconciliationError(f"{name} 必须是 DataFrame")
+        if frame.empty:
+            raise AttributionReconciliationError(f"{name} 不得为空")
+        if frame.index.has_duplicates or not frame.index.is_monotonic_increasing:
+            raise AttributionReconciliationError(f"{name} 日期必须唯一且递增")
+        if frame.columns.has_duplicates:
+            raise AttributionReconciliationError(f"{name} 行业列不得重复")
+        values = frame.to_numpy(dtype=float)
+        if not np.isfinite(values).all():
+            raise AttributionReconciliationError(f"{name} 含非有限值")
+    expected_index = port_weights.index
+    for name, frame in tuple(frames.items())[1:]:
+        if not frame.index.equals(expected_index):
+            raise AttributionReconciliationError(
+                f"{name} 必须与 port_weights 使用完全相同的交易日历"
+            )
+    columns = sorted(set().union(*(frame.columns for frame in frames.values())))
+    if not columns:
+        raise AttributionReconciliationError("归因行业集不得为空")
+    pw = port_weights.reindex(columns=columns, fill_value=0.0).astype(float)
+    bw = bench_weights.reindex(columns=columns, fill_value=0.0).astype(float)
+    pr = port_returns.reindex(columns=columns)
+    br = bench_returns.reindex(columns=columns)
+    if (pw < 0).any().any() or (bw < 0).any().any():
+        raise AttributionReconciliationError("行业权重不得为负")
+    for label, weights in (("port_weights", pw), ("bench_weights", bw)):
+        sums = weights.sum(axis=1)
+        bad = (sums - 1.0).abs() > tolerance
+        if bad.any():
+            first = sums.index[int(np.flatnonzero(bad.to_numpy())[0])]
+            raise AttributionReconciliationError(
+                f"{label} 行权重和不为 1: {pd.Timestamp(first).date()}={sums.loc[first]}"
+            )
+    for label, weights, returns in (
+        ("port_returns", pw, pr),
+        ("bench_returns", bw, br),
+    ):
+        missing_required = returns.isna() & (weights > tolerance)
+        if missing_required.any().any():
+            raise AttributionReconciliationError(f"{label} 缺少有正权重的行业收益")
+    pr = pr.fillna(0.0).astype(float)
+    br = br.fillna(0.0).astype(float)
+    effects = brinson_decomposition(pw, bw, pr, br)
+    portfolio_total = (pw * pr).sum(axis=1)
+    benchmark_total = (bw * br).sum(axis=1)
+    active = portfolio_total - benchmark_total
+    residual = effects["total"] - active
+    max_abs = float(residual.abs().max())
+    payload = {
+        "dates": [pd.Timestamp(item).isoformat() for item in expected_index],
+        "columns": columns,
+        "port_weights": pw.to_numpy(dtype=float).tolist(),
+        "bench_weights": bw.to_numpy(dtype=float).tolist(),
+        "port_returns": pr.to_numpy(dtype=float).tolist(),
+        "bench_returns": br.to_numpy(dtype=float).tolist(),
+        "effects": effects.to_numpy(dtype=float).tolist(),
+        "active_return": active.to_numpy(dtype=float).tolist(),
+        "residual": residual.to_numpy(dtype=float).tolist(),
+        "absolute_tolerance": tolerance,
+    }
+    reconciliation_hash = hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    result = AttributionReconciliation(
+        effects=effects,
+        active_return=active,
+        residual=residual,
+        max_abs_residual=max_abs,
+        absolute_tolerance=tolerance,
+        reconciliation_hash=reconciliation_hash,
+    )
+    if not result.passed:
+        raise AttributionReconciliationError(
+            "归因分项未在显式容差内汇总到主动收益: "
+            f"max_abs_residual={max_abs}, tolerance={tolerance}"
+        )
     return result

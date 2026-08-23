@@ -2,12 +2,12 @@
 
 为不依赖真实回测，monkeypatch ``_run_backtest_sync`` 为返回固定指标的 stub。
 """
+
 from __future__ import annotations
 
 import math
 import sys
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
 import pytest
@@ -16,23 +16,21 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.anti_overfit.splitter import (  # noqa: E402
+from src.anti_overfit.splitter import (
     DateRange,
     WalkForwardWindow,
-    walk_forward_windows,
 )
-from src.anti_overfit.walk_forward import (  # noqa: E402
-    WFStats,
+from src.anti_overfit.walk_forward import (
     WalkForwardResult,
+    WFStats,
     WindowResult,
     _aggregate,
     _compute_robustness_score,
-    _run_backtest_sync,
     evaluate_walk_forward,
 )
 
-
 # ============= Stub =============
+
 
 def make_stub_backtest(scenario: dict[str, float]):
     """生成一个 monkeypatch 用的 _run_backtest_sync 替代品。
@@ -53,11 +51,18 @@ def make_stub_backtest(scenario: dict[str, float]):
             sharpe = scenario.get("test_sharpe", 0.5)
             annual = scenario.get("test_annual", 0.05)
         return {
-            "start": start, "end": end, "n_days": 60,
-            "total_return": annual, "annual_return": annual,
-            "max_drawdown": -0.10, "sharpe": sharpe,
-            "calmar": sharpe * 0.5, "volatility": 0.15,
-            "win_rate": 0.55, "turnover": 0.5, "n_trades": 50,
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": annual,
+            "annual_return": annual,
+            "max_drawdown": -0.10,
+            "sharpe": sharpe,
+            "calmar": sharpe * 0.5,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 50,
         }
 
     return fake
@@ -85,9 +90,15 @@ def sample_windows() -> list[WalkForwardWindow]:
     ]
 
 
-def make_dated_stub_backtest(train_window: tuple[str, str], test_window: tuple[str, str],
-                              *, train_sharpe: float, test_sharpe: float,
-                              train_annual: float = 0.1, test_annual: float = 0.05):
+def make_dated_stub_backtest(
+    train_window: tuple[str, str],
+    test_window: tuple[str, str],
+    *,
+    train_sharpe: float,
+    test_sharpe: float,
+    train_annual: float = 0.1,
+    test_annual: float = 0.05,
+):
     """生成按日期段区分 train / test 的 stub。用 Timestamp 比较避免字符串字典序坑。"""
     train_start, train_end = pd.Timestamp(train_window[0]), pd.Timestamp(train_window[1])
     test_start, test_end = pd.Timestamp(test_window[0]), pd.Timestamp(test_window[1])
@@ -103,11 +114,18 @@ def make_dated_stub_backtest(train_window: tuple[str, str], test_window: tuple[s
         else:
             sharpe, annual = 0.0, 0.0
         return {
-            "start": start, "end": end, "n_days": 60,
-            "total_return": annual, "annual_return": annual,
-            "max_drawdown": -0.10, "sharpe": sharpe,
-            "calmar": sharpe * 0.5, "volatility": 0.15,
-            "win_rate": 0.55, "turnover": 0.5, "n_trades": 50,
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": annual,
+            "annual_return": annual,
+            "max_drawdown": -0.10,
+            "sharpe": sharpe,
+            "calmar": sharpe * 0.5,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 50,
         }
 
     return fake
@@ -116,13 +134,16 @@ def make_dated_stub_backtest(train_window: tuple[str, str], test_window: tuple[s
 @pytest.fixture
 def stub_factory():
     """返回可调用 factory，用于 evaluate_walk_forward 的 strategy_factory。"""
+
     class _Stub:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
+
     return _Stub
 
 
 # ============= _aggregate =============
+
 
 def test_aggregate_basic_values():
     stats = _aggregate("sharpe", [1.0, 2.0, 3.0, 4.0], [0, 1, 2, 3])
@@ -154,35 +175,108 @@ def test_aggregate_empty():
 
 # ============= _compute_robustness_score =============
 
+
 def test_robustness_score_perfect():
     """test sharpe 全为正、train/test 比值 1.0-1.5 → 满分。"""
-    sharpe = WFStats(metric="sharpe", n_windows=3, n_positive=3, n_negative=0,
-                     mean=1.0, median=1.0, std=0.0, min=1.0, max=1.0, worst_window=0)
-    train_sharpe = WFStats(metric="train_sharpe", n_windows=3, n_positive=3, n_negative=0,
-                           mean=1.2, median=1.2, std=0.0, min=1.2, max=1.2, worst_window=0)
+    sharpe = WFStats(
+        metric="sharpe",
+        n_windows=3,
+        n_positive=3,
+        n_negative=0,
+        mean=1.0,
+        median=1.0,
+        std=0.0,
+        min=1.0,
+        max=1.0,
+        worst_window=0,
+    )
+    train_sharpe = WFStats(
+        metric="train_sharpe",
+        n_windows=3,
+        n_positive=3,
+        n_negative=0,
+        mean=1.2,
+        median=1.2,
+        std=0.0,
+        min=1.2,
+        max=1.2,
+        worst_window=0,
+    )
     windows = [
-        WindowResult(index=0, train={"sharpe": 1.2}, test={"sharpe": 1.0},
-                     gap=None, n_train_days=100, n_test_days=50),
-        WindowResult(index=1, train={"sharpe": 1.2}, test={"sharpe": 1.0},
-                     gap=None, n_train_days=100, n_test_days=50),
-        WindowResult(index=2, train={"sharpe": 1.2}, test={"sharpe": 1.0},
-                     gap=None, n_train_days=100, n_test_days=50),
+        WindowResult(
+            index=0,
+            train={"sharpe": 1.2},
+            test={"sharpe": 1.0},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
+        WindowResult(
+            index=1,
+            train={"sharpe": 1.2},
+            test={"sharpe": 1.0},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
+        WindowResult(
+            index=2,
+            train={"sharpe": 1.2},
+            test={"sharpe": 1.0},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
     ]
-    score, breakdown = _compute_robustness_score({"sharpe": sharpe, "train_sharpe": train_sharpe}, windows)
+    score, breakdown = _compute_robustness_score(
+        {"sharpe": sharpe, "train_sharpe": train_sharpe}, windows
+    )
     assert score == 1.0
     assert breakdown["n_positive_windows"] == 3
 
 
 def test_robustness_score_all_negative():
-    sharpe = WFStats(metric="sharpe", n_windows=2, n_positive=0, n_negative=2,
-                     mean=-0.5, median=-0.5, std=0.0, min=-1.0, max=0.0, worst_window=0)
-    train_sharpe = WFStats(metric="train_sharpe", n_windows=2, n_positive=2, n_negative=0,
-                           mean=1.0, median=1.0, std=0.0, min=1.0, max=1.0, worst_window=0)
+    sharpe = WFStats(
+        metric="sharpe",
+        n_windows=2,
+        n_positive=0,
+        n_negative=2,
+        mean=-0.5,
+        median=-0.5,
+        std=0.0,
+        min=-1.0,
+        max=0.0,
+        worst_window=0,
+    )
+    train_sharpe = WFStats(
+        metric="train_sharpe",
+        n_windows=2,
+        n_positive=2,
+        n_negative=0,
+        mean=1.0,
+        median=1.0,
+        std=0.0,
+        min=1.0,
+        max=1.0,
+        worst_window=0,
+    )
     windows = [
-        WindowResult(index=0, train={"sharpe": 1.0}, test={"sharpe": -1.0},
-                     gap=None, n_train_days=100, n_test_days=50),
-        WindowResult(index=1, train={"sharpe": 1.0}, test={"sharpe": 0.0},
-                     gap=None, n_train_days=100, n_test_days=50),
+        WindowResult(
+            index=0,
+            train={"sharpe": 1.0},
+            test={"sharpe": -1.0},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
+        WindowResult(
+            index=1,
+            train={"sharpe": 1.0},
+            test={"sharpe": 0.0},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
     ]
     score, _ = _compute_robustness_score({"sharpe": sharpe, "train_sharpe": train_sharpe}, windows)
     assert score < 0.5  # 严重过拟合
@@ -190,27 +284,69 @@ def test_robustness_score_all_negative():
 
 def test_robustness_score_moderate():
     """2 窗口为正，1 窗口为负。"""
-    sharpe = WFStats(metric="sharpe", n_windows=3, n_positive=2, n_negative=1,
-                     mean=0.3, median=0.3, std=0.5, min=-0.5, max=0.8, worst_window=1)
-    train_sharpe = WFStats(metric="train_sharpe", n_windows=3, n_positive=3, n_negative=0,
-                           mean=0.6, median=0.6, std=0.0, min=0.6, max=0.6, worst_window=0)
+    sharpe = WFStats(
+        metric="sharpe",
+        n_windows=3,
+        n_positive=2,
+        n_negative=1,
+        mean=0.3,
+        median=0.3,
+        std=0.5,
+        min=-0.5,
+        max=0.8,
+        worst_window=1,
+    )
+    train_sharpe = WFStats(
+        metric="train_sharpe",
+        n_windows=3,
+        n_positive=3,
+        n_negative=0,
+        mean=0.6,
+        median=0.6,
+        std=0.0,
+        min=0.6,
+        max=0.6,
+        worst_window=0,
+    )
     windows = [
-        WindowResult(index=0, train={"sharpe": 0.6}, test={"sharpe": 0.5},
-                     gap=None, n_train_days=100, n_test_days=50),
-        WindowResult(index=1, train={"sharpe": 0.6}, test={"sharpe": -0.5},
-                     gap=None, n_train_days=100, n_test_days=50),
-        WindowResult(index=2, train={"sharpe": 0.6}, test={"sharpe": 0.8},
-                     gap=None, n_train_days=100, n_test_days=50),
+        WindowResult(
+            index=0,
+            train={"sharpe": 0.6},
+            test={"sharpe": 0.5},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
+        WindowResult(
+            index=1,
+            train={"sharpe": 0.6},
+            test={"sharpe": -0.5},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
+        WindowResult(
+            index=2,
+            train={"sharpe": 0.6},
+            test={"sharpe": 0.8},
+            gap=None,
+            n_train_days=100,
+            n_test_days=50,
+        ),
     ]
-    score, breakdown = _compute_robustness_score({"sharpe": sharpe, "train_sharpe": train_sharpe}, windows)
+    score, breakdown = _compute_robustness_score(
+        {"sharpe": sharpe, "train_sharpe": train_sharpe}, windows
+    )
     assert 0.0 < score < 1.0
     assert breakdown["n_positive_windows"] == 2
 
 
 # ============= evaluate_walk_forward 端到端 =============
 
+
 def _run_async(coro):
     import asyncio
+
     return asyncio.run(coro)
 
 
@@ -228,11 +364,18 @@ def make_per_call_stub_backtest(call_sharpes: list[float], call_annuals: list[fl
         else:
             sharpe, annual = call_sharpes[i], call_annuals[i]
         return {
-            "start": start, "end": end, "n_days": 60,
-            "total_return": annual, "annual_return": annual,
-            "max_drawdown": -0.10, "sharpe": sharpe,
-            "calmar": sharpe * 0.5, "volatility": 0.15,
-            "win_rate": 0.55, "turnover": 0.5, "n_trades": 50,
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": annual,
+            "annual_return": annual,
+            "max_drawdown": -0.10,
+            "sharpe": sharpe,
+            "calmar": sharpe * 0.5,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 50,
         }
 
     return fake
@@ -246,12 +389,16 @@ def test_evaluate_walk_forward_all_positive(monkeypatch, sample_windows, stub_fa
     fake = make_per_call_stub_backtest(sharpes, annual)
     monkeypatch.setattr("src.anti_overfit.walk_forward._run_backtest_sync", fake)
     progress = []
-    result = _run_async(evaluate_walk_forward(
-        strategy_factory=stub_factory,
-        strategy_name="stub", params={"p": 1},
-        pool=["000001.SZ"], windows=sample_windows,
-        on_window_done=lambda i, w: progress.append(i),
-    ))
+    result = _run_async(
+        evaluate_walk_forward(
+            strategy_factory=stub_factory,
+            strategy_name="stub",
+            params={"p": 1},
+            pool=["000001.SZ"],
+            windows=sample_windows,
+            on_window_done=lambda i, w: progress.append(i),
+        )
+    )
     assert isinstance(result, WalkForwardResult)
     assert len(result.windows) == 3
     assert all(not w.error for w in result.windows)
@@ -259,6 +406,45 @@ def test_evaluate_walk_forward_all_positive(monkeypatch, sample_windows, stub_fa
     assert progress == [0, 1, 2]
     assert result.stats["sharpe"].mean == 0.8
     assert result.stats["train_sharpe"].mean == 1.5
+
+
+def test_walk_forward_forwards_same_point_in_time_universe_to_every_backtest(
+    monkeypatch, sample_windows, stub_factory
+):
+    sentinel = object()
+    observed = []
+
+    def capturing_backtest(strategy_obj, pool, start, end, cost_cfg, **kwargs):
+        observed.append(kwargs["point_in_time_universe"])
+        return {
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": 0.1,
+            "annual_return": 0.1,
+            "max_drawdown": -0.1,
+            "sharpe": 1.0,
+            "calmar": 1.0,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 10,
+        }
+
+    monkeypatch.setattr("src.anti_overfit.walk_forward._run_backtest_sync", capturing_backtest)
+
+    _run_async(
+        evaluate_walk_forward(
+            strategy_factory=stub_factory,
+            strategy_name="pit",
+            params={},
+            pool=["000001.SZ"],
+            windows=sample_windows[:1],
+            point_in_time_universe=sentinel,
+        )
+    )
+
+    assert observed == [sentinel, sentinel]
 
 
 def test_evaluate_walk_forward_with_errors(monkeypatch, sample_windows, stub_factory):
@@ -271,19 +457,30 @@ def test_evaluate_walk_forward_with_errors(monkeypatch, sample_windows, stub_fac
         if i == 3:  # windows[1] 的 test 段
             raise RuntimeError("simulated failure")
         return {
-            "start": start, "end": end, "n_days": 60,
-            "total_return": 0.1, "annual_return": 0.1,
-            "max_drawdown": -0.10, "sharpe": 1.0,
-            "calmar": 1.0, "volatility": 0.15,
-            "win_rate": 0.55, "turnover": 0.5, "n_trades": 50,
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": 0.1,
+            "annual_return": 0.1,
+            "max_drawdown": -0.10,
+            "sharpe": 1.0,
+            "calmar": 1.0,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 50,
         }
 
     monkeypatch.setattr("src.anti_overfit.walk_forward._run_backtest_sync", fake_with_error)
-    result = _run_async(evaluate_walk_forward(
-        strategy_factory=stub_factory,
-        strategy_name="stub", params={},
-        pool=["000001.SZ"], windows=sample_windows,
-    ))
+    result = _run_async(
+        evaluate_walk_forward(
+            strategy_factory=stub_factory,
+            strategy_name="stub",
+            params={},
+            pool=["000001.SZ"],
+            windows=sample_windows,
+        )
+    )
     assert len(result.windows) == 3
     assert result.windows[0].error == ""  # 完整
     assert "simulated failure" in result.windows[1].error
@@ -294,34 +491,47 @@ def test_evaluate_walk_forward_with_errors(monkeypatch, sample_windows, stub_fac
 
 def test_evaluate_walk_forward_rejects_empty(monkeypatch, stub_factory):
     with pytest.raises(ValueError, match="windows 不能为空"):
-        _run_async(evaluate_walk_forward(
-            strategy_factory=stub_factory,
-            strategy_name="stub", params={},
-            pool=["000001.SZ"], windows=[],
-        ))
+        _run_async(
+            evaluate_walk_forward(
+                strategy_factory=stub_factory,
+                strategy_name="stub",
+                params={},
+                pool=["000001.SZ"],
+                windows=[],
+            )
+        )
     with pytest.raises(ValueError, match="pool 不能为空"):
-        _run_async(evaluate_walk_forward(
-            strategy_factory=stub_factory,
-            strategy_name="stub", params={},
-            pool=[], windows=[
-                WalkForwardWindow(
-                    index=0,
-                    train=DateRange("2024-01-01", "2024-06-30"),
-                    test=DateRange("2024-07-01", "2024-12-31"),
-                ),
-            ],
-        ))
+        _run_async(
+            evaluate_walk_forward(
+                strategy_factory=stub_factory,
+                strategy_name="stub",
+                params={},
+                pool=[],
+                windows=[
+                    WalkForwardWindow(
+                        index=0,
+                        train=DateRange("2024-01-01", "2024-06-30"),
+                        test=DateRange("2024-07-01", "2024-12-31"),
+                    ),
+                ],
+            )
+        )
 
 
 def test_evaluate_walk_forward_serialization(monkeypatch, sample_windows, stub_factory):
     fake = make_per_call_stub_backtest([1.0, 0.5, 1.0, 0.5, 1.0, 0.5])
     monkeypatch.setattr("src.anti_overfit.walk_forward._run_backtest_sync", fake)
     import json
-    result = _run_async(evaluate_walk_forward(
-        strategy_factory=stub_factory,
-        strategy_name="stub", params={"p": 1},
-        pool=["000001.SZ"], windows=sample_windows,
-    ))
+
+    result = _run_async(
+        evaluate_walk_forward(
+            strategy_factory=stub_factory,
+            strategy_name="stub",
+            params={"p": 1},
+            pool=["000001.SZ"],
+            windows=sample_windows,
+        )
+    )
     d = result.to_dict()
     s = json.dumps(d, default=str)
     assert "windows" in s

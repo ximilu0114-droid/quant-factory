@@ -1,0 +1,11 @@
+prune tests
+prune data
+prune reports
+prune logs
+prune build
+prune dist
+prune .cache
+
+global-exclude .env .env.* *.pem *.key *.p12 *.pfx
+global-exclude .DS_Store *.py[cod]
+global-exclude __pycache__

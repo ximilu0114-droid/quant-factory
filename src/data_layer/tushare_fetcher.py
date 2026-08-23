@@ -6,27 +6,32 @@
 - daily           日线行情（不复权）
 - adj_factor      复权因子
 - daily_basic     每日指标（PE/PB/换手率/量比等）
-- st_status       逐日历史 ST 状态（2016-01-01 起）
 
 设计要点：
 - 增量拉取：每个表的 Parquet 记录最后日期
 - 失败重试：3 次，指数退避
 - 限流：每拉一只股票后 sleep 0.1s
+- 所有网络调用必须通过 2100 积分白名单
 - 输出：data/raw/<table>/all.parquet
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 import pandas as pd
 from loguru import logger
 
+from src.data_access import DataAccessDenied, DevDataSession
+from src.data_layer.tushare_policy import (
+    TushareEndpoint,
+    TushareEndpointBlockedError,
+    assert_tushare_endpoint_allowed,
+)
 from src.utils.paths import RAW_DIR
 from src.utils.tushare_client import get_pro
-
 
 # 拉数限流（Tushare Pro 200次/分钟，单接口 5000次/天）
 SLEEP_BETWEEN_CALLS = 0.1  # 100ms
@@ -38,13 +43,27 @@ BACKOFF_BASE = 1.5
 DAILY_REQUEST_WINDOW_DAYS = 5 * 366
 
 
-def _retry(call_fn, *args, **kwargs):
-    """带指数退避的重试。"""
+def assert_mutable_ingest_available() -> None:
+    """Permanently reject the unversioned cache mutation path."""
+    raise DataAccessDenied(
+        "legacy 可变 Tushare 缓存入口永久关闭；" "请使用 staged ingest 发布不可变 DEV snapshot"
+    )
+
+
+def _retry(pro, endpoint: TushareEndpoint | str, **kwargs):
+    """校验白名单后调用指定端点，并带指数退避重试。"""
     last_err: Exception | None = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            return call_fn(*args, **kwargs)
+            # 每一次实际请求（包括重试）都重新校验。不允许传入
+            # 任意 callable，避免用“白名单名字 + 另一个端点函数”冒充。
+            permission = assert_tushare_endpoint_allowed(endpoint)
+            call_fn = getattr(pro, permission.endpoint)
+            return call_fn(**kwargs)
         except Exception as e:
+            # 权限拒绝是确定性结果，不得重试或被包装成普通网络错误。
+            if isinstance(e, TushareEndpointBlockedError):
+                raise
             last_err = e
             if attempt < MAX_RETRIES:
                 wait = BACKOFF_BASE**attempt
@@ -72,16 +91,15 @@ def _request_date_windows(start: str, end: str) -> list[tuple[str, str]]:
     max_span = pd.Timedelta(days=DAILY_REQUEST_WINDOW_DAYS - 1)
     while current <= end_date:
         window_end = min(current + max_span, end_date)
-        windows.append(
-            (current.strftime("%Y%m%d"), window_end.strftime("%Y%m%d"))
-        )
+        windows.append((current.strftime("%Y%m%d"), window_end.strftime("%Y%m%d")))
         current = window_end + pd.Timedelta(days=1)
     return windows
 
 
 def _fetch_security_date_windows(
-    call_fn,
+    pro,
     *,
+    endpoint: TushareEndpoint,
     code: str,
     start: str,
     end: str,
@@ -92,11 +110,11 @@ def _fetch_security_date_windows(
     windows = _request_date_windows(start, end)
     for window_index, (window_start, window_end) in enumerate(windows, 1):
         logger.debug(
-            f"{code}: 请求窗 {window_index}/{len(windows)} "
-            f"{window_start} ~ {window_end}"
+            f"{code}: 请求窗 {window_index}/{len(windows)} " f"{window_start} ~ {window_end}"
         )
         frame = _retry(
-            call_fn,
+            pro,
+            endpoint,
             ts_code=code,
             start_date=window_start,
             end_date=window_end,
@@ -152,15 +170,18 @@ def fetch_stock_basic() -> pd.DataFrame:
     """拉股票基础信息（含上市、退市和暂停上市证券）。
 
     ``name`` / ``is_st_current`` 只描述抓取时点，不能作为历史回测的逐日
-    ST 状态。历史回测应单独提供 ``data/raw/st_status``。
+    ST 状态。2100 积分政策下不拉取 ``stock_st``；没有其他已批准数据源时，
+    历史 ST 状态必须保留为 unknown。
     """
+    assert_mutable_ingest_available()
     pro = get_pro()
     logger.info("拉取 stock_basic ...")
     pieces = []
     fields = "ts_code,name,industry,market,exchange,list_status,list_date,delist_date"
     for list_status in ("L", "D", "P"):
         piece = _retry(
-            pro.stock_basic,
+            pro,
+            TushareEndpoint.STOCK_BASIC,
             list_status=list_status,
             fields=fields,
         )
@@ -178,10 +199,12 @@ def fetch_stock_basic() -> pd.DataFrame:
 
 def fetch_trade_cal(start: str, end: str) -> pd.DataFrame:
     """拉交易日历（用于补全非交易日）。"""
+    assert_mutable_ingest_available()
     pro = get_pro()
     logger.info(f"拉取 trade_cal {start} ~ {end} ...")
     fresh = _retry(
-        pro.trade_cal,
+        pro,
+        TushareEndpoint.TRADE_CAL,
         exchange="SSE",
         start_date=start.replace("-", ""),
         end_date=end.replace("-", ""),
@@ -195,11 +218,7 @@ def fetch_trade_cal(start: str, end: str) -> pd.DataFrame:
     else:
         merged = pd.concat([existing, fresh], ignore_index=True)
         date_column = next(
-            (
-                name
-                for name in ("cal_date", "trade_date", "date")
-                if name in merged.columns
-            ),
+            (name for name in ("cal_date", "trade_date", "date") if name in merged.columns),
             None,
         )
         if date_column is None:
@@ -235,6 +254,7 @@ def fetch_daily(
     Returns:
         合并后的 DataFrame
     """
+    assert_mutable_ingest_available()
     pro = get_pro()
     pool = list(pool)
     if not pool:
@@ -268,7 +288,8 @@ def fetch_daily(
         logger.info(f"[{i}/{len(pool)}] {code}: {s} ~ {end_d}")
         new_pieces.extend(
             _fetch_security_date_windows(
-                pro.daily,
+                pro,
+                endpoint=TushareEndpoint.DAILY,
                 code=code,
                 start=s,
                 end=end_d,
@@ -291,6 +312,7 @@ def fetch_adj_factor(
     end: str,
 ) -> pd.DataFrame:
     """拉复权因子。"""
+    assert_mutable_ingest_available()
     pro = get_pro()
     pool = list(pool)
     windows = _request_date_windows(start, end)
@@ -303,7 +325,8 @@ def fetch_adj_factor(
         logger.info(f"[{i}/{len(pool)}] adj_factor {code}: {start_d} ~ {end_d}")
         pieces.extend(
             _fetch_security_date_windows(
-                pro.adj_factor,
+                pro,
+                endpoint=TushareEndpoint.ADJ_FACTOR,
                 code=code,
                 start=start_d,
                 end=end_d,
@@ -322,6 +345,7 @@ def fetch_daily_basic(
     end: str,
 ) -> pd.DataFrame:
     """拉每日指标（PE/PB/换手率/总市值/流通市值等）。"""
+    assert_mutable_ingest_available()
     pro = get_pro()
     pool = list(pool)
     windows = _request_date_windows(start, end)
@@ -334,7 +358,8 @@ def fetch_daily_basic(
         logger.info(f"[{i}/{len(pool)}] daily_basic {code}: {start_d} ~ {end_d}")
         pieces.extend(
             _fetch_security_date_windows(
-                pro.daily_basic,
+                pro,
+                endpoint=TushareEndpoint.DAILY_BASIC,
                 code=code,
                 start=start_d,
                 end=end_d,
@@ -359,123 +384,29 @@ def fetch_st_status(
     start: str,
     end: str,
 ) -> pd.DataFrame:
-    """拉取逐日 ST 状态并补齐为完整的 ``股票 × 交易日`` 布尔表。
+    """拒绝拉取超出项目积分上限的历史 ST 接口。
 
-    Tushare ``stock_st`` 返回的只是 ST 股票行；只有在接口请求成功且交易日历
-    完整时，缺席的股票/日期才能安全解释为 ``is_st=False``。
+    保留这个函数是为了让旧的库调用方得到明确的 ``BLOCKED``，
+    而不是在属性解析或网络请求之后才失败。
     """
-    pro = get_pro()
-    pool = sorted(set(str(code) for code in pool))
-    if not pool:
-        raise ValueError("pool 为空")
-
-    start_d = start.replace("-", "")
-    end_d = end.replace("-", "")
-    if start_d < "20160101":
-        raise ValueError("Tushare stock_st 历史从 2016-01-01 开始")
-
-    # 必须对请求区间发起一次成功的官方日历请求；部分本地缓存不能证明
-    # 缺席日期是休市日，更不能据此把 stock_st 缺席解释为非 ST。
-    calendar = _retry(
-        pro.trade_cal,
-        exchange="SSE",
-        start_date=start_d,
-        end_date=end_d,
-        is_open="1",
-    )
-    if calendar is None or calendar.empty:
-        raise ValueError(f"{start} ~ {end} 的 Tushare trade_cal 返回空结果")
-    date_column = next(
-        (name for name in ("cal_date", "trade_date", "date") if name in calendar.columns),
-        None,
-    )
-    if date_column is None:
-        raise ValueError("Tushare trade_cal 响应缺少日期列")
-    if "is_open" in calendar.columns:
-        is_open = pd.to_numeric(calendar["is_open"], errors="coerce").fillna(0)
-        calendar = calendar[is_open.eq(1)]
-    trading_dates = (
-        calendar[date_column]
-        .astype(str)
-        .loc[lambda values: values.between(start_d, end_d)]
-        .drop_duplicates()
-        .sort_values()
-        .tolist()
-    )
-    if not trading_dates:
-        raise ValueError(f"{start} ~ {end} 没有可用交易日历")
-
-    st_pieces = []
-    for index, code in enumerate(pool, 1):
-        logger.info(f"[{index}/{len(pool)}] stock_st {code}: {start_d} ~ {end_d}")
-        offset = 0
-        while True:
-            page = _retry(
-                pro.stock_st,
-                ts_code=code,
-                start_date=start_d,
-                end_date=end_d,
-                limit=1000,
-                offset=offset,
-            )
-            if page is None or page.empty:
-                break
-            st_pieces.append(page)
-            if len(page) < 1000:
-                break
-            offset += len(page)
-        time.sleep(SLEEP_BETWEEN_CALLS)
-
-    st_rows = (
-        pd.concat(st_pieces, ignore_index=True)
-        if st_pieces
-        else pd.DataFrame(columns=["ts_code", "trade_date"])
-    )
-    st_keys = set(
-        zip(
-            st_rows.get("ts_code", pd.Series(dtype=str)).astype(str),
-            st_rows.get("trade_date", pd.Series(dtype=str)).astype(str),
-        )
-    )
-    complete = pd.MultiIndex.from_product(
-        [pool, trading_dates],
-        names=["ts_code", "trade_date"],
-    ).to_frame(index=False)
-    complete["is_st"] = [
-        (code, trade_date) in st_keys
-        for code, trade_date in zip(complete["ts_code"], complete["trade_date"])
-    ]
-
-    existing = _load_existing("st_status")
-    if not existing.empty:
-        existing_dates = existing["trade_date"].astype(str)
-        replace_mask = (
-            existing["ts_code"].astype(str).isin(pool)
-            & existing_dates.between(start_d, end_d)
-        )
-        complete = pd.concat(
-            [existing.loc[~replace_mask], complete],
-            ignore_index=True,
-        )
-    complete = (
-        complete.drop_duplicates(["ts_code", "trade_date"], keep="last")
-        .sort_values(["ts_code", "trade_date"])
-        .reset_index(drop=True)
-    )
-    path = _save_parquet(complete, "st_status")
-    logger.info(
-        f"st_status: {len(complete)} 行，"
-        f"{int(complete['is_st'].sum())} 个 ST 股票日 -> {path}"
-    )
-    return complete
+    del pool, start, end
+    assert_tushare_endpoint_allowed("stock_st")
+    raise AssertionError("stock_st denylist invariant was not enforced")
 
 
 # ============= 数据健康检查 =============
 
 
-def check_daily() -> dict:
-    """检查 daily 数据完整性。返回报告 dict。"""
-    df = _load_existing("daily")
+def check_daily(*, data_session: DevDataSession | None = None) -> dict:
+    """检查已授权 ``daily/all.parquet`` 的完整性。"""
+    if not isinstance(data_session, DevDataSession):
+        raise DataAccessDenied("check_daily 缺少显式 DEV data session")
+
+    # Verify both the root and the concrete file before pandas can perform any
+    # RAW I/O.  ``raw_resource`` also fails closed for missing paths and links.
+    data_session.raw_root()
+    daily_path = data_session.raw_resource(Path("daily") / "all.parquet")
+    df = pd.read_parquet(daily_path)
     if df.empty:
         return {"status": "empty", "msg": "无数据"}
 

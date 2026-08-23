@@ -4,12 +4,13 @@
 ``strategy_factory.validator`` 中的隔离子进程执行。策略计算失败会显式抛出异常，
 不会再用空目标字典伪装成一次成功的“全清仓”信号。
 """
+
 from __future__ import annotations
 
 import ast
 import operator
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
 
@@ -35,7 +36,43 @@ class StrategyExecutionError(RuntimeError):
     """策略没有成功产生可执行目标；调用方不应把它解释成主动空仓。"""
 
 
+class _RebalanceSchedule:
+    """Strategy-declared session schedule; ``None`` means no decision today."""
+
+    def _configure_rebalance(self, every_sessions: int) -> None:
+        if isinstance(every_sessions, bool) or not isinstance(every_sessions, int):
+            raise TypeError("rebalance_every_sessions 必须是 int")
+        if every_sessions < 1:
+            raise ValueError("rebalance_every_sessions 必须 >= 1")
+        self.rebalance_every_sessions = every_sessions
+        self._last_rebalance_date: pd.Timestamp | None = None
+
+    def _rebalance_due(self, trade_date, history: pd.DataFrame) -> bool:
+        current = pd.Timestamp(trade_date).normalize()
+        if self.rebalance_every_sessions == 1:
+            self._last_rebalance_date = current
+            return True
+        if self._last_rebalance_date is None:
+            self._last_rebalance_date = current
+            return True
+        if not isinstance(history.index, pd.MultiIndex) or "datetime" not in history.index.names:
+            raise StrategyExecutionError("调仓日程需要 history 的 datetime 索引")
+        sessions = (
+            pd.DatetimeIndex(pd.to_datetime(history.index.get_level_values("datetime")))
+            .normalize()
+            .unique()
+            .sort_values()
+        )
+        current_position = sessions.searchsorted(current, side="right") - 1
+        previous_position = sessions.searchsorted(self._last_rebalance_date, side="left")
+        if current_position - previous_position < self.rebalance_every_sessions:
+            return False
+        self._last_rebalance_date = current
+        return True
+
+
 # ============= 公共目标构造 =============
+
 
 def _validate_selection_config(
     top_n: int,
@@ -64,9 +101,7 @@ def _targets_from_signal(
     if not isinstance(signal.index, pd.MultiIndex):
         raise StrategyExecutionError("因子结果必须使用 MultiIndex")
     if "datetime" not in signal.index.names or "instrument" not in signal.index.names:
-        raise StrategyExecutionError(
-            "因子结果索引必须包含 datetime 和 instrument 两层"
-        )
+        raise StrategyExecutionError("因子结果索引必须包含 datetime 和 instrument 两层")
     if signal.empty:
         raise StrategyExecutionError("因子结果为空，无法区分无信号与主动空仓")
 
@@ -84,9 +119,7 @@ def _targets_from_signal(
     )
     today = today.dropna().sort_values(ascending=False)
     if today.empty:
-        raise StrategyExecutionError(
-            "最新交易日没有有限因子值，拒绝把计算失败解释为清仓"
-        )
+        raise StrategyExecutionError("最新交易日没有有限因子值，拒绝把计算失败解释为清仓")
 
     top = today.head(top_n)
     return {str(code): weight_per_stock for code in top.index}
@@ -114,6 +147,7 @@ def _validate_target(target) -> dict[str, float]:
 
 
 # ============= 1. Alpha 表达式 -> Strategy =============
+
 
 @lru_cache(maxsize=256)
 def _parsed_expression(expression: str) -> ast.Expression:
@@ -206,33 +240,34 @@ def _call_qlib_operator(name: str, args: list):
         return getattr(rolling, method)()
     if name == "Delta":
         window = _window(args[1], name, allow_zero=True)
-        reference = (
-            _first_observation(args[0])
-            if window == 0
-            else args[0].shift(window)
-        )
+        reference = _first_observation(args[0]) if window == 0 else args[0].shift(window)
         return args[0] - reference
     if name == "Corr":
         window = _window(args[2], name)
         result = args[0].rolling(window, min_periods=1).corr(args[1])
         left_std = args[0].rolling(window, min_periods=1).std()
         right_std = args[1].rolling(window, min_periods=1).std()
-        return result.mask(
-            np.isclose(left_std, 0, atol=2e-5)
-            | np.isclose(right_std, 0, atol=2e-5)
-        )
+        return result.mask(np.isclose(left_std, 0, atol=2e-5) | np.isclose(right_std, 0, atol=2e-5))
     if name == "Cov":
-        return args[0].rolling(
-            _window(args[2], name),
-            min_periods=1,
-        ).cov(args[1])
+        return (
+            args[0]
+            .rolling(
+                _window(args[2], name),
+                min_periods=1,
+            )
+            .cov(args[1])
+        )
     if name == "Rank":
         return _rank(args[0], _window(args[1], name))
     if name == "Quantile":
-        return args[0].rolling(
-            _window(args[1], name),
-            min_periods=1,
-        ).quantile(float(args[2]))
+        return (
+            args[0]
+            .rolling(
+                _window(args[1], name),
+                min_periods=1,
+            )
+            .quantile(float(args[2]))
+        )
     if name == "Abs":
         return np.abs(args[0])
     if name == "Log":
@@ -295,9 +330,7 @@ def _eval_qlib_expression(expr: str, history: pd.DataFrame) -> pd.Series:
     if not isinstance(history.index, pd.MultiIndex):
         raise StrategyExecutionError("history 必须使用 MultiIndex")
     if "datetime" not in history.index.names or "instrument" not in history.index.names:
-        raise StrategyExecutionError(
-            "history 索引必须包含 datetime 和 instrument 两层"
-        )
+        raise StrategyExecutionError("history 索引必须包含 datetime 和 instrument 两层")
 
     try:
         tree = _parsed_expression(expr)
@@ -312,10 +345,7 @@ def _eval_qlib_expression(expr: str, history: pd.DataFrame) -> pd.Series:
     if missing:
         raise StrategyExecutionError(f"历史行情缺少字段: {', '.join(missing)}")
 
-    fields = {
-        field: history[field].unstack(level="instrument")
-        for field in referenced
-    }
+    fields = {field: history[field].unstack(level="instrument") for field in referenced}
     value = _interpret_expression(tree, fields)
     if not isinstance(value, (pd.DataFrame, pd.Series)):
         raise StrategyExecutionError("表达式结果必须是 Series/DataFrame")
@@ -335,7 +365,7 @@ def _eval_qlib_expression(expr: str, history: pd.DataFrame) -> pd.Series:
     return signal.sort_index()
 
 
-class ExprStrategy(Strategy):
+class ExprStrategy(_RebalanceSchedule, Strategy):
     """把 Alpha 表达式包装成 Strategy。"""
 
     def __init__(
@@ -343,6 +373,7 @@ class ExprStrategy(Strategy):
         expression: str,
         top_n: int = 5,
         weight_per_stock: float | None = None,
+        rebalance_every_sessions: int = 1,
     ):
         # 构造时即验证，避免跑到回测中途才发现表达式非法。
         _parsed_expression(expression)
@@ -351,6 +382,7 @@ class ExprStrategy(Strategy):
             top_n,
             weight_per_stock,
         )
+        self._configure_rebalance(rebalance_every_sessions)
 
     def generate_target(
         self,
@@ -358,7 +390,9 @@ class ExprStrategy(Strategy):
         current_holdings,
         history,
         cash,
-    ) -> dict[str, float]:
+    ) -> dict[str, float] | None:
+        if not self._rebalance_due(trade_date, history):
+            return None
         signal = _eval_qlib_expression(self.expression, history)
         return _targets_from_signal(
             signal,
@@ -369,7 +403,8 @@ class ExprStrategy(Strategy):
 
 # ============= 2. Python 因子函数 -> Strategy =============
 
-class FuncStrategy(Strategy):
+
+class FuncStrategy(_RebalanceSchedule, Strategy):
     """包装可信 callable，或在受限子进程运行生成的函数源码。"""
 
     def __init__(
@@ -378,6 +413,7 @@ class FuncStrategy(Strategy):
         top_n: int = 5,
         weight_per_stock: float | None = None,
         execution_timeout: int = 15,
+        rebalance_every_sessions: int = 1,
     ):
         if not callable(factor_func) and not isinstance(factor_func, str):
             raise TypeError("factor_func 必须是 callable 或源码字符串")
@@ -388,6 +424,7 @@ class FuncStrategy(Strategy):
             weight_per_stock,
         )
         self.execution_timeout = execution_timeout
+        self._configure_rebalance(rebalance_every_sessions)
 
     def generate_target(
         self,
@@ -395,7 +432,9 @@ class FuncStrategy(Strategy):
         current_holdings,
         history,
         cash,
-    ) -> dict[str, float]:
+    ) -> dict[str, float] | None:
+        if not self._rebalance_due(trade_date, history):
+            return None
         if self.code is not None:
             try:
                 signal = execute_factor_code(
@@ -418,7 +457,8 @@ class FuncStrategy(Strategy):
 
 # ============= 3. 完整策略类 -> Strategy =============
 
-class ClassStrategy(Strategy):
+
+class ClassStrategy(_RebalanceSchedule, Strategy):
     """包装可信实例，或在受限子进程运行生成的完整类源码。"""
 
     def __init__(
@@ -426,6 +466,9 @@ class ClassStrategy(Strategy):
         instance_or_code,
         class_name: str | None = None,
         execution_timeout: int = 20,
+        rebalance_every_sessions: int = 1,
+        selection_count: int | None = None,
+        constructor_params: Mapping[str, object] | None = None,
     ):
         if isinstance(instance_or_code, str):
             self.code = instance_or_code
@@ -440,6 +483,15 @@ class ClassStrategy(Strategy):
             self.instance = instance_or_code
             self.state = None
         self.execution_timeout = execution_timeout
+        self.constructor_params = dict(constructor_params or {})
+        if selection_count is not None and (
+            isinstance(selection_count, bool)
+            or not isinstance(selection_count, int)
+            or selection_count < 1
+        ):
+            raise ValueError("selection_count 必须是正整数或 None")
+        self.selection_count = selection_count
+        self._configure_rebalance(rebalance_every_sessions)
 
     def generate_target(
         self,
@@ -447,7 +499,9 @@ class ClassStrategy(Strategy):
         current_holdings,
         history,
         cash,
-    ) -> dict[str, float]:
+    ) -> dict[str, float] | None:
+        if not self._rebalance_due(trade_date, history):
+            return None
         if self.code is not None:
             try:
                 target, updated_state = execute_strategy_code(
@@ -457,6 +511,7 @@ class ClassStrategy(Strategy):
                     current_holdings=current_holdings,
                     history=history,
                     cash=cash,
+                    constructor_params=self.constructor_params,
                     state=self.state,
                     return_state=True,
                     timeout=self.execution_timeout,
@@ -472,4 +527,12 @@ class ClassStrategy(Strategy):
                 history=history,
                 cash=cash,
             )
-        return _validate_target(target)
+        validated = _validate_target(target)
+        if self.selection_count is not None:
+            selected = sum(weight > 0.0 for weight in validated.values())
+            if selected > self.selection_count:
+                raise StrategyExecutionError(
+                    f"策略返回 {selected} 个正权重标的，超过声明 selection_count="
+                    f"{self.selection_count}"
+                )
+        return validated

@@ -2,7 +2,7 @@
 
 ## 任务
 
-请根据以下信息，**只输出一个完整的 Python 策略类**，不要解释、不要 markdown 包装。
+请根据以下信息生成一个完整 Python 策略类产物。**只输出严格 JSON**，不要解释、不要 markdown 包装。
 
 ## 接口
 
@@ -36,27 +36,34 @@ closes = history["$close"].unstack(level="instrument")  # 行=日期，列=股�
 2. 不能 import 网络/文件 IO
 3. 不能修改传入的 history
 4. 必须正确处理 NaN
-5. 调仓频率：日频
-6. 选股数量：每日最多 10 只
+5. 调仓频率、持有上限和选股数量属于策略，必须在 contract 中声明
+6. `selection_count` 不得超过 {top_n}
 7. 类必须有 `__init__`（接收超参数）和 `generate_target` 方法
 8. 不要 import Qlib 任何东西（用裸 pandas 即可）
 
-## 输出格式
+## 输出格式（严格 JSON）
 
-只输出类定义（包含 import），不要包装在 markdown 里：
+顶层字段必须精确为 `schema_version/form/code/contract`。`code` 是完整类源码字符串。
+`required_fields` 必须与源码实际字段精确一致；`max_signal_lookback_sessions` 必须覆盖
+全部窗口；`parameter_constraints` 必须声明每个可调参数的类型与界限，无参数则 `{}`。
+当前支持 close 信号和 next_open 执行，策略必须显式声明。无限持有写 null。
 
-```python
-import pandas as pd
-import numpy as np
-
-class MyStrategy(Strategy):
-    def __init__(self, param1=10, param2=5):
-        self.param1 = param1
-        self.param2 = param2
-    
-    def generate_target(self, trade_date, current_holdings, history, cash):
-        ...
-```
+示例结构：
+{
+  "schema_version": 1,
+  "form": "class",
+  "code": "import pandas as pd\n\nclass MyStrategy(Strategy):\n    ...",
+  "contract": {
+    "required_fields": ["$close"],
+    "max_signal_lookback_sessions": 252,
+    "signal_time": "close",
+    "execution_time": "next_open",
+    "rebalance_every_sessions": 5,
+    "max_holding_sessions": null,
+    "selection_count": 5,
+    "parameter_constraints": {"lookback": {"type": "integer", "minimum": 2, "maximum": 252}}
+  }
+}
 
 ## 任务
 

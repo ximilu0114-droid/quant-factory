@@ -12,11 +12,10 @@ A 股时序数据存在自相关、事件集中和幸存者偏差，时间切分
 所有切分都基于 ``pd.Series`` 的索引（必须是 DatetimeIndex 且单调递增），
 返回日期列表或区间，**不直接**做回测。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Iterable
 
 import pandas as pd
 
@@ -29,7 +28,7 @@ def _to_datetime_index(series: pd.Series) -> pd.DatetimeIndex:
     if not isinstance(idx, pd.DatetimeIndex):
         try:
             idx = pd.DatetimeIndex(idx)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise TypeError(f"索引必须是 DatetimeIndex: {type(idx)}") from exc
     if not idx.is_monotonic_increasing:
         idx = idx.sort_values()
@@ -38,7 +37,9 @@ def _to_datetime_index(series: pd.Series) -> pd.DatetimeIndex:
     return idx
 
 
-def _slice_dates(idx: pd.DatetimeIndex, start: pd.Timestamp, end: pd.Timestamp) -> list[pd.Timestamp]:
+def _slice_dates(
+    idx: pd.DatetimeIndex, start: pd.Timestamp, end: pd.Timestamp
+) -> list[pd.Timestamp]:
     """截取 ``[start, end]`` 闭区间内的日期列表，强制两端为交易日。"""
     if start > end:
         raise ValueError(f"start {start} > end {end}")
@@ -49,6 +50,7 @@ def _slice_dates(idx: pd.DatetimeIndex, start: pd.Timestamp, end: pd.Timestamp) 
 @dataclass(frozen=True)
 class DateRange:
     """闭区间日期范围。``end`` 可以是 ``None`` 表示 open-ended。"""
+
     start: pd.Timestamp
     end: pd.Timestamp
     label: str = ""
@@ -65,13 +67,18 @@ class DateRange:
 @dataclass(frozen=True)
 class Split:
     """三段切分结果。"""
+
     train: DateRange
     valid: DateRange
     test: DateRange
     method: str = ""  # "three_way" / "by_dates" / "walk_forward"
 
     def n_days(self) -> dict[str, int]:
-        return {"train": len_days(self.train), "valid": len_days(self.valid), "test": len_days(self.test)}
+        return {
+            "train": len_days(self.train),
+            "valid": len_days(self.valid),
+            "test": len_days(self.test),
+        }
 
 
 def len_days(r: DateRange) -> int:
@@ -81,6 +88,7 @@ def len_days(r: DateRange) -> int:
 
 
 # ============= P5.1 三段切分 =============
+
 
 def split_three_way(
     series: pd.Series,
@@ -102,9 +110,7 @@ def split_three_way(
     if not 0 <= valid_ratio < 1:
         raise ValueError(f"valid_ratio 必须在 [0, 1), 实际 {valid_ratio}")
     if train_ratio + valid_ratio >= 1:
-        raise ValueError(
-            f"train_ratio + valid_ratio 必须 < 1, 实际 {train_ratio + valid_ratio}"
-        )
+        raise ValueError(f"train_ratio + valid_ratio 必须 < 1, 实际 {train_ratio + valid_ratio}")
     idx = _to_datetime_index(series)
     n = len(idx)
     if n < 30:
@@ -115,7 +121,9 @@ def split_three_way(
         raise ValueError("切分比例导致段过短，比例或样本量需要调整")
     train = DateRange(idx[0], idx[train_end_pos], label="train")
     valid = DateRange(
-        idx[train_end_pos + 1], idx[valid_end_pos], label="valid",
+        idx[train_end_pos + 1],
+        idx[valid_end_pos],
+        label="valid",
     )
     test = DateRange(idx[valid_end_pos + 1], idx[-1], label="test")
     return Split(train=train, valid=valid, test=test, method="three_way")
@@ -156,9 +164,11 @@ def _next_trading_day(idx: pd.DatetimeIndex, day: pd.Timestamp) -> pd.Timestamp:
 
 # ============= P5.2 Walk-Forward =============
 
+
 @dataclass(frozen=True)
 class WalkForwardWindow:
     """单个 walk-forward 窗口。"""
+
     index: int  # 0-based 窗口序号
     train: DateRange
     test: DateRange  # 真实 OOS 段
@@ -197,14 +207,10 @@ def walk_forward_windows(
     n = len(idx)
     min_total = (n_windows + 1) * 20
     if n < min_total:
-        raise ValueError(
-            f"序列太短（{n} 个交易日），至少需要 {min_total} 个交易日"
-        )
+        raise ValueError(f"序列太短（{n} 个交易日），至少需要 {min_total} 个交易日")
     segment_len = n // (n_windows + 1)
     if segment_len < 10:
-        raise ValueError(
-            f"每段 {segment_len} 个交易日太少，建议减少 n_windows 或加长序列"
-        )
+        raise ValueError(f"每段 {segment_len} 个交易日太少，建议减少 n_windows 或加长序列")
     train_len = int(segment_len * train_ratio)
     test_len = segment_len - train_len
     if train_len < 5 or test_len < 5:
@@ -226,15 +232,21 @@ def walk_forward_windows(
             gap_end_pos = test_start_pos - 1
             if gap_end_pos >= gap_start_pos:
                 gap = DateRange(
-                    idx[gap_start_pos], idx[gap_end_pos], label="purge",
+                    idx[gap_start_pos],
+                    idx[gap_end_pos],
+                    label="purge",
                 )
         window = WalkForwardWindow(
             index=len(out),
             train=DateRange(
-                idx[train_start_pos], idx[train_end_pos], label="train",
+                idx[train_start_pos],
+                idx[train_end_pos],
+                label="train",
             ),
             test=DateRange(
-                idx[test_start_pos], idx[test_end_pos], label="test",
+                idx[test_start_pos],
+                idx[test_end_pos],
+                label="test",
             ),
             gap=gap,
         )
@@ -245,6 +257,7 @@ def walk_forward_windows(
 
 
 # ============= 工具函数 =============
+
 
 def date_range_for(series: pd.Series, r: DateRange) -> pd.Series:
     """从原始序列里截取 DateRange 对应的子序列。"""

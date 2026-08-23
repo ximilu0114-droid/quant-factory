@@ -5,8 +5,9 @@
 
 # === 核心数据/回测 ===
 pyqlib>=0.9.7
+mlflow>=3.14,<4
 tushare>=1.4.0
-pandas>=2.0
+pandas>=2.0,<3.0
 numpy>=2.0
 scipy>=1.10
 pyarrow>=15.0
@@ -14,6 +15,7 @@ pyarrow>=15.0
 # === 配置 / IO ===
 python-dotenv>=1.0
 PyYAML>=6.0
+cryptography>=42.0
 
 # === 优化 / ML ===
 optuna>=3.5

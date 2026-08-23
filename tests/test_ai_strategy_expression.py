@@ -59,6 +59,34 @@ def test_expression_supports_whitelisted_cross_section_and_rolling_operators() -
     assert target == {"A": 1.0}
 
 
+def test_strategy_declared_rebalance_schedule_can_skip_sessions() -> None:
+    history = _history()
+    strategy = ExprStrategy("$close", top_n=1, rebalance_every_sessions=2)
+
+    first = strategy.generate_target(
+        pd.Timestamp("2024-01-01"),
+        {},
+        history.loc[(slice(None, "2024-01-01"), slice(None)), :],
+        1_000_000.0,
+    )
+    skipped = strategy.generate_target(
+        pd.Timestamp("2024-01-02"),
+        {},
+        history.loc[(slice(None, "2024-01-02"), slice(None)), :],
+        1_000_000.0,
+    )
+    third = strategy.generate_target(
+        pd.Timestamp("2024-01-03"),
+        {},
+        history.loc[(slice(None, "2024-01-03"), slice(None)), :],
+        1_000_000.0,
+    )
+
+    assert first is not None
+    assert skipped is None
+    assert third is not None
+
+
 @pytest.mark.parametrize(
     "expression",
     [

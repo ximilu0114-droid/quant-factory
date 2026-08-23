@@ -7,9 +7,9 @@
 - 显式传 ``train_end`` 时优先
 - 区间太短 / ratio 越界抛错
 """
+
 from __future__ import annotations
 
-import logging
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -21,15 +21,15 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.backtest.costs import CostConfig  # noqa: E402
-from src.optimization.param_opt import (  # noqa: E402
+from src.backtest.costs import CostConfig
+from src.optimization.param_opt import (
     BacktestContext,
     StrategySpec,
     make_default_train_end,
 )
 
-
 # ============= make_default_train_end 单元测试 =============
+
 
 class TestMakeDefaultTrainEnd:
     def test_default_ratio_70pct(self):
@@ -84,6 +84,7 @@ class TestMakeDefaultTrainEnd:
 
 # ============= BacktestContext 缺省 train_end fail-closed =============
 
+
 class _StubExchangeNoData:
     """用于测试 __post_init__ 校验逻辑的最小桩。"""
 
@@ -94,6 +95,7 @@ class _StubExchangeNoData:
 @pytest.fixture
 def patched_exchange(monkeypatch):
     from src.optimization import param_opt
+
     monkeypatch.setattr(param_opt, "FileFeatureExchange", _StubExchangeNoData)
 
 
@@ -140,14 +142,17 @@ class TestBacktestContextFailClosed:
 
 # ============= optimize() 缺省 ratio 推导 =============
 
+
 class _StubStrategy:
     """优化器用的策略 stub。"""
+
     def generate_target(self, *args, **kwargs):
         return {"000001.SZ": 0.5}
 
 
 class _StubSliceResult:
     """_run_slice 的返回 stub。"""
+
     def __init__(self):
         self.metrics = {"sharpe": 1.0, "annual_return": 0.1, "calmar": 1.0}
         self.error = ""
@@ -166,6 +171,7 @@ class TestOptimizeDefaultRatio:
     def test_explicit_train_end_takes_priority(self, monkeypatch):
         """显式传 train_end 时不应用 ratio 推导。"""
         import optuna
+
         from src.optimization import param_opt
 
         called_with: dict = {}
@@ -196,14 +202,17 @@ class TestOptimizeDefaultRatio:
         )
         spec = _make_spec()
         param_opt.optimize(
-            spec, ctx,
-            n_trials=2, train_end="2024-12-31",  # 显式
+            spec,
+            ctx,
+            n_trials=2,
+            train_end="2024-12-31",  # 显式
         )
         assert called_with["train_end"] == "2024-12-31"
 
     def test_missing_train_end_uses_ratio_derivation(self, monkeypatch, capsys):
         """context.train_end 为空 + 优化器 train_end=None 时，按 ratio 推导。"""
         import optuna
+
         from src.optimization import param_opt
 
         called_with: dict = {}
@@ -237,12 +246,15 @@ class TestOptimizeDefaultRatio:
 
         # param_opt 用的是 loguru，先把它接到 stderr
         from loguru import logger as _lg
+
         _lg.remove()
         _lg.add(sys.stderr, level="WARNING")
 
         param_opt.optimize(
-            spec=_make_spec(), context=ctx,
-            n_trials=2, default_train_ratio=0.7,
+            spec=_make_spec(),
+            context=ctx,
+            n_trials=2,
+            default_train_ratio=0.7,
         )
 
         # 推导结果应该是 2025-07-06
@@ -253,6 +265,7 @@ class TestOptimizeDefaultRatio:
 
     def test_invalid_ratio_raises(self, monkeypatch):
         from src.optimization import param_opt
+
         monkeypatch.setattr(param_opt, "FileFeatureExchange", _StubExchangeNoData)
         ctx = BacktestContext(
             pool=["000001.SZ"],
@@ -265,6 +278,8 @@ class TestOptimizeDefaultRatio:
         ctx.train_end = ""
         with pytest.raises(ValueError, match="ratio 必须在"):
             param_opt.optimize(
-                spec=_make_spec(), context=ctx,
-                n_trials=2, default_train_ratio=0.0,
+                spec=_make_spec(),
+                context=ctx,
+                n_trials=2,
+                default_train_ratio=0.0,
             )

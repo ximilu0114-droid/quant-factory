@@ -3,6 +3,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+from src.data_access import DataAccessDenied
 from src.data_layer import qlib_converter
 
 
@@ -104,3 +105,23 @@ def test_existing_bin_calendar_only_allows_tail_extension(tmp_path) -> None:
         ["2024-01-04"],
         target,
     ) == ["2024-01-02", "2024-01-04"]
+
+
+def test_legacy_convert_is_permanently_blocked_before_read_or_clean(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    target = tmp_path / "qlib"
+    target.mkdir()
+    sentinel = target / "keep.bin"
+    sentinel.write_bytes(b"must-survive")
+    monkeypatch.setattr(
+        qlib_converter,
+        "_load_daily",
+        lambda: (_ for _ in ()).throw(AssertionError("RAW read attempted")),
+    )
+
+    with pytest.raises(DataAccessDenied, match=r"\[BLOCKED\].*永久关闭.*snapshot"):
+        qlib_converter.convert(target_dir=target, clean=True)
+
+    assert sentinel.read_bytes() == b"must-survive"

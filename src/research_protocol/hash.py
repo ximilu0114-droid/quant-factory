@@ -1,42 +1,38 @@
-"""M0 ResearchProtocol 的内容哈希与版本管理。
+"""ResearchProtocol record hashing and immutable semantic versioning."""
 
-设计：
-- ``compute_content_hash(protocol)``：序列化协议（去掉 ``content_hash``、
-  ``version``、``created_at``、``author`` 字段，因为这些是元信息而不是
-  内容本身）→ SHA-256 → 取前 16 个 hex 字符。
-- ``assign_version(protocol, *, bump="patch")``：返回新 ``ResearchProtocol``
-  实例，更新 ``content_hash``、``version``、``created_at``。``version``
-  默认 semver ``"0.0.1"`` 起，``bump="minor|major"`` 提升。
-- 同字段同 hash：往返一致。改一字段 hash 必变。
-"""
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict, replace
-from datetime import datetime
-from typing import Any
+import json
+import re
+from dataclasses import replace
+from datetime import UTC, datetime
 
 from .types import ResearchProtocol
 
+_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
-# 元信息字段：不参与 hash 计算（避免 created_at 微小变动就让 hash 翻篇）
-_META_FIELDS: frozenset[str] = frozenset({
-    "content_hash", "version", "created_at", "author",
-})
+
+class ProtocolVersionError(ValueError):
+    """Raised when a protocol cannot be sealed as an immutable new version."""
 
 
 def compute_content_hash(protocol: ResearchProtocol) -> str:
-    """计算协议内容哈希（16 字符 hex）。
+    """Return the full SHA-256 of the complete record except the hash itself.
 
-    算法：把 protocol 转为 dict，去掉元信息字段，JSON 序列化（sorted keys
-    + ensure_ascii=False + 默认值），SHA-256，取前 16 hex。
+    Version, author acknowledgment, creation time, and parent hash are deliberately
+    protected. ``author`` is provenance metadata, not a cryptographic signature.
     """
-    d = protocol.to_dict()
-    for k in _META_FIELDS:
-        d.pop(k, None)
-    import json
-    blob = json.dumps(d, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    payload = protocol.to_dict()
+    payload.pop("content_hash", None)
+    blob = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def assign_version(
@@ -45,26 +41,108 @@ def assign_version(
     author: str = "",
     bump: str = "patch",
 ) -> ResearchProtocol:
-    """返回新 ResearchProtocol 实例，version / hash / created_at 全部更新。
+    """Seal an initial draft, or validate an already sealed record.
 
-    Args:
-        protocol: 源协议
-        author: 签字人 / 创建者（写入元信息）
-        bump: "patch" | "minor" | "major"，仅在没有显式 version 时生效；
-            若已存在 version 则保持不变（让用户显式升级）。
-
-    Returns:
-        新的不可变 ResearchProtocol 实例。
+    This generic helper deliberately cannot create child revisions. A sealed
+    record whose fields or signer changed is ambiguous: its carried hash is not
+    proof that it came from the canonical store. Revisions must therefore go
+    through :func:`src.research_protocol.store.revise_protocol`, which loads and
+    verifies the complete canonical chain before calling the private child
+    constructor below.
     """
-    new_hash = compute_content_hash(protocol)
-    if not protocol.version or protocol.version == "0.0.0":
-        new_version = "0.0.1"
-    else:
-        new_version = protocol.version  # 内容已由 hash 表达，version 保持
-    return replace(
+    if bump not in {"patch", "minor", "major"}:
+        raise ValueError(f"bump 必须是 patch/minor/major，实际 {bump!r}")
+
+    if protocol.content_hash:
+        if not _SEMVER_RE.fullmatch(protocol.version) or protocol.version == "0.0.0":
+            raise ProtocolVersionError(f"已封存协议版本非法: {protocol.version!r}")
+        if protocol.content_hash != compute_content_hash(protocol):
+            raise ProtocolVersionError(
+                "已封存协议内容或元数据已变更；修订必须基于 store 内 canonical latest"
+            )
+        if author and author.strip() != protocol.author:
+            raise ProtocolVersionError("不得通过 assign_version 改写已封存协议的 author")
+        return protocol
+
+    signer = (author or protocol.author).strip()
+    if not signer:
+        raise ProtocolVersionError("封存协议必须提供非空 author")
+    if protocol.version != "0.0.0":
+        raise ProtocolVersionError("未封存草案的 version 必须是 0.0.0")
+    if protocol.parent_content_hash:
+        raise ProtocolVersionError("首版草案不得声明 parent_content_hash")
+
+    created_at = datetime.now(UTC).isoformat(timespec="seconds")
+    unsigned = replace(
         protocol,
-        version=new_version,
-        content_hash=new_hash,
-        created_at=datetime.now().isoformat(timespec="seconds"),
-        author=author or protocol.author,
+        version="0.0.1",
+        content_hash="",
+        parent_content_hash="",
+        created_at=created_at,
+        author=signer,
     )
+    return replace(unsigned, content_hash=compute_content_hash(unsigned))
+
+
+_REVISION_META_FIELDS = (
+    "name",
+    "version",
+    "content_hash",
+    "parent_content_hash",
+    "created_at",
+    "author",
+)
+
+
+def _assign_child_version(
+    base: ResearchProtocol,
+    candidate: ResearchProtocol,
+    *,
+    author: str,
+    bump: str = "patch",
+) -> ResearchProtocol:
+    """Construct a child of a canonical base already authenticated by the store."""
+    if bump not in {"patch", "minor", "major"}:
+        raise ValueError(f"bump 必须是 patch/minor/major，实际 {bump!r}")
+    if not base.content_hash or base.content_hash != compute_content_hash(base):
+        raise ProtocolVersionError("修订基线未封存或内容哈希无效")
+    if not _SEMVER_RE.fullmatch(base.version) or base.version == "0.0.0":
+        raise ProtocolVersionError(f"修订基线版本非法: {base.version!r}")
+    signer = author.strip()
+    if not signer:
+        raise ProtocolVersionError("修订协议必须提供非空 author")
+
+    changed_meta = [
+        field
+        for field in _REVISION_META_FIELDS
+        if getattr(candidate, field) != getattr(base, field)
+    ]
+    if changed_meta:
+        raise ProtocolVersionError(f"修订候选的基线元数据不一致: {changed_meta}")
+    if compute_content_hash(candidate) == base.content_hash:
+        raise ProtocolVersionError("修订没有改变协议内容")
+
+    unsigned = replace(
+        candidate,
+        version=bump_version(base.version, bump),
+        content_hash="",
+        parent_content_hash=base.content_hash,
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        author=signer,
+    )
+    return replace(unsigned, content_hash=compute_content_hash(unsigned))
+
+
+def bump_version(version: str, bump: str = "patch") -> str:
+    """Return ``version`` incremented according to ``bump``."""
+    match = _SEMVER_RE.fullmatch(version)
+    if match is None:
+        raise ValueError(f"非法 semver: {version!r}")
+    if bump not in {"patch", "minor", "major"}:
+        raise ValueError(f"bump 必须是 patch/minor/major，实际 {bump!r}")
+    major, minor, patch = (int(part) for part in match.groups())
+    if bump == "major":
+        return f"{major + 1}.0.0"
+    if bump == "minor":
+        return f"{major}.{minor + 1}.0"
+    return f"{major}.{minor}.{patch + 1}"

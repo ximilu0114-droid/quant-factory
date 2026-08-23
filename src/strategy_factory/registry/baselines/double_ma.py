@@ -6,13 +6,12 @@
 
 权重：均匀分配（最多 N 只，每只等权）
 """
+
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Optional
 
-import numpy as np
 import pandas as pd
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -37,7 +36,7 @@ class DoubleMAStrategy(Strategy):
         short_window: int = 5,
         long_window: int = 20,
         top_n: int = 5,
-        weight_per_stock: Optional[float] = None,
+        weight_per_stock: float | None = None,
     ) -> None:
         self.short_window = short_window
         self.long_window = long_window
@@ -67,13 +66,9 @@ class DoubleMAStrategy(Strategy):
         # 当日 ma_short > ma_long 即"金叉"
         last_short = ma_short.iloc[-1]
         last_long = ma_long.iloc[-1]
-        prev_short = ma_short.iloc[-2]
-        prev_long = ma_long.iloc[-2]
         # 选 top_n：今天金叉的（last_short > last_long）按强度排序
         diff = (last_short - last_long) / last_long
-        # 选今天金叉 + 昨天还没有金叉（避免重复触发）
-        cross_up = (last_short > last_long) & (prev_short <= prev_long)
-        # 或者持续在上的也算（按强度排）
+        # 持续在长均线上方的标的也按强度参与排序。
         signal = diff.where(last_short > last_long, -diff)
         # 选 top_n
         valid = signal[last_short > last_long].dropna()

@@ -1,0 +1,149 @@
+# QuantFactory Stage Status
+
+> Audited: 2026-08-17. “Engineering gate passed” means the implementation contract is
+> verified; it does not promote a strategy or certify live-trading fidelity.
+
+## Current Position
+
+The old P0–P7 roadmap reached P5 prototype code, but that label overstated research
+readiness. The active M0–M9 roadmap separates implementation from campaign evidence.
+M0–M7 have passed their engineering contracts. M8 is an optional diagnostic capability and no
+longer blocks export; live, forward-performance, and external-fidelity validation are outside
+the project. Every
+research-promotion path remains blocked until the campaign data, benchmark semantics, and
+locked-OOS gates pass.
+
+| Stage | Status | Evidence completed | Remaining hard blocker |
+|---|---|---|---|
+| M0 Protocol/isolation | **ENGINEERING GATE PASSED** | Accepted ADR fixes `DailyBacktestRunner` as the sole kernel; versioned per-campaign protocols, hashes, fail-closed DEMO/RESEARCH gate, append-only access audit, capability-bound DEV reads, no-read locked-vault admin, a signed at-most-once evaluator API, and an independent-host fixed-entry deployment smoke | A real campaign must still supply and seal its own numbers/universe/benchmark and provision its persistent evaluator plus role-separated keys before that campaign can use LOCKED data |
+| M1 Tushare data/evidence | **ENGINEERING GATE PASSED** | Tushare-only immutable capture, request/body provenance, sealed same-fd reads, SSE calendar, limits, lifecycle, exact `suspend_d` S/R events, PIT index loader, dividend diagnostics, create-only official CSI raw-reference capture/attestation, full security-session quality grid and cross-snapshot diff | Each research campaign still needs a snapshot whose historical availability, `suspend_d`/company-action completeness, benchmark meaning, and provider revision limits are accepted; current snapshots remain `DEMO/UNVERIFIED` |
+| M2 A-share simulator | **ENGINEERING GATE PASSED** | Existing `DailyBacktestRunner` retained; account-level T+1; next-open causality; cost/limit/explicit-suspension/partial-fill paths; exact explicit cash/stock entitlement lifecycle with no inferred tax/date/fractional-share policy; independent NAV identity; schema-v3 schedule-bound ledger; executable 13-scenario gold matrix; optional full-account comparison diagnostics | Research promotion still requires the campaign snapshot to certify suspension completeness, delisting, and corporate-action sources; owner-side external comparisons are outside the project gate |
+| M3 Evidence/reporting | **ENGINEERING GATE PASSED** | Self-verifying bundles with strict M1 quality-report/snapshot/blocker binding; exact-date non-overlapping partition metrics; strict Brinson reconciliation; sealed benchmark/calendar checks; evidence-bound full-session reference comparison; independent accounting, metric and ledger reconstruction; exact execution recipes and one full clean-environment strategy replay; owner-confirmed `000300.SH` price-index/dividend/tolerance semantics | Provider availability/completeness, a campaign-bound benchmark selection, and a formal research-campaign evidence package |
+| M4 Experiment isolation | **ENGINEERING GATE PASSED** | Append-only family/attempt registry with distinct `(run_id, attempt)` counting; exact SSE masks; nested selection and stitched OOS; per-fold candidate/selection/unique-OOS ledger reconciliation; unsafe CPCV disabled; authenticated pre-freeze zero-LOCKED proof; owner-signed request, atomic credential claim, full vault verification, canonical frozen strategy/policy execution through the existing Runner, evaluator-signed receipt, receipt-bound lifecycle evidence, and isolated Linux deployment smoke | Research promotion still requires an owner-sealed formal campaign, a campaign-dedicated persistent evaluator/key deployment, and data/benchmark semantics that do not produce blockers |
+| M5 AI generation | **ENGINEERING GATE PASSED** | Real MiniMax-M3 and explicit mock are distinguishable; immutable `StrategyArtifact`; exact fields/timing/rebalance/holding/parameter contracts; AST + subprocess sandbox; deterministic artifact; request stored only by hash | Promotion still depends on the concrete campaign's M0–M4 evidence; full Python remains the higher-risk experimental form |
+| M6 Automated optimization | **ENGINEERING GATE PASSED** | One bounded parameter/code orchestrator; pre-expansion grid cap; sealed benchmark metrics; complete success/failure accounting; hard constraints; deterministic ranking; pause/reject/explicit freeze controls | Research promotion still depends on the concrete campaign's M0–M4 evidence, campaign-bound benchmark/data acceptance, and an externally isolated pre-freeze proof |
+| M7 Robustness/locked OOS | **ENGINEERING GATE PASSED** | Shared-calendar stationary bootstrap, full-family White-style max-null/DSR, exact streamed CSCV/PBO, bounded serial perturbation replay, AUM×participation×liquidity runner replay, and an identity-bound non-compensating aggregate gate | No candidate has passed M7 research promotion: owner-sealed campaign thresholds, campaign-specific M1 data acceptance, and the one-time independently authorized locked OOS remain mandatory |
+| M8 Local workbench/forward | **OPTIONAL ENGINEERING CAPABILITY** | Local-only read gate and job/hash-chain panel; durable job identities; process termination adapter; Runner-backed signal-day decision proof; optional replay/review timeline | UI completion is optional product work; no real-session count is required for promotion or export |
+| M9 Export/productization | **ENGINEERING FOUNDATION; WAITING FOR CAMPAIGN** | Role-separated Ed25519 lifecycle with direct `LOCKED_OOS_PASS → EXPORT_APPROVED`; optional forward-evidence path; signed revocation; immutable export candidate; deterministic execution contract; clean strategy replay; an owner-benchmark-approval-bound clean replay now passes with an exact recipe/result fingerprint | A real campaign must pass upstream research gates and locked OOS, then receive owner export approval; export is the project endpoint |
+
+M0/M1 are now closed as platform engineering stages, not as blanket research
+certifications. A draft protocol may keep campaign fields undecided, and a sealed DEV
+snapshot may truthfully retain source-specific blockers. Neither condition reopens the
+engineering stage; both prevent that particular campaign from promotion until resolved.
+
+## Reproducible Real-Data Checkpoints
+
+- `python -B scripts/m2_gold_scenarios.py` executes 13 non-compensating simulator cases:
+  next-open causality, T+1, accounting, deterministic ledger, limit-up/down, suspension,
+  partial fills, minimum commission, cash/stock actions, and two expected fail-closed
+  paths. The current report is `ENGINEERING_VALID`; it always reports
+  `research_ready=false` until the selected campaign snapshot's source certification exists.
+- `python -B scripts/m4_engineering_smoke.py` builds a temporary append-only family,
+  records 35 attempt stages for two candidates across seven nested folds, stitches exact
+  OOS returns, proves zero pre-freeze LOCKED attempts, and produces an identity-bound
+  `ENGINEERING_VALID` report. It always retains the external-evaluator/vault blockers.
+- `python -B scripts/locked_evaluator_smoke.py` proves that a matching sealed reservation and
+  owner signature are required, a bad credential is audited without opening data, one valid
+  claim wins, the receipt verifies, and any retry is denied. It uses synthetic bytes and keeps
+  `research_ready=false`; it is not a deployed evaluator or strategy result.
+- `python -B scripts/locked_strategy_evaluator_smoke.py` builds a synthetic sealed snapshot and
+  drives the frozen strategy package through the real Exchange/Runner. The local and isolated
+  2-core/3.6-GiB Linux VPS runs produced the same ledger hash `de9e24b0…9bc51c5d9`; the VPS run
+  had a read-only wheel/runtime, ephemeral HOME/tmp and no network namespace. It correctly ended
+  `BLOCKED`, not `PASSED`, because the synthetic data lacks research semantics.
+
+- Snapshot `dev-real-smoke-2024-2025-20260812`, manifest
+  `08e42dcb8da21c04ec4ae556c47235dc36709b9c9a997440d9d91ebf0a28f6b8`:
+  10 stocks, 485 SSE sessions, 56 provider responses and 158 sealed files.
+- Its manifest-bound M1 quality scan reconstructed 4,850 security-session cells as
+  `ACTIVE_OBSERVED`, with zero missing cells and zero structural anomalies; report
+  `e102d578…1ba51`. This checkpoint predates exact HTTP response-body capture and is not
+  retroactively certified. The report remains non-research-ready because it also cannot certify
+  suspension identity, historical field availability, or provider revision history.
+- Production transport smoke `dev-http-body-smoke-20240102-03-20260816`, manifest
+  `e09fb5b6…fb13f`, captured five exact HTTPS JSON bodies for four stocks and two SSE
+  sessions. Same-descriptor sealed reads verified all five body hashes and the quality
+  report `396d0c55…d9c8c` no longer contains the raw-response blocker. It remains a tiny
+  `DEMO` transport proof, not PIT/completeness or strategy evidence.
+- Broader production snapshot `dev-real-http-bluechip-2024-2025-20260816`, manifest
+  `770e2f69…b82f91`, sealed all seven default tables for four stocks over 485 SSE
+  sessions: 25/25 exact response bodies, 67 files, 1,940 `ACTIVE_OBSERVED` cells,
+  zero missing cells and zero structural anomalies. Quality report
+  `e0b6c4b1…d9df850` has four truthful blockers (historical field availability,
+  provider revision history, suspension identity, and stock-master PIT semantics).
+- Comparing that snapshot with the pre-upgrade ten-stock snapshot produced report
+  `a301681b…fff99632`: 23 common requests had identical tabular content, while the
+  dividend response for `600519.SH` gained one row and listed `stock_basic` gained one
+  row. Because capture evidence also changed, the report labels these conservatively as
+  a format transition, not a certified provider revision; 31 scopes removed by the
+  smaller pool are reported separately.
+- Current default-eight-table replacement
+  `dev-real-http-bluechip-2024-2025-suspend-20260816`, manifest
+  `f75d51da…0b1b08b`, sealed 29/29 exact Tushare responses and 71 files for the same
+  four stocks and 485 sessions. Its 1,940 cells remain `ACTIVE_OBSERVED`, with zero
+  anomalies; report `ec7b63f8…de558bb` replaces the old suspension-source blocker with
+  the narrower `suspension_source_completeness_unverified` blocker.
+- Suspension execution smoke `dev-real-suspend-event-000657-20240102-10-20260816`,
+  manifest `7fa43187…f32594`, captured six exact `S` sessions followed by one `R` event
+  for `000657.SZ`. The quality grid and Exchange both classified six sessions as
+  `SUSPENDED_OBSERVED`/`SUSPENDED` and one as active. Report `732b5dda…686e28` retains
+  `suspension_source_completeness_unverified`; absent provider rows remain unknown.
+- Official CSI evidence capture for sealed `000300.SH` over 485 sessions (2024–2025)
+  published create-only manifest `b1aa5305…20ba3c06`. Every official date matched;
+  the maximum point difference was `0.005000000000109139`, consistent with Tushare's
+  four decimals versus CSI's two-decimal response. On 2026-08-17 the owner explicitly
+  approved the price-index/no-dividend-reinvestment mapping and `0.0051` point tolerance.
+  Attestation `ca5a2935…dcf31` is bound to approval `0244e8ca…f52031`; this resolves the
+  semantics-approval blocker, not provider completeness/availability or a future
+  campaign's benchmark selection.
+- Planning-only CSI 300 discovery `csi300-planning-20200101-20260814-v1` made 81
+  validated monthly `index_weight` requests (including the causal seed month), observed
+  493 unique historical constituents, and produced create-only artifact hash
+  `1e24d008…8a063`. It is explicitly not a snapshot or research evidence; final publication
+  must recapture every weight request and reject any constituent omitted from the market-data pool.
+- Optional owner-side Q1 comparison fixture on the four-stock blue-chip snapshot produced 57 sessions,
+  final equity `1,028,730.2803`, 32 trades, zero company-action adjustments, and evidence
+  manifest `06da82568fef…`. It is not a QuantFactory stage dependency.
+- Double-MA DEMO replay on 2025 data: daily account identity passed; maximum residual
+  `2.328e-10`; exact evidence reconstruction passed for 243 sessions, 498 trades and
+  504 orders; deterministic ledger hash begins `e0dff`.
+- Real MiniMax-M3 momentum artifact
+  `2b08cdb21cf7d4dfc0d73518c4aefb6b5373ba84559568d2116ab09a0913322f`:
+  model chose five-session rebalancing and a five-stock selection cap. Its 2025 replay
+  is `EXPERIMENTAL/DEMO`, not evidence that the strategy is profitable or deployable.
+- The same artifact was rerun from an installed wheel in a new no-system-site-packages
+  environment against the independently reverified immutable snapshot. The formal
+  `FULL_STRATEGY_REEXECUTION` proof is `PASSED`: report
+  `61720e0e…39794`, source/replay ledger `90c05314…2d86`, and identical result fingerprint
+  `a18ed4e4…39d0`. This closes one engineering replay gap only; the input evidence remains
+  `EXPERIMENTAL/DEMO` with no benchmark, certified company actions, or PIT universe.
+- Unified real-data M6 family `6bc83b53…6cc2` combined two Double-MA parameter
+  candidates and the MiniMax artifact. Two identical runs produced the same ranking
+  and result hash `52ba7d12…6617`; active metrics used a manifest-verified benchmark,
+  whose price/total-return meaning remains unconfirmed. The new attestation mechanism
+  has not retroactively certified this checkpoint.
+
+## Small-VPS Resource Checkpoint
+
+- A deterministic synthetic workload used the existing `DailyBacktestRunner` with 100
+  stocks, 485 sessions (48,500 quote rows), 20-stock rotations, A-share costs, volume
+  participation and account-level T+1. It completed all 485 sessions and 980 orders with
+  the settlement invariant true.
+- On a 2-core/3.6-GiB AlmaLinux 9.8 VPS it took 5.34 seconds and 165.3 MiB peak RSS. The
+  ledger hash exactly matched the macOS run (`f0cca37a…a669f`). This is a resource and
+  determinism checkpoint, not market-data or strategy-validity evidence.
+- Quote materialization is capped at 300,000 requested stock-session rows, and M6/M7
+  combinatorial work is rejected before expansion/replay when it exceeds the explicit
+  caller budget.
+
+## Next Critical Path
+
+1. Certify Tushare `suspend_d` completeness and historical index availability; the
+   `000300.SH` price-index semantics evidence and owner-selected tolerance are now bound,
+   but provider completeness and historical `available_at` remain unresolved.
+2. Freeze one owner-approved research campaign and provision a persistent evaluator plus its
+   role-separated keys from the independently smoke-tested fixed entry; only then can
+   M0/M4/M6/M7 promotion work proceed.
+3. Repeat the now-implemented full clean-environment strategy re-execution for the eventual
+   promoted candidate, obtain role-separated signatures, and seal an `EXPORT_CANDIDATE`.
+   Live, forward-performance, and external-fidelity validation are not project stages.

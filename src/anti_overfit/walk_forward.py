@@ -20,43 +20,49 @@ test 指标，并产出聚合统计（均值 / 中位数 / 最差 / 胜率），
 - **慢过程**：每个窗口都是一次完整回测，N 窗口 = N 次回测；
   异步包装由调用方（CLI / Web）决定。
 """
+
 from __future__ import annotations
 
 import asyncio
 import math
 import statistics
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
-from typing import Any, Callable, Iterable
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Any
 
-import numpy as np
-import pandas as pd
-
+from src.anti_overfit.splitter import DateRange, WalkForwardWindow
 from src.backtest.costs import CostConfig
 from src.backtest.file_exchange import FileFeatureExchange
 from src.backtest.runner import DailyBacktestRunner
+from src.data_access import DevDataSession
+from src.data_layer.index_universe import PointInTimeIndexUniverse
 from src.evaluation.metrics import compute_metrics
-from src.utils.paths import QLIB_DIR
-from src.anti_overfit.splitter import DateRange, WalkForwardWindow
-
 
 # ============= 单次回测封装 =============
 
+
 def _build_exchange(
-    pool: list[str], start: str, end: str, **kwargs: Any
+    pool: list[str],
+    start: str,
+    end: str,
+    *,
+    data_session: DevDataSession | None = None,
+    **kwargs: Any,
 ) -> FileFeatureExchange:
-    from pandas import Timestamp, Timedelta
+    from pandas import Timedelta, Timestamp
+
     history_start = (Timestamp(start) - Timedelta(days=120)).strftime("%Y-%m-%d")
     return FileFeatureExchange(
         codes=list(pool),
         start_time=start,
         end_time=end,
-        provider_uri=QLIB_DIR,
+        data_session=data_session,  # type: ignore[arg-type]
         history_start_time=history_start,
         deal_price=("$open", "$open"),
         open_cost=0.0003,
         close_cost=0.0013,
-        unknown_st_policy=kwargs.get("unknown_st_policy", "assume_non_st"),
+        unknown_st_policy=kwargs.get("unknown_st_policy", "block"),
     )
 
 
@@ -68,19 +74,31 @@ def _run_backtest_sync(
     cost_cfg: CostConfig,
     *,
     signal_price: str = "adjusted",
-    corporate_actions: str = "factor_receivable",
+    corporate_actions: str = "strict",
     use_adjusted_signal_prices: bool = True,
+    data_session: DevDataSession | None = None,
+    point_in_time_universe: PointInTimeIndexUniverse | None = None,
 ) -> dict[str, Any]:
     """同步跑一次回测，返回核心指标 dict。"""
     if not pool:
         raise ValueError("pool 不能为空")
-    ex = _build_exchange(pool, start, end, unknown_st_policy="assume_non_st")
+    ex = _build_exchange(
+        pool,
+        start,
+        end,
+        data_session=data_session,
+        unknown_st_policy="block",
+    )
     runner = DailyBacktestRunner(
-        exchange=ex, strategy=strategy_obj,
-        init_cash=1_000_000, cost_cfg=cost_cfg,
-        start_date=start, end_date=end,
+        exchange=ex,
+        strategy=strategy_obj,
+        init_cash=1_000_000,
+        cost_cfg=cost_cfg,
+        start_date=start,
+        end_date=end,
         use_adjusted_signal_prices=use_adjusted_signal_prices,
         corporate_action_mode=corporate_actions,  # type: ignore[arg-type]
+        point_in_time_universe=point_in_time_universe,
     )
     result = runner.run()
     if result.daily.empty or len(result.daily) < 2:
@@ -108,19 +126,32 @@ async def run_backtest_async(
     start: str,
     end: str,
     cost_cfg: CostConfig,
+    *,
+    data_session: DevDataSession | None = None,
+    point_in_time_universe: PointInTimeIndexUniverse | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """异步包装：在线程池里跑回测。"""
     return await asyncio.to_thread(
-        _run_backtest_sync, strategy_obj, pool, start, end, cost_cfg, **kwargs,
+        _run_backtest_sync,
+        strategy_obj,
+        pool,
+        start,
+        end,
+        cost_cfg,
+        data_session=data_session,
+        point_in_time_universe=point_in_time_universe,
+        **kwargs,
     )
 
 
 # ============= Walk-forward 评估 =============
 
+
 @dataclass
 class WindowResult:
     """单个 walk-forward 窗口的评估结果。"""
+
     index: int
     train: dict[str, Any]
     test: dict[str, Any]
@@ -134,9 +165,14 @@ class WindowResult:
             "index": self.index,
             "train": self.train,
             "test": self.test,
-            "gap": None if self.gap is None else {
-                "start": str(self.gap.start), "end": str(self.gap.end),
-            },
+            "gap": (
+                None
+                if self.gap is None
+                else {
+                    "start": str(self.gap.start),
+                    "end": str(self.gap.end),
+                }
+            ),
             "n_train_days": self.n_train_days,
             "n_test_days": self.n_test_days,
             "error": self.error,
@@ -146,6 +182,7 @@ class WindowResult:
 @dataclass
 class WFStats:
     """一组窗口的聚合统计。"""
+
     metric: str
     n_windows: int
     n_positive: int
@@ -164,6 +201,7 @@ class WFStats:
 @dataclass
 class WalkForwardResult:
     """完整 walk-forward 评估结果。"""
+
     strategy_name: str
     params: dict[str, Any]
     pool: list[str]
@@ -193,9 +231,16 @@ def _aggregate(metric_name: str, values: list[float], window_indices: list[int])
     finite = [v for v in values if v is not None and math.isfinite(v)]
     if not finite:
         return WFStats(
-            metric=metric_name, n_windows=0, n_positive=0, n_negative=0,
-            mean=float("nan"), median=float("nan"), std=float("nan"),
-            min=float("nan"), max=float("nan"), worst_window=-1,
+            metric=metric_name,
+            n_windows=0,
+            n_positive=0,
+            n_negative=0,
+            mean=float("nan"),
+            median=float("nan"),
+            std=float("nan"),
+            min=float("nan"),
+            max=float("nan"),
+            worst_window=-1,
         )
     n_pos = sum(1 for v in finite if v > 0)
     n_neg = sum(1 for v in finite if v < 0)
@@ -210,9 +255,15 @@ def _aggregate(metric_name: str, values: list[float], window_indices: list[int])
             worst_idx = idx
             break
     return WFStats(
-        metric=metric_name, n_windows=len(finite),
-        n_positive=n_pos, n_negative=n_neg,
-        mean=mn, median=md, std=sd, min=min_v, max=max_v,
+        metric=metric_name,
+        n_windows=len(finite),
+        n_positive=n_pos,
+        n_negative=n_neg,
+        mean=mn,
+        median=md,
+        std=sd,
+        min=min_v,
+        max=max_v,
         worst_window=worst_idx,
     )
 
@@ -242,12 +293,12 @@ def _compute_robustness_score(
 
     # 收集 train / test sharpe
     train_sharpes = [
-        w.train.get("sharpe") for w in windows
+        w.train.get("sharpe")
+        for w in windows
         if w.error == "" and w.train.get("sharpe") is not None
     ]
     test_sharpes = [
-        w.test.get("sharpe") for w in windows
-        if w.error == "" and w.test.get("sharpe") is not None
+        w.test.get("sharpe") for w in windows if w.error == "" and w.test.get("sharpe") is not None
     ]
     mean_sharpe = sharpe_stats.mean
     min_sharpe = sharpe_stats.min
@@ -302,7 +353,9 @@ async def evaluate_walk_forward(
     cost_cfg: CostConfig | None = None,
     on_window_done: Callable[[int, WindowResult], None] | None = None,
     signal_price: str = "adjusted",
-    corporate_actions: str = "factor_receivable",
+    corporate_actions: str = "strict",
+    data_session: DevDataSession | None = None,
+    point_in_time_universe: PointInTimeIndexUniverse | None = None,
 ) -> WalkForwardResult:
     """在每个 walk-forward 窗口上跑策略，汇总指标 + 算稳健性得分。
 
@@ -314,35 +367,42 @@ async def evaluate_walk_forward(
         windows: walk-forward 窗口列表（``walk_forward_windows`` 输出）
         cost_cfg: 成本配置
         on_window_done: 每完成一个窗口的回调（用于推送 WS 进度）
+        data_session: 由上层授权并覆盖所有子窗口的 DEV 数据会话
     """
     if not windows:
         raise ValueError("windows 不能为空")
     if not pool:
         raise ValueError("pool 不能为空")
     cost_cfg = cost_cfg or CostConfig()
-    started_at = datetime.now().isoformat()
+    started_at = datetime.now(UTC).isoformat()
     results: list[WindowResult] = []
 
     for w in windows:
         try:
             strategy_obj = strategy_factory(**params)
             train_metrics = await run_backtest_async(
-                strategy_obj, list(pool),
+                strategy_obj,
+                list(pool),
                 w.train.start.strftime("%Y-%m-%d"),
                 w.train.end.strftime("%Y-%m-%d"),
                 cost_cfg,
                 signal_price=signal_price,
                 corporate_actions=corporate_actions,
+                data_session=data_session,
+                point_in_time_universe=point_in_time_universe,
             )
             # test 段：每个窗口 new 一个 strategy 实例（避免 state 串台）
             test_strategy = strategy_factory(**params)
             test_metrics = await run_backtest_async(
-                test_strategy, list(pool),
+                test_strategy,
+                list(pool),
                 w.test.start.strftime("%Y-%m-%d"),
                 w.test.end.strftime("%Y-%m-%d"),
                 cost_cfg,
                 signal_price=signal_price,
                 corporate_actions=corporate_actions,
+                data_session=data_session,
+                point_in_time_universe=point_in_time_universe,
             )
             wr = WindowResult(
                 index=w.index,
@@ -355,7 +415,8 @@ async def evaluate_walk_forward(
         except Exception as exc:  # noqa: BLE001
             wr = WindowResult(
                 index=w.index,
-                train={"error": str(exc)}, test={"error": str(exc)},
+                train={"error": str(exc)},
+                test={"error": str(exc)},
                 gap=w.gap,
                 n_train_days=int((w.train.end - w.train.start).days) + 1,
                 n_test_days=int((w.test.end - w.test.start).days) + 1,
@@ -365,7 +426,7 @@ async def evaluate_walk_forward(
         if on_window_done:
             try:
                 on_window_done(w.index, wr)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110 - progress callback is isolated
                 pass
 
     # 聚合统计（test 段是 OOS，train 段是 in-sample）
@@ -388,7 +449,7 @@ async def evaluate_walk_forward(
         stats[k] = _aggregate(k, vs, valid_indices)
 
     score, breakdown = _compute_robustness_score(stats, valid_windows)
-    finished_at = datetime.now().isoformat()
+    finished_at = datetime.now(UTC).isoformat()
     return WalkForwardResult(
         strategy_name=strategy_name,
         params=params,

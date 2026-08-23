@@ -24,10 +24,10 @@
 - 0.4 <= score < 0.7: "medium"
 - score < 0.4: "high"
 """
+
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any
 
 from src.anti_overfit.credibility import EXPERIMENTAL, is_promotable
 
@@ -35,9 +35,10 @@ from src.anti_overfit.credibility import EXPERIMENTAL, is_promotable
 @dataclass
 class DefenseScores:
     """各道防线的子分数和原始结果摘要。"""
+
     p51_test_sharpe: float  # P5.1 test 段夏普
-    p52_robustness: float   # P5.2 walk-forward robustness_score
-    p53_cpcv_mean: float    # P5.3 CPCV mean sharpe
+    p52_robustness: float  # P5.2 walk-forward robustness_score
+    p53_cpcv_mean: float  # P5.3 CPCV mean sharpe
     p53_cpcv_ci_low: float  # P5.3 CPCV 95% CI 下界
     p54_holm_p_adjusted: float  # P5.4 Holm 校正后 p
     p55_recommended_aum: float  # P5.5 推荐 AUM
@@ -59,13 +60,14 @@ class DefenseScores:
 class OverfitRiskReport:
     """综合过拟合风险评估报告。
 
-    新增字段（PLAN §10 P1）：
+    可信度字段（PLAN §10）：
     - ``credibility``: 可信度标签。``compute_overfit_risk`` 当前固定写
-      ``"EXPERIMENTAL"``，因为 CPCV/WF/Holm/容量算法在 M0–M4 门禁落
-      地前有已知缺陷（PLAN §4 #1–4），综合分不可用于晋级判断。
+      ``"EXPERIMENTAL"``。这是旧 P5 综合分接口；即使 M0–M4 工程模块已经落地，
+      该输出也没有绑定具体批次的逐项研究证据，综合分不可用于晋级判断。
     - ``promotion_allowed``: 是否允许晋级到 ``RESEARCH_CANDIDATE``。
       当前永远为 ``False``，由 ``credibility`` 白名单统一控制。
     """
+
     strategy_name: str
     score: float  # 0=高风险, 1=低风险
     risk_level: str  # "low" / "medium" / "high"
@@ -73,7 +75,7 @@ class OverfitRiskReport:
     subscores: dict[str, float]
     raw: DefenseScores
     notes: list[str]
-    # 新增（PLAN §10 P1）
+    # 旧 P5 兼容字段（PLAN §10）
     credibility: str = EXPERIMENTAL
     promotion_allowed: bool = False
 
@@ -211,13 +213,17 @@ def compute_overfit_risk(
     if s52 < 0.5:
         notes.append(f"⚠ P5.2 walk-forward robustness {p52_robustness:.2f} 偏低，跨窗口表现不稳")
     if s53 < 0.5:
-        notes.append(f"⚠ P5.3 CPCV 均值 {p53_cpcv_mean:.2f} 或 CI 下界 {p53_cpcv_ci_low:.2f} 暗示结果不显著")
+        notes.append(
+            f"⚠ P5.3 CPCV 均值 {p53_cpcv_mean:.2f} 或 CI 下界 {p53_cpcv_ci_low:.2f} 暗示结果不显著"
+        )
     if s54 < 0.5:
         notes.append(f"⚠ P5.4 Holm p={p54_holm_p_adjusted:.3f} > 0.05，家族检验下不显著")
     if s55 < 0.4:
         notes.append(f"⚠ P5.5 推荐 AUM {p55_recommended_aum/1e6:.1f}M 偏低，策略容量小")
     if s56 < 0.4:
-        notes.append(f"⚠ P5.6 plateau_ratio {p56_plateau_ratio:.2f} < 0.4，参数高原小，可能过拟合最优")
+        notes.append(
+            f"⚠ P5.6 plateau_ratio {p56_plateau_ratio:.2f} < 0.4，参数高原小，可能过拟合最优"
+        )
     if level == "low":
         # NOTE（PLAN §10 P1）：risk_level 仅描述反过拟合防线得分的高低，
         # 不构成"可实盘"建议；本报告被强制打 EXPERIMENTAL 标签、禁止晋级。
@@ -235,7 +241,12 @@ def compute_overfit_risk(
         p54_holm_p_adjusted=p54_holm_p_adjusted,
         p55_recommended_aum=p55_recommended_aum,
         p56_plateau_ratio=p56_plateau_ratio,
-        s51=s51, s52=s52, s53=s53, s54=s54, s55=s55, s56=s56,
+        s51=s51,
+        s52=s52,
+        s53=s53,
+        s54=s54,
+        s55=s55,
+        s56=s56,
     )
     return OverfitRiskReport(
         strategy_name=strategy_name,
@@ -243,8 +254,12 @@ def compute_overfit_risk(
         risk_level=level,
         weights=dict(WEIGHTS),
         subscores={
-            "p5.1": s51, "p5.2": s52, "p5.3": s53,
-            "p5.4": s54, "p5.5": s55, "p5.6": s56,
+            "p5.1": s51,
+            "p5.2": s52,
+            "p5.3": s53,
+            "p5.4": s54,
+            "p5.5": s55,
+            "p5.6": s56,
         },
         raw=raw,
         notes=notes,

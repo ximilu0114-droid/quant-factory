@@ -1,0 +1,16 @@
+{
+  "allowed_absolute_error": 0.0051,
+  "approval_hash": "0244e8ca36a4301c684caa6d7073808830f83d09ff6ab47e158d2167f8f52031",
+  "approved_by": "repository_owner",
+  "approved_on": "2026-08-17",
+  "authentication": "OWNER_EXPLICIT_CONFIRMATION_RECORDED_BY_CODEX_UNAUTHENTICATED",
+  "decision_id": "owner-benchmark-000300-price-v1",
+  "dividend_treatment": "NOT_REINVESTED",
+  "evidence_manifest_hash": "b1aa5305efa9c3858c5c092488fcd4ae96c3796288a3fd54c8adf5fd20ba3c06",
+  "official_index_code": "000300",
+  "provider_index_code": "000300.SH",
+  "return_basis": "PRICE_INDEX",
+  "schema_version": "quantfactory.owner-benchmark-semantics-approval.v1",
+  "scope": "SEMANTICS_MAPPING_AND_TOLERANCE_ONLY",
+  "semantics_attestation_hash": "ca5a293518d6e6a3c553f05c2f0b0c180472f516536b9e104277bc00630dcf31"
+}

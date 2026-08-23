@@ -6,12 +6,14 @@
 - ``default_protocol_path()`` 返回 ``<PROTOCOLS_DIR>/default.yaml``。
 - ``ensure_dirs()`` 确保目录存在（已集成到 ``src.utils.paths.ensure_dirs``）。
 """
+
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-from src.utils.paths import DATA_DIR, ensure_dirs as _root_ensure_dirs
+from src.utils.paths import DATA_DIR
+from src.utils.paths import ensure_dirs as _root_ensure_dirs
 
 PROTOCOLS_DIR: Path = DATA_DIR / "protocols"
 LOGS_DIR: Path = DATA_DIR / "protocol_logs"
@@ -27,9 +29,7 @@ def default_protocol_path() -> Path:
 def protocol_path(name: str) -> Path:
     """根据协议名返回 yaml 路径。校验名字避免路径穿越。"""
     if not _NAME_RE.match(name):
-        raise ValueError(
-            f"非法协议名: {name!r}（只允许 [a-z0-9_-]，最长 64 字符）"
-        )
+        raise ValueError(f"非法协议名: {name!r}（只允许 [a-z0-9_-]，最长 64 字符）")
     return PROTOCOLS_DIR / f"{name}.yaml"
 
 

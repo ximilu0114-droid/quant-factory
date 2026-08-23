@@ -8,17 +8,18 @@
 
 不在此处执行 AI 代码迭代；代码迭代请走 :mod:`src.optimization.code_iter`。
 """
+
 from __future__ import annotations
 
 import json
 import math
 import sys
-from dataclasses import dataclass, field
-from datetime import datetime
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
-import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -32,9 +33,18 @@ from optuna.samplers import GridSampler, TPESampler
 from src.backtest.costs import CostConfig
 from src.backtest.file_exchange import FileFeatureExchange
 from src.backtest.runner import DailyBacktestRunner, Strategy
-
+from src.data_access import DevDataSession
+from src.data_layer.index_universe import PointInTimeIndexUniverse
+from src.evaluation.evidence import normalize_metric_mapping, strategy_identity
+from src.experiments import (
+    ExperimentRegistry,
+    ExperimentStatus,
+    TemporalStrategyContract,
+)
+from src.utils.redaction import redact_secrets
 
 # ============= 搜索空间 =============
+
 
 @dataclass(frozen=True)
 class IntRange:
@@ -80,9 +90,7 @@ class Categorical:
 SearchSpace = dict[str, IntRange | FloatRange | Categorical]
 
 
-def _sample_dict(
-    space: SearchSpace, trial: optuna.Trial
-) -> dict[str, Any]:
+def _sample_dict(space: SearchSpace, trial: optuna.Trial) -> dict[str, Any]:
     """根据搜索空间采样完整参数字典。"""
     params: dict[str, Any] = {}
     for name, spec in space.items():
@@ -98,6 +106,7 @@ def _sample_dict(
 
 
 # ============= 回测上下文 =============
+
 
 @dataclass
 class BacktestContext:
@@ -123,12 +132,14 @@ class BacktestContext:
     end: str
     warmup_days: int
     cost_cfg: CostConfig
+    data_session: DevDataSession | None = None
+    point_in_time_universe: PointInTimeIndexUniverse | None = None
     exchange: FileFeatureExchange = field(init=False)
     train_end: str = ""
     valid_end: str = ""
     signal_price: str = "adjusted"
-    corporate_actions: str = "factor_receivable"
-    unknown_st_policy: str = "assume_non_st"
+    corporate_actions: str = "strict"
+    unknown_st_policy: str = "block"
     max_stale_mark_sessions: int = 20
 
     def __post_init__(self) -> None:
@@ -136,15 +147,14 @@ class BacktestContext:
             raise ValueError("pool 不能为空")
         if pd.Timestamp(self.start) > pd.Timestamp(self.end):
             raise ValueError("start 不能晚于 end")
-        from src.utils.paths import QLIB_DIR
-        history_start = (
-            pd.Timestamp(self.start) - pd.Timedelta(days=self.warmup_days)
-        ).strftime("%Y-%m-%d")
+        history_start = (pd.Timestamp(self.start) - pd.Timedelta(days=self.warmup_days)).strftime(
+            "%Y-%m-%d"
+        )
         self.exchange = FileFeatureExchange(
             codes=list(self.pool),
             start_time=self.start,
             end_time=self.end,
-            provider_uri=QLIB_DIR,
+            data_session=self.data_session,  # type: ignore[arg-type]
             history_start_time=history_start,
             deal_price=("$open", "$open"),
             open_cost=0.0003,
@@ -185,9 +195,7 @@ def make_default_train_end(start: str, end: str, ratio: float = 0.7) -> str:
         raise ValueError(f"start ({start_ts}) 必须早于 end ({end_ts})")
     total_days = (end_ts - start_ts).days
     if total_days < 2:
-        raise ValueError(
-            f"start ~ end 仅 {total_days} 天，至少需要 2 天才能切出 train / valid"
-        )
+        raise ValueError(f"start ~ end 仅 {total_days} 天，至少需要 2 天才能切出 train / valid")
     # 切点：从 start 向前推 ratio * total_days，向下取整并夹紧到 [start+1, end-1]
     cut_days = int(total_days * ratio)
     cut_days = max(1, min(total_days - 1, cut_days))
@@ -197,6 +205,7 @@ def make_default_train_end(start: str, end: str, ratio: float = 0.7) -> str:
 
 # ============= 策略族描述 =============
 
+
 @dataclass
 class StrategySpec:
     """策略族描述：策略类 + 搜索空间 + 不可被搜索的固定 kwargs。"""
@@ -205,6 +214,7 @@ class StrategySpec:
     strategy_cls: type[Strategy]
     space: SearchSpace
     fixed_params: dict[str, Any] = field(default_factory=dict)
+    temporal_contract: TemporalStrategyContract | None = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -213,12 +223,16 @@ class StrategySpec:
             raise TypeError("strategy_cls 必须是 Strategy 子类")
         overlap = set(self.space) & set(self.fixed_params)
         if overlap:
-            raise ValueError(
-                f"参数同时出现在 space 和 fixed_params 中: {sorted(overlap)}"
-            )
+            raise ValueError(f"参数同时出现在 space 和 fixed_params 中: {sorted(overlap)}")
+        if self.temporal_contract is not None and not isinstance(
+            self.temporal_contract,
+            TemporalStrategyContract,
+        ):
+            raise TypeError("temporal_contract 必须是 TemporalStrategyContract")
 
 
 # ============= 寻优结果 =============
+
 
 @dataclass
 class TrialRecord:
@@ -246,14 +260,23 @@ class OptResult:
     finished_at: str
     trials: list[TrialRecord] = field(default_factory=list)
     study_path: Path | None = None
+    family_id: str | None = None
 
     def to_dict(self) -> dict:
+        best_train_values, best_train_status = _json_metrics(self.best_train_metrics)
+        if self.best_valid_metrics is None:
+            best_valid_values = None
+            best_valid_status = None
+        else:
+            best_valid_values, best_valid_status = _json_metrics(self.best_valid_metrics)
         return {
             "spec_name": self.spec.name,
             "best_params": self.best_params,
             "best_value": self.best_value,
-            "best_train_metrics": self.best_train_metrics,
-            "best_valid_metrics": self.best_valid_metrics,
+            "best_train_metrics": best_train_values,
+            "best_train_metric_status": best_train_status,
+            "best_valid_metrics": best_valid_values,
+            "best_valid_metric_status": best_valid_status,
             "n_trials": self.n_trials,
             "sampler_name": self.sampler_name,
             "started_at": self.started_at,
@@ -262,17 +285,36 @@ class OptResult:
                 {
                     "number": t.number,
                     "params": t.params,
-                    "train_metrics": t.train_metrics,
-                    "valid_metrics": t.valid_metrics,
+                    "train_metrics": _json_metrics(t.train_metrics)[0],
+                    "train_metric_status": _json_metrics(t.train_metrics)[1],
+                    "valid_metrics": (
+                        _json_metrics(t.valid_metrics)[0] if t.valid_metrics is not None else None
+                    ),
+                    "valid_metric_status": (
+                        _json_metrics(t.valid_metrics)[1] if t.valid_metrics is not None else None
+                    ),
                     "error": t.error,
                 }
                 for t in self.trials
             ],
             "study_path": str(self.study_path) if self.study_path else None,
+            "family_id": self.family_id,
+            "selection_path": "legacy_parameter_exploration",
+            "freeze_capable": False,
+            "promotion_allowed": False,
         }
 
 
+def _json_metrics(
+    metrics: Mapping[str, object],
+) -> tuple[dict[str, object], dict[str, dict[str, object]]]:
+    status = normalize_metric_mapping(metrics)
+    values = {name: item["value"] for name, item in status.items()}
+    return values, status
+
+
 # ============= 评价函数 =============
+
 
 def _train_validate_slices(context: BacktestContext) -> tuple[str, str, str, str]:
     """返回 (train_start, train_end, valid_start, valid_end) 四个 ISO 字符串。
@@ -283,13 +325,9 @@ def _train_validate_slices(context: BacktestContext) -> tuple[str, str, str, str
     valid_end = pd.Timestamp(context.valid_end)
     full_end = pd.Timestamp(context.end)
     if train_end >= valid_end:
-        raise ValueError(
-            f"train_end ({train_end}) 必须早于 valid_end ({valid_end})"
-        )
+        raise ValueError(f"train_end ({train_end}) 必须早于 valid_end ({valid_end})")
     if valid_end > full_end:
-        raise ValueError(
-            f"valid_end ({valid_end}) 不能晚于 end ({full_end})"
-        )
+        raise ValueError(f"valid_end ({valid_end}) 不能晚于 end ({full_end})")
     return (
         context.start,
         train_end.strftime("%Y-%m-%d"),
@@ -320,12 +358,11 @@ def _run_slice(
         use_adjusted_signal_prices=context.signal_price == "adjusted",
         corporate_action_mode=context.corporate_actions,  # type: ignore[arg-type]
         max_stale_mark_sessions=context.max_stale_mark_sessions,
+        point_in_time_universe=context.point_in_time_universe,
     )
     result = runner.run()
     if result.daily.empty or len(result.daily) < 2:
-        raise RuntimeError(
-            f"子区间 {slice_start} ~ {slice_end} 没有产生足够交易日"
-        )
+        raise RuntimeError(f"子区间 {slice_start} ~ {slice_end} 没有产生足够交易日")
     metrics = compute_metrics(nav=result.daily["nav"], trades=result.trades)
     return {
         "total_return": float(metrics.total_return),
@@ -350,9 +387,7 @@ def _to_finite(value: float) -> float:
     return float(value)
 
 
-def _make_sampler(
-    sampler: str, seed: int
-) -> optuna.samplers.BaseSampler:
+def _make_sampler(sampler: str, seed: int) -> optuna.samplers.BaseSampler:
     if sampler == "tpe":
         return TPESampler(seed=seed)
     if sampler == "grid":
@@ -362,13 +397,133 @@ def _make_sampler(
 
 def _validate_objective(objective: str) -> None:
     if objective not in ("sharpe", "calmar", "annual_return"):
-        raise ValueError(
-            f"未知 objective: {objective}, 可选: sharpe, calmar, annual_return"
-        )
+        raise ValueError(f"未知 objective: {objective}, 可选: sharpe, calmar, annual_return")
 
 
 def _direction(objective: str) -> str:
     return "maximize"
+
+
+def _search_space_manifest(space: SearchSpace) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for name, spec in sorted(space.items()):
+        if isinstance(spec, IntRange):
+            result[name] = {"type": "int", "low": spec.low, "high": spec.high}
+        elif isinstance(spec, FloatRange):
+            result[name] = {"type": "float", "low": spec.low, "high": spec.high}
+        elif isinstance(spec, Categorical):
+            result[name] = {"type": "categorical", "choices": list(spec.choices)}
+        else:
+            raise TypeError(f"{name}: 未知参数类型 {type(spec).__name__}")
+    return result
+
+
+def _optimization_definition(
+    *,
+    spec: StrategySpec,
+    context: BacktestContext,
+    objective: str,
+    method: str,
+    seed: int,
+    budget: Mapping[str, object],
+    train_start: str,
+    train_end: str,
+    valid_start: str,
+    valid_end: str,
+    grid: Mapping[str, list[Any]] | None = None,
+) -> dict[str, object]:
+    return {
+        "strategy": strategy_identity(spec.strategy_cls, registry_name=spec.name),
+        "search_space": _search_space_manifest(spec.space),
+        "fixed_params": spec.fixed_params,
+        "temporal_contract": (
+            spec.temporal_contract.to_dict() if spec.temporal_contract is not None else None
+        ),
+        "grid": dict(grid) if grid is not None else None,
+        "pool": sorted(context.pool),
+        "window": {
+            "full_start": context.start,
+            "full_end": context.end,
+            "train_start": train_start,
+            "train_end": train_end,
+            "valid_start": valid_start,
+            "valid_end": valid_end,
+            "warmup_days": context.warmup_days,
+        },
+        "cost_config": asdict(context.cost_cfg),
+        "signal_price": context.signal_price,
+        "corporate_actions": context.corporate_actions,
+        "unknown_st_policy": context.unknown_st_policy,
+        "max_stale_mark_sessions": context.max_stale_mark_sessions,
+        "objective": objective,
+        "method": method,
+        "seed": seed,
+        "budget": dict(budget),
+        "data_snapshot": (
+            context.data_session.to_manifest_dict() if context.data_session is not None else None
+        ),
+        "protocol_hash": (
+            context.data_session.context.protocol_hash if context.data_session is not None else None
+        ),
+        "point_in_time_universe": (
+            context.point_in_time_universe.diagnostics()
+            if context.point_in_time_universe is not None
+            else None
+        ),
+    }
+
+
+def _register_optimization_family(
+    registry: ExperimentRegistry | None,
+    *,
+    experiment_context: Mapping[str, Any] | object | None,
+    definition: Mapping[str, Any],
+) -> str | None:
+    if registry is None:
+        return None
+    if experiment_context is None:
+        raise ValueError("experiment_registry 需要 experiment_context")
+    return registry.register_family(
+        context=experiment_context,
+        experiment_type="parameter_optimization",
+        definition=definition,
+    ).family_id
+
+
+def _record_optimization_attempt(
+    registry: ExperimentRegistry | None,
+    *,
+    experiment_context: Mapping[str, Any] | object | None,
+    family_id: str | None,
+    attempt_number: int,
+    stage: str,
+    status: ExperimentStatus,
+    payload: Mapping[str, Any],
+) -> None:
+    if registry is None:
+        return
+    if experiment_context is None or family_id is None:
+        raise ValueError("experiment registry 缺少 context/family_id")
+    registry.record_attempt(
+        context=experiment_context,
+        family_id=family_id,
+        attempt_number=attempt_number,
+        stage=stage,
+        status=status,
+        payload=payload,
+    )
+
+
+def _registry_metrics(
+    registry: ExperimentRegistry | None,
+    metrics: object,
+) -> dict[str, dict[str, object]]:
+    if registry is None:
+        return {}
+    raw_metrics = metrics if isinstance(metrics, Mapping) else getattr(metrics, "metrics", None)
+    if not isinstance(raw_metrics, Mapping):
+        raise TypeError("experiment metrics 必须是 mapping")
+    return normalize_metric_mapping(raw_metrics)
 
 
 def optimize(
@@ -384,6 +539,8 @@ def optimize(
     default_train_ratio: float = 0.7,
     study_path: str | Path | None = None,
     timeout: float | None = None,
+    experiment_registry: ExperimentRegistry | None = None,
+    experiment_context: Mapping[str, Any] | object | None = None,
 ) -> OptResult:
     """在 train 段寻优，可选在 valid 段做最终验证。
 
@@ -411,9 +568,7 @@ def optimize(
         context.valid_end = valid_end
     # PLAN §10 P2：context 仍无 train_end 时，用 ratio 推导并显式打日志。
     if not context.train_end:
-        derived = make_default_train_end(
-            context.start, context.end, ratio=default_train_ratio
-        )
+        derived = make_default_train_end(context.start, context.end, ratio=default_train_ratio)
         logger.warning(
             f"[PLAN §10 P2] context.train_end 为空，按 ratio={default_train_ratio} "
             f"从 [{context.start}, {context.end}] 推导 train_end={derived}。"
@@ -421,16 +576,29 @@ def optimize(
             f"在 optimize() 调用前给 context.train_end 赋值。"
         )
         context.train_end = derived
-    train_start, train_end_iso, valid_start, valid_end_iso = _train_validate_slices(
-        context
-    )
+    train_start, train_end_iso, valid_start, valid_end_iso = _train_validate_slices(context)
     logger.info(
-        f"寻优区间 train {train_start}~{train_end_iso}, "
-        f"valid {valid_start}~{valid_end_iso}"
+        f"寻优区间 train {train_start}~{train_end_iso}, " f"valid {valid_start}~{valid_end_iso}"
+    )
+    family_id = _register_optimization_family(
+        experiment_registry,
+        experiment_context=experiment_context,
+        definition=_optimization_definition(
+            spec=spec,
+            context=context,
+            objective=objective,
+            method=sampler,
+            seed=seed,
+            budget={"n_trials": n_trials, "timeout_seconds": timeout},
+            train_start=train_start,
+            train_end=train_end_iso,
+            valid_start=valid_start,
+            valid_end=valid_end_iso,
+        ),
     )
     sampler_obj = _make_sampler(sampler, seed)
     storage = None
-    study_name = f"{spec.name}_{datetime.now().strftime('%Y%m%dT%H%M%S')}"
+    study_name = f"{spec.name}_{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}"
     if study_path:
         path = Path(study_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -443,72 +611,138 @@ def optimize(
         storage=storage,
         load_if_exists=bool(storage),
     )
-    started_at = datetime.now().isoformat()
+    started_at = datetime.now(UTC).isoformat()
     trials: list[TrialRecord] = []
+    records_by_number: dict[int, TrialRecord] = {}
 
     def _objective(trial: optuna.Trial) -> float:
         params = _sample_dict(spec.space, trial)
         try:
             train_metrics = _run_slice(
-                spec, params, context,
-                slice_start=train_start, slice_end=train_end_iso,
+                spec,
+                params,
+                context,
+                slice_start=train_start,
+                slice_end=train_end_iso,
             )
         except Exception as exc:  # noqa: BLE001 - 任何 trial 失败都要记录
-            logger.warning(f"trial {trial.number} 训练段失败: {exc}")
+            safe_error = redact_secrets(exc)
+            logger.warning(f"trial {trial.number} 训练段失败: {safe_error}")
             trials.append(
                 TrialRecord(
-                    number=trial.number, params=params,
-                    train_metrics={}, valid_metrics=None, error=str(exc),
+                    number=trial.number,
+                    params=params,
+                    train_metrics={},
+                    valid_metrics=None,
+                    error=safe_error,
                 )
             )
-            raise optuna.TrialPruned(f"训练段失败: {exc}")
+            records_by_number[trial.number] = trials[-1]
+            _record_optimization_attempt(
+                experiment_registry,
+                experiment_context=experiment_context,
+                family_id=family_id,
+                attempt_number=trial.number,
+                stage="train",
+                status=ExperimentStatus.PRUNED,
+                payload={
+                    "params": params,
+                    "reason_code": "train_backtest_error",
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise optuna.TrialPruned(f"训练段失败: {safe_error}")
         score = _to_finite(train_metrics.get(objective, float("nan")))
+        record = TrialRecord(
+            number=trial.number,
+            params=params,
+            train_metrics=train_metrics,
+            valid_metrics=None,
+        )
+        trials.append(record)
+        records_by_number[trial.number] = record
+        score_is_defined = math.isfinite(score)
+        _record_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=trial.number,
+            stage="train",
+            status=(ExperimentStatus.SUCCESS if score_is_defined else ExperimentStatus.REJECTED),
+            payload={
+                "params": params,
+                "metrics": _registry_metrics(experiment_registry, train_metrics),
+                "objective": objective,
+                "objective_value": score if score_is_defined else None,
+                "reason_code": None if score_is_defined else "objective_undefined",
+            },
+        )
         return score
 
     study.optimize(_objective, n_trials=n_trials, timeout=timeout, show_progress_bar=False)
     n_completed = len([t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE])
-    logger.info(
-        f"寻优完成: {n_completed} 成功 / 总 {len(study.trials)} 个 trial"
-    )
+    logger.info(f"寻优完成: {n_completed} 成功 / 总 {len(study.trials)} 个 trial")
 
     if not study.best_trials:
         raise RuntimeError("所有 trial 都失败，无法产出 best params")
 
     best_trial = study.best_trial
+    if best_trial.value is None or not math.isfinite(float(best_trial.value)):
+        raise RuntimeError("所有 trial 的优化目标均未定义")
     best_params = dict(best_trial.params)
-    best_train_metrics = _run_slice(
-        spec, best_params, context,
-        slice_start=train_start, slice_end=train_end_iso,
+    recorded_best = records_by_number.get(best_trial.number)
+    best_train_metrics = (
+        recorded_best.train_metrics
+        if recorded_best is not None
+        else _run_slice(
+            spec,
+            best_params,
+            context,
+            slice_start=train_start,
+            slice_end=train_end_iso,
+        )
     )
     best_valid_metrics: dict[str, float] | None = None
     try:
         best_valid_metrics = _run_slice(
-            spec, best_params, context,
-            slice_start=valid_start, slice_end=valid_end_iso,
+            spec,
+            best_params,
+            context,
+            slice_start=valid_start,
+            slice_end=valid_end_iso,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"best params 在 valid 段回测失败: {exc}")
+        safe_error = redact_secrets(exc)
+        logger.warning(f"best params 在 valid 段回测失败: {safe_error}")
         best_valid_metrics = None
-
-    for t in study.trials:
-        if t.state != optuna.trial.TrialState.COMPLETE:
-            continue
-        rec = TrialRecord(
-            number=t.number,
-            params=dict(t.params),
-            train_metrics={},
-            valid_metrics=None,
+        _record_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=best_trial.number,
+            stage="valid",
+            status=ExperimentStatus.BACKTEST_ERROR,
+            payload={
+                "params": best_params,
+                "reason_code": "valid_backtest_error",
+                "error_type": type(exc).__name__,
+            },
         )
-        try:
-            rec.train_metrics = _run_slice(
-                spec, dict(t.params), context,
-                slice_start=train_start, slice_end=train_end_iso,
-            )
-        except Exception as exc:  # noqa: BLE001
-            rec.error = str(exc)
-        trials.append(rec)
+    else:
+        _record_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=best_trial.number,
+            stage="valid",
+            status=ExperimentStatus.SUCCESS,
+            payload={
+                "params": best_params,
+                "metrics": _registry_metrics(experiment_registry, best_valid_metrics),
+            },
+        )
 
-    finished_at = datetime.now().isoformat()
+    finished_at = datetime.now(UTC).isoformat()
     return OptResult(
         spec=spec,
         best_params=best_params,
@@ -521,6 +755,7 @@ def optimize(
         finished_at=finished_at,
         trials=trials,
         study_path=Path(study_path) if study_path else None,
+        family_id=family_id,
     )
 
 
@@ -532,6 +767,8 @@ def optimize_grid(
     objective: Objective = "sharpe",
     train_end: str | None = None,
     valid_end: str | None = None,
+    experiment_registry: ExperimentRegistry | None = None,
+    experiment_context: Mapping[str, Any] | object | None = None,
 ) -> OptResult:
     """网格搜索：参数名 -> 候选值列表。
 
@@ -543,48 +780,111 @@ def optimize_grid(
         raise ValueError("grid 不能为空")
     overlap = set(grid) - set(spec.space)
     if overlap:
-        raise ValueError(
-            f"grid 中存在 search space 之外的参数: {sorted(overlap)}"
-        )
+        raise ValueError(f"grid 中存在 search space 之外的参数: {sorted(overlap)}")
     if train_end:
         context.train_end = train_end
     if valid_end:
         context.valid_end = valid_end
-    train_start, train_end_iso, valid_start, valid_end_iso = _train_validate_slices(
-        context
-    )
+    train_start, train_end_iso, valid_start, valid_end_iso = _train_validate_slices(context)
     logger.info(
-        f"网格区间 train {train_start}~{train_end_iso}, "
-        f"valid {valid_start}~{valid_end_iso}"
+        f"网格区间 train {train_start}~{train_end_iso}, " f"valid {valid_start}~{valid_end_iso}"
+    )
+    family_id = _register_optimization_family(
+        experiment_registry,
+        experiment_context=experiment_context,
+        definition=_optimization_definition(
+            spec=spec,
+            context=context,
+            objective=objective,
+            method="grid",
+            seed=42,
+            budget={
+                "grid_combinations": math.prod(len(values) for values in grid.values()),
+            },
+            train_start=train_start,
+            train_end=train_end_iso,
+            valid_start=valid_start,
+            valid_end=valid_end_iso,
+            grid=grid,
+        ),
     )
     grid_sampler = GridSampler(
         search_space={name: list(values) for name, values in grid.items()},
         seed=42,
     )
-    study_name = f"{spec.name}_grid_{datetime.now().strftime('%Y%m%dT%H%M%S')}"
+    study_name = f"{spec.name}_grid_{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}"
     study = optuna.create_study(
-        study_name=study_name, direction="maximize", sampler=grid_sampler,
+        study_name=study_name,
+        direction="maximize",
+        sampler=grid_sampler,
     )
-    started_at = datetime.now().isoformat()
+    started_at = datetime.now(UTC).isoformat()
     trials: list[TrialRecord] = []
+    records_by_number: dict[int, TrialRecord] = {}
 
     def _objective(trial: optuna.Trial) -> float:
         params = _sample_dict(spec.space, trial)
         try:
             train_metrics = _run_slice(
-                spec, params, context,
-                slice_start=train_start, slice_end=train_end_iso,
+                spec,
+                params,
+                context,
+                slice_start=train_start,
+                slice_end=train_end_iso,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"trial {trial.number} 训练段失败: {exc}")
+            safe_error = redact_secrets(exc)
+            logger.warning(f"trial {trial.number} 训练段失败: {safe_error}")
             trials.append(
                 TrialRecord(
-                    number=trial.number, params=params,
-                    train_metrics={}, valid_metrics=None, error=str(exc),
+                    number=trial.number,
+                    params=params,
+                    train_metrics={},
+                    valid_metrics=None,
+                    error=safe_error,
                 )
             )
-            raise optuna.TrialPruned(f"训练段失败: {exc}")
-        return _to_finite(train_metrics.get(objective, float("nan")))
+            records_by_number[trial.number] = trials[-1]
+            _record_optimization_attempt(
+                experiment_registry,
+                experiment_context=experiment_context,
+                family_id=family_id,
+                attempt_number=trial.number,
+                stage="train",
+                status=ExperimentStatus.PRUNED,
+                payload={
+                    "params": params,
+                    "reason_code": "train_backtest_error",
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise optuna.TrialPruned(f"训练段失败: {safe_error}")
+        score = _to_finite(train_metrics.get(objective, float("nan")))
+        record = TrialRecord(
+            number=trial.number,
+            params=params,
+            train_metrics=train_metrics,
+            valid_metrics=None,
+        )
+        trials.append(record)
+        records_by_number[trial.number] = record
+        score_is_defined = math.isfinite(score)
+        _record_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=trial.number,
+            stage="train",
+            status=(ExperimentStatus.SUCCESS if score_is_defined else ExperimentStatus.REJECTED),
+            payload={
+                "params": params,
+                "metrics": _registry_metrics(experiment_registry, train_metrics),
+                "objective": objective,
+                "objective_value": score if score_is_defined else None,
+                "reason_code": None if score_is_defined else "objective_undefined",
+            },
+        )
+        return score
 
     study.optimize(_objective, n_trials=None, show_progress_bar=False)
 
@@ -592,45 +892,78 @@ def optimize_grid(
         raise RuntimeError("所有 trial 都失败，无法产出 best params")
 
     best_trial = study.best_trial
+    if best_trial.value is None or not math.isfinite(float(best_trial.value)):
+        raise RuntimeError("所有 trial 的优化目标均未定义")
     best_params = dict(best_trial.params)
-    best_train_metrics = _run_slice(
-        spec, best_params, context,
-        slice_start=train_start, slice_end=train_end_iso,
+    recorded_best = records_by_number.get(best_trial.number)
+    best_train_metrics = (
+        recorded_best.train_metrics
+        if recorded_best is not None
+        else _run_slice(
+            spec,
+            best_params,
+            context,
+            slice_start=train_start,
+            slice_end=train_end_iso,
+        )
     )
     try:
         best_valid_metrics: dict[str, float] | None = _run_slice(
-            spec, best_params, context,
-            slice_start=valid_start, slice_end=valid_end_iso,
+            spec,
+            best_params,
+            context,
+            slice_start=valid_start,
+            slice_end=valid_end_iso,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"best params 在 valid 段回测失败: {exc}")
+        safe_error = redact_secrets(exc)
+        logger.warning(f"best params 在 valid 段回测失败: {safe_error}")
         best_valid_metrics = None
-
-    for t in study.trials:
-        if t.state != optuna.trial.TrialState.COMPLETE:
-            continue
-        rec = TrialRecord(
-            number=t.number, params=dict(t.params), train_metrics={}, valid_metrics=None,
+        _record_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=best_trial.number,
+            stage="valid",
+            status=ExperimentStatus.BACKTEST_ERROR,
+            payload={
+                "params": best_params,
+                "reason_code": "valid_backtest_error",
+                "error_type": type(exc).__name__,
+            },
         )
-        try:
-            rec.train_metrics = _run_slice(
-                spec, dict(t.params), context,
-                slice_start=train_start, slice_end=train_end_iso,
-            )
-        except Exception as exc:  # noqa: BLE001
-            rec.error = str(exc)
-        trials.append(rec)
+    else:
+        _record_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=best_trial.number,
+            stage="valid",
+            status=ExperimentStatus.SUCCESS,
+            payload={
+                "params": best_params,
+                "metrics": _registry_metrics(experiment_registry, best_valid_metrics),
+            },
+        )
 
-    finished_at = datetime.now().isoformat()
+    finished_at = datetime.now(UTC).isoformat()
     return OptResult(
-        spec=spec, best_params=best_params, best_value=float(best_trial.value),
-        best_train_metrics=best_train_metrics, best_valid_metrics=best_valid_metrics,
-        n_trials=len(study.trials), sampler_name="grid",
-        started_at=started_at, finished_at=finished_at, trials=trials,
+        spec=spec,
+        best_params=best_params,
+        best_value=float(best_trial.value),
+        best_train_metrics=best_train_metrics,
+        best_valid_metrics=best_valid_metrics,
+        n_trials=len(study.trials),
+        sampler_name="grid",
+        started_at=started_at,
+        finished_at=finished_at,
+        trials=trials,
+        family_id=family_id,
     )
 
 
 # ============= 保存与汇总 =============
+
 
 def save_opt_result(result: OptResult, path: str | Path) -> Path:
     """把 OptResult 写成 JSON，方便后续做对比报告。"""
@@ -638,7 +971,13 @@ def save_opt_result(result: OptResult, path: str | Path) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     payload = result.to_dict()
     out.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False, default=str),
+        json.dumps(
+            payload,
+            indent=2,
+            ensure_ascii=False,
+            default=str,
+            allow_nan=False,
+        ),
         encoding="utf-8",
     )
     logger.info(f"寻优结果已保存: {out}")
@@ -654,14 +993,12 @@ def summarize(result: OptResult) -> str:
         f"sampler: {result.sampler_name}, trials: {result.n_trials}",
         f"best params: {result.best_params}",
         f"best train value: {result.best_value:.4f}",
-        "train 指标: " + ", ".join(
-            f"{k}={v:.4f}" for k, v in train.items() if isinstance(v, float)
-        ),
+        "train 指标: "
+        + ", ".join(f"{k}={v:.4f}" for k, v in train.items() if isinstance(v, float)),
     ]
     if valid:
         parts.append(
-            "valid 指标: " + ", ".join(
-                f"{k}={v:.4f}" for k, v in valid.items() if isinstance(v, float)
-            )
+            "valid 指标: "
+            + ", ".join(f"{k}={v:.4f}" for k, v in valid.items() if isinstance(v, float))
         )
     return "\n".join(parts)

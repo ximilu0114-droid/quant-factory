@@ -5,6 +5,8 @@ __pycache__/
 *.so
 .Python
 *.egg-info/
+build/
+dist/
 .eggs/
 .pytest_cache/
 .mypy_cache/
@@ -16,10 +18,17 @@ htmlcov/
 venv/
 env/
 .env
+node_modules/
 
 # 数据（原始数据和本地 Qlib 库不提交；默认股票池随代码交付）
 /data/raw/
 /data/qlib/
+/data/snapshots/
+/data/benchmark_evidence/
+/data/experiments/
+/data/forward/
+/data/web/
+/data/productization/
 /data/universe/*
 !/data/universe/stock_pool.csv
 *.parquet
@@ -43,3 +52,4 @@ env/
 # 日志
 logs/
 *.log
+/.cache/

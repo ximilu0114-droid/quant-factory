@@ -1,7 +1,7 @@
 """P5 反过拟合模块的"可信度"标签与晋级开关。
 
 背景：见 ``docs/PLAN.md`` §2（可信度定义）和 §10 P1（当前 P5 输出必须
-标为实验性、禁止晋级）。在 M0–M4 完整门禁到位之前，任何依赖 P5 报告
+标为实验性、禁止晋级）。在没有一个封存且逐项通过 M0–M4 批次证据前，任何依赖 P5 报告
 做"是否可实盘"判断的下游代码都必须得到 ``False``，避免被一个
 "low risk" 的复合分诱导出错误的晋级结论。
 
@@ -9,11 +9,13 @@
 - 标签是字符串常量，便于直接写到 JSON / 报告里。
 - 任何"报告对象"只要在 ``_PROMOTABLE_TAGS`` 白名单里，才允许晋级。
 - 当前白名单为空 ⇒ 默认所有 P5 报告 ``is_promotable(...)`` 返回 ``False``。
-- 未来 M4/M7 完整门禁落地后，再把 ``RESEARCH_CANDIDATE`` 等加进白名单。
+- 只有真实批次产生绑定证据后，才能通过候选生命周期晋级。
 """
+
 from __future__ import annotations
 
-from typing import Any, Iterable, Protocol
+from collections.abc import Iterable
+from typing import Any
 
 # ---- 标签常量（与 PLAN §2 §"可信度定义" 一致） ----
 DEMO = "DEMO"
@@ -41,14 +43,9 @@ ALL_TAGS: tuple[str, ...] = (
 )
 
 # 允许"晋级到下一步"的标签白名单。
-# M0–M4 完整门禁（M4 实验注册表 + M7 唯一锁定 OOS）落地前，保持空集。
-# 即：当前任何 P5 报告都不允许晋级。
+# 尚无 owner-sealed campaign 产生通过 M0–M4 的精确证据，因此保持空集。
+# 这是候选/批次运行状态，不表示 M0–M4 工程模块未实现。
 _PROMOTABLE_TAGS: frozenset[str] = frozenset()
-
-
-class _Credible(Protocol):
-    """最小契约：报告对象只需暴露一个 credibility 字符串字段。"""
-    credibility: str
 
 
 def is_promotable(report: Any) -> bool:
@@ -84,7 +81,7 @@ def assert_not_promoted(report: Any, *, context: str = "") -> None:
     """Fail-closed 守卫：报告若被用于晋级则抛 ``PermissionError``。
 
     用于在下游"做决策"的关键路径上显式阻断错误使用，避免静默通过。
-    M0–M4 落地前调用会必抛错，符合 §10 P1 的"禁止 promotion"。
+    无封存批次证据时调用会必抛错，符合 §10 P1 的"禁止 promotion"。
     """
     if is_promotable(report):
         # 防御性兜底：未来白名单非空时不至于被绕过
@@ -92,7 +89,7 @@ def assert_not_promoted(report: Any, *, context: str = "") -> None:
     tag = _tag_of(report)
     raise PermissionError(
         f"[{context or 'anti_overfit'}] 报告 credibility={tag!r} 不在晋级白名单中，"
-        f"禁止 promotion（PLAN §10 P1）。完成 M0–M4 门禁后重审白名单。"
+        f"禁止 promotion（PLAN §10 P1）。需绑定 owner-sealed campaign 证据。"
     )
 
 

@@ -5,6 +5,7 @@
 - anthropic  Anthropic（claude-3-5-sonnet）
 - deepseek   DeepSeek（deepseek-chat）
 - qwen       阿里 Qwen（qwen-max / qwen-plus）
+- minimax    MiniMax 中国区 OpenAI 兼容 API（MiniMax-M3）
 - mock       离线 mock（用于测试和没 key 的情况）
 
 用法：
@@ -12,31 +13,62 @@
     resp = client.chat("你好", system="你是助手")
     print(resp)
 """
+
 from __future__ import annotations
 
+import json
 import os
+import re
 import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from dotenv import load_dotenv
-from loguru import logger
+from dotenv import dotenv_values
 
-# 加载 .env
 _ENV_PATH = _PROJECT_ROOT / ".env"
-if _ENV_PATH.exists():
-    load_dotenv(_ENV_PATH, override=False)
+_LLM_ENV_KEYS = frozenset(
+    {
+        "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_MODEL",
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_MODEL",
+        "DEEPSEEK_BASE_URL",
+        "QWEN_API_KEY",
+        "QWEN_MODEL",
+        "QWEN_BASE_URL",
+        "MINIMAX_API_KEY",
+        "MINIMAX_MODEL",
+        "MINIMAX_BASE_URL",
+    }
+)
+
+
+def _load_llm_environment(path: Path) -> None:
+    """Load only LLM settings; never inject data-provider credentials."""
+    if not path.exists():
+        return
+    values = dotenv_values(path)
+    for key in _LLM_ENV_KEYS:
+        value = values.get(key)
+        if value:
+            os.environ.setdefault(key, value)
+
+
+_load_llm_environment(_ENV_PATH)
 
 
 @dataclass
 class LLMResponse:
     """统一响应格式。"""
+
     content: str
     backend: str
     model: str
@@ -67,6 +99,7 @@ class LLMClient(ABC):
 
 
 # ============= Mock Backend =============
+
 
 class MockClient(LLMClient):
     """离线 mock，用于测试和没 key 的情况。
@@ -107,15 +140,15 @@ class MockClient(LLMClient):
     def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
         form = self._detect_form(prompt, system)
         if form == "expr":
-            content = "($close - Ref($close, 20)) / Ref($close, 20)"
+            code = "($close - Ref($close, 20)) / Ref($close, 20)"
         elif form == "func":
-            content = (
+            code = (
                 "def factor_func(df):\n"
                 "    import pandas as pd\n"
                 "    return (df['$close'] - df['$close'].shift(20)) / df['$close'].shift(20)\n"
             )
         else:  # class
-            content = (
+            code = (
                 "import pandas as pd\n"
                 "import numpy as np\n"
                 "\n"
@@ -131,6 +164,39 @@ class MockClient(LLMClient):
                 "        w = 1.0 / self.top_n\n"
                 "        return {c: w for c in top.index}\n"
             )
+        limit_match = re.search(r"selection_count`? 不得超过 (\d+)", prompt)
+        selection_count = int(limit_match.group(1)) if limit_match else 5
+        parameter_constraints = (
+            {
+                "lookback": {"type": "integer", "minimum": 1, "maximum": 20},
+                "top_n": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": selection_count,
+                },
+            }
+            if form == "class"
+            else {}
+        )
+        content = json.dumps(
+            {
+                "schema_version": 1,
+                "form": form,
+                "code": code,
+                "contract": {
+                    "required_fields": ["$close"],
+                    "max_signal_lookback_sessions": 20,
+                    "signal_time": "close",
+                    "execution_time": "next_open",
+                    "rebalance_every_sessions": 1,
+                    "max_holding_sessions": None,
+                    "selection_count": selection_count,
+                    "parameter_constraints": parameter_constraints,
+                },
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
 
         return LLMResponse(
             content=content,
@@ -144,11 +210,13 @@ class MockClient(LLMClient):
 
 # ============= OpenAI Backend =============
 
+
 class OpenAIClient(LLMClient):
     backend = "openai"
 
-    def __init__(self, api_key: str | None = None, model: str | None = None,
-                 base_url: str | None = None):
+    def __init__(
+        self, api_key: str | None = None, model: str | None = None, base_url: str | None = None
+    ):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o")
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -176,7 +244,11 @@ class OpenAIClient(LLMClient):
             content=content,
             backend=self.backend,
             model=self.model,
-            usage=resp.usage.model_dump() if hasattr(resp.usage, "model_dump") else dict(resp.usage) if resp.usage else None,
+            usage=(
+                resp.usage.model_dump()
+                if hasattr(resp.usage, "model_dump")
+                else dict(resp.usage) if resp.usage else None
+            ),
             raw=resp,
         )
 
@@ -185,6 +257,7 @@ class OpenAIClient(LLMClient):
 
 
 # ============= Anthropic Backend =============
+
 
 class AnthropicClient(LLMClient):
     backend = "anthropic"
@@ -213,7 +286,10 @@ class AnthropicClient(LLMClient):
             content=content,
             backend=self.backend,
             model=self.model,
-            usage={"input_tokens": resp.usage.input_tokens, "output_tokens": resp.usage.output_tokens},
+            usage={
+                "input_tokens": resp.usage.input_tokens,
+                "output_tokens": resp.usage.output_tokens,
+            },
             raw=resp,
         )
 
@@ -223,12 +299,15 @@ class AnthropicClient(LLMClient):
 
 # ============= DeepSeek Backend =============
 
+
 class DeepSeekClient(LLMClient):
     """DeepSeek 用 OpenAI 兼容 API。"""
+
     backend = "deepseek"
 
-    def __init__(self, api_key: str | None = None, model: str | None = None,
-                 base_url: str | None = None):
+    def __init__(
+        self, api_key: str | None = None, model: str | None = None, base_url: str | None = None
+    ):
         self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY")
         self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
         self.base_url = base_url or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
@@ -256,7 +335,11 @@ class DeepSeekClient(LLMClient):
             content=content,
             backend=self.backend,
             model=self.model,
-            usage=resp.usage.model_dump() if hasattr(resp.usage, "model_dump") else dict(resp.usage) if resp.usage else None,
+            usage=(
+                resp.usage.model_dump()
+                if hasattr(resp.usage, "model_dump")
+                else dict(resp.usage) if resp.usage else None
+            ),
             raw=resp,
         )
 
@@ -266,15 +349,20 @@ class DeepSeekClient(LLMClient):
 
 # ============= Qwen Backend =============
 
+
 class QwenClient(LLMClient):
     """Qwen（DashScope）用 OpenAI 兼容 API。"""
+
     backend = "qwen"
 
-    def __init__(self, api_key: str | None = None, model: str | None = None,
-                 base_url: str | None = None):
+    def __init__(
+        self, api_key: str | None = None, model: str | None = None, base_url: str | None = None
+    ):
         self.api_key = api_key or os.getenv("QWEN_API_KEY")
         self.model = model or os.getenv("QWEN_MODEL", "qwen-max")
-        self.base_url = base_url or os.getenv("QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self.base_url = base_url or os.getenv(
+            "QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        )
         if not self.api_key:
             raise ValueError("QWEN_API_KEY 未配置")
 
@@ -299,8 +387,71 @@ class QwenClient(LLMClient):
             content=content,
             backend=self.backend,
             model=self.model,
-            usage=resp.usage.model_dump() if hasattr(resp.usage, "model_dump") else dict(resp.usage) if resp.usage else None,
+            usage=(
+                resp.usage.model_dump()
+                if hasattr(resp.usage, "model_dump")
+                else dict(resp.usage) if resp.usage else None
+            ),
             raw=resp,
+        )
+
+    def is_available(self) -> bool:
+        return bool(self.api_key)
+
+
+# ============= MiniMax Backend =============
+
+
+class MiniMaxClient(LLMClient):
+    """MiniMax M3 through the official China OpenAI-compatible endpoint."""
+
+    backend = "minimax"
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+    ):
+        self.api_key = api_key or os.getenv("MINIMAX_API_KEY")
+        self.model = model or os.getenv("MINIMAX_MODEL", "MiniMax-M3")
+        self.base_url = base_url or os.getenv("MINIMAX_BASE_URL", "https://api.minimaxi.com/v1")
+        if not self.api_key:
+            raise ValueError("MINIMAX_API_KEY 未配置")
+
+    def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
+        try:
+            from openai import OpenAI
+        except ImportError:
+            raise ImportError('请安装 LLM 依赖: pip install -e ".[llm]"') from None
+        client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        try:
+            response = client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                temperature=temperature,
+                max_completion_tokens=max_tokens,
+                extra_body={"reasoning_split": True},
+            )
+        except Exception as exc:  # noqa: BLE001 - SDK/provider errors are not uniform
+            raise RuntimeError(f"MiniMax API 调用失败: {type(exc).__name__}") from None
+        content = response.choices[0].message.content
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("MiniMax API 返回空 content")
+        return LLMResponse(
+            content=content,
+            backend=self.backend,
+            model=self.model,
+            usage=(
+                response.usage.model_dump()
+                if hasattr(response.usage, "model_dump")
+                else dict(response.usage) if response.usage else None
+            ),
+            raw=response,
         )
 
     def is_available(self) -> bool:
@@ -314,27 +465,21 @@ _BACKENDS: dict[str, type[LLMClient]] = {
     "anthropic": AnthropicClient,
     "deepseek": DeepSeekClient,
     "qwen": QwenClient,
+    "minimax": MiniMaxClient,
     "mock": MockClient,
 }
 
 
 def create_client(backend: str = "mock", **kwargs) -> LLMClient:
-    """工厂方法创建 LLM 客户端。
-
-    如果 backend 不可用（缺 key），自动 fallback 到 mock。
-    """
+    """创建明确请求的客户端；真实 backend 失败时不得伪装成 mock。"""
     backend = backend.lower()
     if backend not in _BACKENDS:
         raise ValueError(f"未知 backend: {backend}, 可选: {list(_BACKENDS.keys())}")
     cls = _BACKENDS[backend]
-    try:
-        client = cls(**kwargs)
-        if hasattr(client, "is_available") and not client.is_available():
-            raise ValueError(f"{backend} 不可用")
-        return client
-    except Exception as e:
-        logger.warning(f"创建 {backend} 客户端失败 ({e})，fallback 到 mock")
-        return MockClient()
+    client = cls(**kwargs)
+    if not client.is_available():
+        raise RuntimeError(f"[BLOCKED] {backend} 不可用")
+    return client
 
 
 # 兼容旧调用
@@ -343,8 +488,10 @@ LLMClient.create = staticmethod(create_client)
 
 # ============= CLI 入口 =============
 
+
 def _cli():
     import argparse
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", default="mock")
     parser.add_argument("--prompt", default="你好")

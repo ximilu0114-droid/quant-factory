@@ -1,19 +1,16 @@
 """P5.7 综合过拟合风险评分的单元测试。"""
+
 from __future__ import annotations
 
 import math
 import sys
 from pathlib import Path
 
-import pytest
-
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.anti_overfit.composite import (  # noqa: E402
-    DefenseScores,
-    OverfitRiskReport,
+from src.anti_overfit.composite import (
     WEIGHTS,
     _subscore_p51,
     _subscore_p52,
@@ -24,8 +21,8 @@ from src.anti_overfit.composite import (  # noqa: E402
     compute_overfit_risk,
 )
 
-
 # ============= 子分数函数 =============
+
 
 def test_p51_subscore():
     assert _subscore_p51(1.5) == 1.0
@@ -72,6 +69,7 @@ def test_p56_subscore():
 
 
 # ============= 综合评分 =============
+
 
 def test_compute_perfect_strategy():
     """所有子项满分的策略。"""
@@ -135,12 +133,17 @@ def test_compute_weights_sum():
 
 def test_compute_serialization():
     r = compute_overfit_risk(
-        "x", p51_test_sharpe=1.0, p52_robustness=0.7,
-        p53_cpcv_mean=0.8, p53_cpcv_ci_low=0.3,
-        p54_holm_p_adjusted=0.04, p55_recommended_aum=50e6,
+        "x",
+        p51_test_sharpe=1.0,
+        p52_robustness=0.7,
+        p53_cpcv_mean=0.8,
+        p53_cpcv_ci_low=0.3,
+        p54_holm_p_adjusted=0.04,
+        p55_recommended_aum=50e6,
         p56_plateau_ratio=0.6,
     )
     import json
+
     d = r.to_dict()
     s = json.dumps(d, default=str)
     assert "score" in s

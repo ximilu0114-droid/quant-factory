@@ -4,16 +4,16 @@
 默认 joblib_backend='loky'，会用 spawn 启动多进程，加载 DatasetsLoader
 非常慢。改成 'threading'（单进程内多线程）即可。
 """
+
 from __future__ import annotations
 
-from pathlib import Path
 from threading import RLock
 
 import qlib
 from qlib.config import C
 
-from src.utils.paths import QLIB_DIR
-
+from src.data_access import DataAccessDenied, DevDataSession
+from src.utils.redaction import redact_secrets
 
 _QLIB_INIT_CONFIG: tuple[str, str] | None = None
 # Qlib 的 provider/config/cache 是进程级全局状态。Provider 在读取一整批
@@ -22,7 +22,8 @@ QLIB_STATE_LOCK = RLock()
 
 
 def init_qlib(
-    provider_uri: str | Path | None = None,
+    *,
+    data_session: DevDataSession,
     region: str = "cn",
 ) -> None:
     """初始化 Qlib，并确保进程内切换数据源时不会继续读取旧库。
@@ -34,9 +35,9 @@ def init_qlib(
     global _QLIB_INIT_CONFIG
 
     with QLIB_STATE_LOCK:
-        resolved_provider = str(
-            Path(provider_uri or QLIB_DIR).expanduser().resolve()
-        )
+        if not isinstance(data_session, DevDataSession):
+            raise DataAccessDenied("Qlib 初始化缺少 DEV data session")
+        resolved_provider = str(data_session.qlib_root())
         normalized_region = str(region).lower()
         requested = (resolved_provider, normalized_region)
         if _QLIB_INIT_CONFIG == requested:
@@ -53,7 +54,8 @@ def init_qlib(
             _QLIB_INIT_CONFIG = None
             raise RuntimeError(
                 "Qlib 初始化失败："
-                f"provider_uri={resolved_provider!r}, region={normalized_region!r}"
+                f"provider_uri={resolved_provider!r}, region={normalized_region!r}; "
+                f"cause={redact_secrets(f'{type(exc).__name__}: {exc}')}"
             ) from exc
         # qlib.init 内部的 C.set() 会重置该配置，必须在初始化成功后覆盖。
         C.joblib_backend = "threading"  # 关键：避免 macOS spawn 多进程

@@ -18,15 +18,17 @@ CPCV 的优势：
 - 本模块**只做评估**——不内置寻优。寻优流程应在外层（用 CPCV 选 best params）。
 - 单次回测由 :func:`_run_backtest_sync` 提供，与 P5.2 walk-forward 共享。
 """
+
 from __future__ import annotations
 
 import asyncio
 import math
 import statistics
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import combinations
-from typing import Any, Callable, Iterable
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -34,13 +36,26 @@ import pandas as pd
 from src.anti_overfit.splitter import DateRange, _to_datetime_index
 from src.anti_overfit.walk_forward import _run_backtest_sync
 from src.backtest.costs import CostConfig
+from src.data_access import DevDataSession
+from src.data_layer.index_universe import PointInTimeIndexUniverse
 
+
+class CPCVDisabledError(RuntimeError):
+    """Raised because the legacy CPCV cannot preserve discontinuous masks safely."""
+
+
+_CPCV_DISABLED_MESSAGE = (
+    "CPCV 已禁用：旧实现会把不连续 train/test block 压成 min..max 日期范围，"
+    "重新引入被隔离区间；在支持显式交易日 mask 的实现落地前不得用于研究结论"
+)
 
 # ============= Block 划分 =============
+
 
 @dataclass(frozen=True)
 class Block:
     """一个连续时间块。"""
+
     index: int
     start: pd.Timestamp
     end: pd.Timestamp
@@ -86,21 +101,25 @@ def split_into_blocks(
         end_pos = pos + this_size - 1
         if end_pos >= n:
             end_pos = n - 1
-        blocks.append(Block(
-            index=i,
-            start=idx[start_pos],
-            end=idx[end_pos],
-            label=f"{label_prefix}{i}",
-        ))
+        blocks.append(
+            Block(
+                index=i,
+                start=idx[start_pos],
+                end=idx[end_pos],
+                label=f"{label_prefix}{i}",
+            )
+        )
         pos = end_pos + 1
     return blocks
 
 
 # ============= 路径枚举 =============
 
+
 @dataclass(frozen=True)
 class CPCVPath:
     """一个 CPCV (train_blocks, test_blocks) 组合，含 purging 处理后的日期范围。"""
+
     index: int
     test_block_indices: tuple[int, ...]
     train_block_indices: tuple[int, ...]
@@ -140,7 +159,6 @@ def _build_path(
             # 在 test 段开始的日历日往前数 purge_days 个工作日 → 简化版本：直接用日历日
             # 但更稳妥：按交易日。trail 段对应的 idx 这里我们不能直接拿到，所以用近似：
             # 训练段结束日 = 紧接 test 块 start 的前一天 - purge_days
-            next_test = blocks[tb.index + 1]
             # 找 tb 内部靠后 purge_days 个交易日的边界。
             # 由于我们没有原始 idx，这里用日历日减 purge_days 的近似
             # 真实实现应该在 path 构造时传入交易日历
@@ -179,7 +197,7 @@ def _build_path(
     )
 
 
-def enumerate_cpcv_paths(
+def _enumerate_cpcv_paths_unsafe_legacy(
     series: pd.Series,
     *,
     n_blocks: int = 5,
@@ -224,7 +242,20 @@ def enumerate_cpcv_paths(
     return blocks, paths
 
 
+def enumerate_cpcv_paths(
+    series: pd.Series,
+    *,
+    n_blocks: int = 5,
+    k_test: int = 2,
+    purge_days: int = 0,
+) -> tuple[list[Block], list[CPCVPath]]:
+    """Fail closed until CPCV can execute exact discontinuous market-session masks."""
+    del series, n_blocks, k_test, purge_days
+    raise CPCVDisabledError(_CPCV_DISABLED_MESSAGE)
+
+
 # ============= 统计 =============
+
 
 def compute_sharpe_ci(
     sharpes: list[float],
@@ -270,15 +301,18 @@ def t_test_sharpe_gt_zero(sharpes: list[float]) -> tuple[float, float]:
     t = mean / (sd / math.sqrt(n))
     # 单边 p-value（正侧）：用正态近似，避免引入 scipy
     from math import erf, sqrt
+
     p = 0.5 * (1 - erf(t / sqrt(2)))
     return float(t), float(p)
 
 
 # ============= 回测执行 =============
 
+
 @dataclass
 class PathResult:
     """单个 CPCV path 的回测结果。"""
+
     path_index: int
     train_block_indices: list[int]
     test_block_indices: list[int]
@@ -300,6 +334,7 @@ class PathResult:
 @dataclass
 class CPCVResult:
     """完整 CPCV 评估结果。"""
+
     strategy_name: str
     params: dict[str, Any]
     pool: list[str]
@@ -350,7 +385,7 @@ class CPCVResult:
         }
 
 
-async def run_cpcv(
+async def _run_cpcv_unsafe_legacy(
     *,
     strategy_factory: Callable[..., Any],
     strategy_name: str,
@@ -360,7 +395,9 @@ async def run_cpcv(
     cost_cfg: CostConfig | None = None,
     on_path_done: Callable[[int, PathResult], None] | None = None,
     signal_price: str = "adjusted",
-    corporate_actions: str = "factor_receivable",
+    corporate_actions: str = "strict",
+    data_session: DevDataSession | None = None,
+    point_in_time_universe: PointInTimeIndexUniverse | None = None,
     ci_alpha: float = 0.05,
     n_bootstrap: int = 1000,
 ) -> CPCVResult:
@@ -374,6 +411,7 @@ async def run_cpcv(
         paths: :func:`enumerate_cpcv_paths` 输出的路径
         cost_cfg: 成本配置
         on_path_done: 单 path 完成回调（用于推送 WS 进度）
+        data_session: 由上层授权并覆盖所有路径的 DEV 数据会话
         ci_alpha: 置信区间显著性水平（默认 0.05 → 95% CI）
         n_bootstrap: bootstrap 次数
     """
@@ -382,28 +420,36 @@ async def run_cpcv(
     if not pool:
         raise ValueError("pool 不能为空")
     cost_cfg = cost_cfg or CostConfig()
-    started_at = datetime.now().isoformat()
+    started_at = datetime.now(UTC).isoformat()
 
     results: list[PathResult] = []
     for path in paths:
         try:
             train_strategy = strategy_factory(**params)
             train_metrics = await asyncio.to_thread(
-                _run_backtest_sync, train_strategy, list(pool),
+                _run_backtest_sync,
+                train_strategy,
+                list(pool),
                 path.train.start.strftime("%Y-%m-%d"),
                 path.train.end.strftime("%Y-%m-%d"),
                 cost_cfg,
                 signal_price=signal_price,
                 corporate_actions=corporate_actions,
+                data_session=data_session,
+                point_in_time_universe=point_in_time_universe,
             )
             test_strategy = strategy_factory(**params)
             test_metrics = await asyncio.to_thread(
-                _run_backtest_sync, test_strategy, list(pool),
+                _run_backtest_sync,
+                test_strategy,
+                list(pool),
                 path.purged_test.start.strftime("%Y-%m-%d"),
                 path.purged_test.end.strftime("%Y-%m-%d"),
                 cost_cfg,
                 signal_price=signal_price,
                 corporate_actions=corporate_actions,
+                data_session=data_session,
+                point_in_time_universe=point_in_time_universe,
             )
             pr = PathResult(
                 path_index=path.index,
@@ -425,12 +471,14 @@ async def run_cpcv(
         if on_path_done:
             try:
                 on_path_done(path.index, pr)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110 - progress callback is isolated
                 pass
 
     # sharpe 分布
     valid = [r for r in results if not r.error]
-    sharpes = [r.test_metrics.get("sharpe") for r in valid if r.test_metrics.get("sharpe") is not None]
+    sharpes = [
+        r.test_metrics.get("sharpe") for r in valid if r.test_metrics.get("sharpe") is not None
+    ]
     finite = [s for s in sharpes if s is not None and math.isfinite(s)]
     mean_s = statistics.mean(finite) if finite else float("nan")
     std_s = statistics.stdev(finite) if len(finite) > 1 else 0.0
@@ -444,9 +492,15 @@ async def run_cpcv(
     ci_low, ci_high, _ = compute_sharpe_ci(finite, alpha=ci_alpha, n_bootstrap=n_bootstrap)
     t_stat, p_val = t_test_sharpe_gt_zero(finite)
 
-    finished_at = datetime.now().isoformat()
+    finished_at = datetime.now(UTC).isoformat()
     # n_blocks 从 paths 推: train + test 覆盖所有 blocks
-    n_blocks = max((max(list(p.test_block_indices) + list(p.train_block_indices)) for p in paths), default=0) + 1
+    n_blocks = (
+        max(
+            (max(list(p.test_block_indices) + list(p.train_block_indices)) for p in paths),
+            default=0,
+        )
+        + 1
+    )
     k_test = len(paths[0].test_block_indices) if paths else 0
     return CPCVResult(
         strategy_name=strategy_name,
@@ -472,3 +526,38 @@ async def run_cpcv(
         started_at=started_at,
         finished_at=finished_at,
     )
+
+
+async def run_cpcv(
+    *,
+    strategy_factory: Callable[..., Any],
+    strategy_name: str,
+    params: dict[str, Any],
+    pool: list[str],
+    paths: list[CPCVPath],
+    cost_cfg: CostConfig | None = None,
+    on_path_done: Callable[[int, PathResult], None] | None = None,
+    signal_price: str = "adjusted",
+    corporate_actions: str = "strict",
+    data_session: DevDataSession | None = None,
+    point_in_time_universe: PointInTimeIndexUniverse | None = None,
+    ci_alpha: float = 0.05,
+    n_bootstrap: int = 1000,
+) -> CPCVResult:
+    """Fail closed; accepting these arguments must never start a backtest."""
+    del (
+        strategy_factory,
+        strategy_name,
+        params,
+        pool,
+        paths,
+        cost_cfg,
+        on_path_done,
+        signal_price,
+        corporate_actions,
+        data_session,
+        point_in_time_universe,
+        ci_alpha,
+        n_bootstrap,
+    )
+    raise CPCVDisabledError(_CPCV_DISABLED_MESSAGE)

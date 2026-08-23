@@ -16,19 +16,23 @@
 - 0.3 <= ratio < 0.7: 一般
 - ratio < 0.3: 差（可能过拟合）
 """
+
 from __future__ import annotations
 
 import asyncio
 import math
 import statistics
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Any
 
 import numpy as np
 
 from src.anti_overfit.walk_forward import _run_backtest_sync
 from src.backtest.costs import CostConfig
+from src.data_access import DevDataSession
+from src.data_layer.index_universe import PointInTimeIndexUniverse
 
 
 @dataclass
@@ -38,6 +42,7 @@ class ParamSpec:
     ``base_value`` 为基础（一般是最优）值。``low_pct`` / ``high_pct`` 是
     相对基础值的扰动比例（如 0.9 = 基础值的 90%）。``is_int`` 标记是否为整数。
     """
+
     name: str
     base_value: float
     low_pct: float = 0.9  # 90% of base
@@ -46,9 +51,7 @@ class ParamSpec:
 
     def __post_init__(self) -> None:
         if self.low_pct >= self.high_pct:
-            raise ValueError(
-                f"low_pct ({self.low_pct}) 必须 < high_pct ({self.high_pct})"
-            )
+            raise ValueError(f"low_pct ({self.low_pct}) 必须 < high_pct ({self.high_pct})")
         if self.low_pct <= 0:
             raise ValueError(f"low_pct 必须 > 0, 实际 {self.low_pct}")
         if self.base_value <= 0:
@@ -57,7 +60,7 @@ class ParamSpec:
     def sample(self, rng: np.random.Generator) -> float:
         v = self.base_value * rng.uniform(self.low_pct, self.high_pct)
         if self.is_int:
-            return int(round(v))
+            return round(v)
         return float(v)
 
     def to_dict(self) -> dict:
@@ -87,6 +90,7 @@ def perturb_params(
 @dataclass
 class PerturbResult:
     """单次扰动参数回测的结果。"""
+
     params: dict[str, Any]
     sharpe: float
     annual_return: float
@@ -104,6 +108,7 @@ class PerturbResult:
 @dataclass
 class PlateauResult:
     """参数平原完整结果。"""
+
     strategy_name: str
     base_params: dict[str, Any]
     base_sharpe: float
@@ -168,7 +173,9 @@ async def parameter_plateau(
     threshold_ratio: float = 0.8,
     on_sample_done: Callable[[int, PerturbResult], None] | None = None,
     signal_price: str = "adjusted",
-    corporate_actions: str = "factor_receivable",
+    corporate_actions: str = "strict",
+    data_session: DevDataSession | None = None,
+    point_in_time_universe: PointInTimeIndexUniverse | None = None,
     seed: int = 42,
 ) -> PlateauResult:
     """跑参数扰动，统计 plateau_ratio。
@@ -185,6 +192,7 @@ async def parameter_plateau(
         threshold_ratio: plateau 阈值（默认 0.8 = sharpe 不掉到 80% 以下）
         on_sample_done: 单次扰动完成回调
         signal_price, corporate_actions: 传给回测
+        data_session: 由上层授权并覆盖回测区间的 DEV 数据会话
         seed: 随机种子
     """
     if not specs:
@@ -192,13 +200,21 @@ async def parameter_plateau(
     if not pool:
         raise ValueError("pool 不能为空")
     cost_cfg = cost_cfg or CostConfig()
-    started_at = datetime.now().isoformat()
+    started_at = datetime.now(UTC).isoformat()
 
     # 1. 跑基础参数回测
     base_strategy = strategy_factory(**base_params)
     base_metrics = await asyncio.to_thread(
-        _run_backtest_sync, base_strategy, list(pool), start, end, cost_cfg,
-        signal_price=signal_price, corporate_actions=corporate_actions,
+        _run_backtest_sync,
+        base_strategy,
+        list(pool),
+        start,
+        end,
+        cost_cfg,
+        signal_price=signal_price,
+        corporate_actions=corporate_actions,
+        data_session=data_session,
+        point_in_time_universe=point_in_time_universe,
     )
     base_sharpe = base_metrics.get("sharpe", float("nan"))
 
@@ -211,9 +227,16 @@ async def parameter_plateau(
         try:
             strat = strategy_factory(**params)
             metrics = await asyncio.to_thread(
-                _run_backtest_sync, strat, list(pool), start, end, cost_cfg,
+                _run_backtest_sync,
+                strat,
+                list(pool),
+                start,
+                end,
+                cost_cfg,
                 signal_price=signal_price,
                 corporate_actions=corporate_actions,
+                data_session=data_session,
+                point_in_time_universe=point_in_time_universe,
             )
             pr = PerturbResult(
                 params=params,
@@ -222,14 +245,16 @@ async def parameter_plateau(
             )
         except Exception as exc:  # noqa: BLE001
             pr = PerturbResult(
-                params=params, sharpe=float("nan"), annual_return=float("nan"),
+                params=params,
+                sharpe=float("nan"),
+                annual_return=float("nan"),
                 error=str(exc),
             )
         samples.append(pr)
         if on_sample_done:
             try:
                 on_sample_done(i, pr)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110 - progress callback is isolated
                 pass
 
     # 4. 统计
@@ -245,7 +270,7 @@ async def parameter_plateau(
     ratio = n_above / len(sharpes) if sharpes else 0.0
     rating = _rate_plateau(ratio)
 
-    finished_at = datetime.now().isoformat()
+    finished_at = datetime.now(UTC).isoformat()
     return PlateauResult(
         strategy_name=strategy_name,
         base_params=dict(base_params),

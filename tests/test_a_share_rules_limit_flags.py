@@ -6,6 +6,7 @@ import pytest
 
 from src.backtest import a_share_rules
 from src.backtest.a_share_rules import (
+    MarketDataState,
     calculate_limit_prices,
     compute_limit_flags,
     get_listing_session,
@@ -14,6 +15,7 @@ from src.backtest.a_share_rules import (
     is_price_limit_up,
 )
 from src.data_layer import tushare_fetcher
+from src.data_layer.tushare_policy import TushareEndpointBlockedError
 
 
 def _quotes(rows: list[dict]) -> pd.DataFrame:
@@ -27,7 +29,7 @@ def test_open_flags_drive_execution_while_close_flags_remain_for_reporting(
     monkeypatch.setattr(
         a_share_rules,
         "_get_list_dates",
-        lambda codes: {str(code): None for code in codes},
+        lambda codes: {str(code): pd.Timestamp("2000-01-01") for code in codes},
     )
     day1 = pd.Timestamp("2024-01-02")
     day2 = pd.Timestamp("2024-01-03")
@@ -135,6 +137,80 @@ def test_missing_close_does_not_retroactively_block_valid_open(
     assert not bool(row["limit_sell"])
 
 
+def test_market_data_states_distinguish_lifecycle_from_unknown_missing_quote() -> None:
+    days = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"])
+    quotes = _quotes(
+        [
+            {
+                "datetime": day,
+                "instrument": "000001.SZ",
+                "$open": 10.0 if position == 1 else np.nan,
+                "$close": 10.0 if position == 1 else np.nan,
+                "$pre_close": 10.0,
+            }
+            for position, day in enumerate(days)
+        ]
+    )
+    stock_basic = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"],
+            "list_date": ["20240103"],
+            "delist_date": ["20240105"],
+        }
+    )
+
+    result = compute_limit_flags(
+        quotes,
+        stock_basic=stock_basic,
+        trading_calendar=days,
+    )
+
+    assert result["market_state_code"].tolist() == [
+        int(MarketDataState.NOT_LISTED),
+        int(MarketDataState.ACTIVE),
+        int(MarketDataState.UNKNOWN_NO_QUOTE),
+        int(MarketDataState.DELISTED),
+    ]
+    assert result["market_state_known"].tolist() == [True, True, False, True]
+    assert not result["suspension_status_known"].any()
+    assert not bool(result.loc[(days[2], "000001.SZ"), "open_suspended"])
+    assert bool(result.loc[(days[2], "000001.SZ"), "limit_buy"])
+
+
+def test_explicit_suspension_is_known_without_guessing_missing_rows() -> None:
+    days = pd.to_datetime(["2024-01-02", "2024-01-03"])
+    quotes = _quotes(
+        [
+            {
+                "datetime": day,
+                "instrument": "000001.SZ",
+                "$open": 10.0 if position == 0 else np.nan,
+                "$close": 10.0 if position == 0 else np.nan,
+                "$pre_close": 10.0,
+            }
+            for position, day in enumerate(days)
+        ]
+    )
+    status = pd.Series(
+        [pd.NA, True],
+        index=quotes.index,
+        dtype="boolean",
+    )
+
+    result = compute_limit_flags(
+        quotes,
+        suspension_status=status,
+        trading_calendar=days,
+    )
+
+    suspended = result.loc[(days[1], "000001.SZ")]
+    assert suspended["market_state_code"] == int(MarketDataState.SUSPENDED)
+    assert bool(suspended["market_state_known"])
+    assert bool(suspended["suspension_status_known"])
+    assert bool(suspended["suspension_event_observed"])
+    assert bool(suspended["open_suspended"])
+
+
 def test_limit_price_rounding_and_tolerance_are_explicit() -> None:
     upper, lower = calculate_limit_prices(10.03, 0.10)
     assert upper == pytest.approx(11.03)
@@ -147,12 +223,8 @@ def test_limit_price_rounding_and_tolerance_are_explicit() -> None:
     # Qlib bin 中的 float32 价格会把 83.67 读成约 83.669998。
     assert is_price_limit_up(83.669998, 83.67)
     assert not is_price_limit_up(83.66, 83.67)
-    assert calculate_limit_prices(float(np.float32(10.15)), 0.10) == pytest.approx(
-        (11.17, 9.14)
-    )
-    assert calculate_limit_prices(float(np.float32(20.05)), 0.10) == pytest.approx(
-        (22.06, 18.05)
-    )
+    assert calculate_limit_prices(float(np.float32(10.15)), 0.10) == pytest.approx((11.17, 9.14))
+    assert calculate_limit_prices(float(np.float32(20.05)), 0.10) == pytest.approx((22.06, 18.05))
 
 
 def test_first_five_sessions_not_first_five_calendar_days_have_no_limit(
@@ -203,33 +275,25 @@ def test_first_five_sessions_not_first_five_calendar_days_have_no_limit(
 
 
 def test_local_calendar_merges_partial_raw_and_complete_qlib(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    from src.utils import paths
-
     raw_dir = tmp_path / "data" / "raw"
     qlib_dir = tmp_path / "data" / "qlib"
     (raw_dir / "trade_cal").mkdir(parents=True)
     (qlib_dir / "calendars").mkdir(parents=True)
-    pd.DataFrame(
-        {"cal_date": ["20240103"], "is_open": [1]}
-    ).to_parquet(raw_dir / "trade_cal" / "all.parquet", index=False)
+    pd.DataFrame({"cal_date": ["20240103"], "is_open": [1]}).to_parquet(
+        raw_dir / "trade_cal" / "all.parquet", index=False
+    )
     (qlib_dir / "calendars" / "day.txt").write_text(
         "2024-01-02\n2024-01-03\n2024-01-04\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(paths, "RAW_DIR", raw_dir)
-    monkeypatch.setattr(paths, "QLIB_DIR", qlib_dir)
-    a_share_rules._load_trading_calendar.cache_clear()
-    try:
-        calendar = a_share_rules._load_trading_calendar()
-    finally:
-        a_share_rules._load_trading_calendar.cache_clear()
-
-    assert calendar.tolist() == list(
-        pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+    calendar = a_share_rules._load_trading_calendar(
+        [raw_dir / "trade_cal" / "all.parquet"],
+        qlib_dir / "calendars" / "day.txt",
     )
+
+    assert calendar.tolist() == list(pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]))
 
 
 def test_daily_st_status_is_injected_per_date(
@@ -238,9 +302,7 @@ def test_daily_st_status_is_injected_per_date(
     monkeypatch.setattr(
         a_share_rules,
         "_get_list_dates",
-        lambda codes: {
-            str(code): pd.Timestamp("2000-01-01") for code in codes
-        },
+        lambda codes: {str(code): pd.Timestamp("2000-01-01") for code in codes},
     )
     days = pd.to_datetime(["2024-01-02", "2024-01-03"])
     quotes = _quotes(
@@ -408,11 +470,6 @@ def test_missing_historical_st_status_is_explicit_and_never_uses_current_name(
         "is_st_stock",
         lambda _code: pytest.fail("历史计算不应读取当前 ST 名称"),
     )
-    monkeypatch.setattr(
-        a_share_rules,
-        "_load_st_status_history",
-        lambda: pd.DataFrame(),
-    )
     day = pd.Timestamp("2024-01-02")
     quotes = _quotes(
         [
@@ -488,6 +545,45 @@ def test_official_pre_close_wins_and_missing_open_is_blocked(
     assert bool(result.loc[(days[1], "000001.SZ"), "limit_sell"])
 
 
+def test_official_limit_prices_override_unknown_st_and_derived_board_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        a_share_rules,
+        "_get_list_dates",
+        lambda codes: {str(code): None for code in codes},
+    )
+    day = pd.Timestamp("2024-01-02")
+    quotes = _quotes(
+        [
+            {
+                "datetime": day,
+                "instrument": "000001.SZ",
+                "$open": 10.8,
+                "$close": 10.4,
+                "$pre_close": 10.0,
+                "$up_limit": 10.8,
+                "$down_limit": 9.2,
+            }
+        ]
+    )
+
+    result = compute_limit_flags(
+        quotes,
+        trading_calendar=[day],
+        unknown_st_policy="block",
+    )
+    row = result.iloc[0]
+
+    assert bool(row["official_limit_available"])
+    assert bool(row["limit_rule_known"])
+    assert row["limit_up_price"] == pytest.approx(10.8)
+    assert row["limit_down_price"] == pytest.approx(9.2)
+    assert bool(row["open_limit_up"])
+    assert bool(row["limit_buy"])
+    assert not bool(row["limit_sell"])
+
+
 def test_stock_basic_includes_delisted_and_labels_current_st_only(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -518,6 +614,13 @@ def test_stock_basic_includes_delisted_and_labels_current_st_only(
             return pd.DataFrame(rows[list_status])
 
     pro = FakePro()
+    # Exercise the retained M1 normalization algorithm; the public M0 gate is
+    # covered separately in test_tushare_policy.py.
+    monkeypatch.setattr(
+        tushare_fetcher,
+        "assert_mutable_ingest_available",
+        lambda: None,
+    )
     monkeypatch.setattr(tushare_fetcher, "get_pro", lambda: pro)
     monkeypatch.setattr(
         tushare_fetcher,
@@ -535,79 +638,22 @@ def test_stock_basic_includes_delisted_and_labels_current_st_only(
     }
 
 
-def test_fetch_st_status_materializes_known_false_stock_days(
+def test_fetch_st_status_is_blocked_before_client_or_cache_access(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
 ) -> None:
-    class FakePro:
-        def trade_cal(
-            self,
-            *,
-            exchange: str,
-            start_date: str,
-            end_date: str,
-            is_open: str,
-        ) -> pd.DataFrame:
-            assert (exchange, start_date, end_date, is_open) == (
-                "SSE",
-                "20240102",
-                "20240103",
-                "1",
-            )
-            return pd.DataFrame(
-                {
-                    "cal_date": ["20240102", "20240103"],
-                    "is_open": [1, 1],
-                }
-            )
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("stock_st refusal must happen before client/cache I/O")
 
-        def stock_st(
-            self,
-            *,
-            ts_code: str,
-            start_date: str,
-            end_date: str,
-            limit: int,
-            offset: int,
-        ) -> pd.DataFrame:
-            assert (start_date, end_date, limit) == ("20240102", "20240103", 1000)
-            if ts_code == "000001.SZ" and offset == 0:
-                return pd.DataFrame(
-                    [{"ts_code": ts_code, "trade_date": "20240103"}]
-                )
-            return pd.DataFrame(columns=["ts_code", "trade_date"])
+    monkeypatch.setattr(tushare_fetcher, "get_pro", forbidden)
+    monkeypatch.setattr(tushare_fetcher, "_load_existing", forbidden)
+    monkeypatch.setattr(tushare_fetcher, "_save_parquet", forbidden)
 
-    partial_calendar = pd.DataFrame(
-        {
-            "cal_date": ["20240102"],
-            "is_open": [1],
-        }
-    )
-    monkeypatch.setattr(tushare_fetcher, "get_pro", lambda: FakePro())
-    monkeypatch.setattr(
-        tushare_fetcher,
-        "_load_existing",
-        lambda table: (
-            partial_calendar.copy() if table == "trade_cal" else pd.DataFrame()
-        ),
-    )
-    monkeypatch.setattr(
-        tushare_fetcher,
-        "_save_parquet",
-        lambda _df, _table: tmp_path / "all.parquet",
-    )
-    monkeypatch.setattr(tushare_fetcher.time, "sleep", lambda _seconds: None)
-
-    result = tushare_fetcher.fetch_st_status(
-        ["000001.SZ", "000002.SZ"],
-        "2024-01-02",
-        "2024-01-03",
-    )
-
-    status = result.set_index(["ts_code", "trade_date"])["is_st"].to_dict()
-    assert status == {
-        ("000001.SZ", "20240102"): False,
-        ("000001.SZ", "20240103"): True,
-        ("000002.SZ", "20240102"): False,
-        ("000002.SZ", "20240103"): False,
-    }
+    with pytest.raises(
+        TushareEndpointBlockedError,
+        match=r"\[BLOCKED\].*stock_st.*3000",
+    ):
+        tushare_fetcher.fetch_st_status(
+            ["000001.SZ", "000002.SZ"],
+            "2024-01-02",
+            "2024-01-03",
+        )

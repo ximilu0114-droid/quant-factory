@@ -10,6 +10,7 @@ PLAN §1.3 列了 9 项需用户确认的研究参数。当前阶段这些字段
 - 嵌套 dataclass 字段默认值容易写：``field(default_factory=lambda: TBD_USER)``。
 - 与 PLAN.md 文本保持一致，便于审计。
 """
+
 from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
@@ -17,13 +18,16 @@ from typing import Any
 
 TBD_USER: str = "TBD-USER"
 
+
 # 为了让 TBD 哨兵在 dataclass 默认值里能写得自然一些，再提供几个
 # 容器类型的"全部 TBD"默认值工厂。
 def tbd_float() -> float:
     return TBD_USER  # type: ignore[return-value]
 
+
 def tbd_int() -> int:
     return TBD_USER  # type: ignore[return-value]
+
 
 def tbd_str() -> str:
     return TBD_USER
@@ -44,7 +48,7 @@ def find_undecided(obj: Any, _path: str = "") -> list[str]:
     - 普通标量（== TBD-USER 则记录当前路径）
 
     Returns:
-        例如 ``["aum", "liquidity_floor.min_avg_daily_amount", ...]``
+        例如 ``["benchmark.code", "liquidity_floor.min_avg_daily_amount", ...]``
     """
     hits: list[str] = []
     if obj is None:
@@ -69,7 +73,7 @@ def find_undecided(obj: Any, _path: str = "") -> list[str]:
 
 
 def is_decided(obj: Any) -> bool:
-    """所有必填决策项是否已签字。"""
+    """所有必填决策项是否已确认。"""
     return len(find_undecided(obj)) == 0
 
 

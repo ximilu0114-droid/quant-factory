@@ -17,13 +17,11 @@ Holm-Bonferroni 是 FWER 控制方法，按 p-value 排序后逐步调整。
 - 对于 sharpe 估计的标准误差，本模块用经典 SE = 1/sqrt(n) 近似
   （Lo, 2002; Bailey & López de Prado, 2014）。
 """
+
 from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
-from typing import Iterable
-
-import numpy as np
 
 
 def sharpe_standard_error(sharpe: float, n_obs: int) -> float:
@@ -43,6 +41,7 @@ def one_sided_t_pvalue(t: float) -> float:
         p-value ∈ (0, 1)
     """
     from math import erf, sqrt
+
     if math.isnan(t):
         return float("nan")
     return 0.5 * (1 - erf(t / sqrt(2)))
@@ -64,6 +63,7 @@ def sharpe_significance(sharpe: float, n_obs: int) -> tuple[float, float]:
 @dataclass
 class StrategyTest:
     """单策略的显著性检验结果。"""
+
     strategy_name: str
     sharpe: float
     n_obs: int
@@ -81,6 +81,7 @@ class StrategyTest:
 @dataclass
 class HolmResult:
     """完整 Holm-Bonferroni 家族检验结果。"""
+
     alpha: float
     m: int  # 家族内假设数
     n_rejected: int

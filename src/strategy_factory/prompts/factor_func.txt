@@ -2,7 +2,7 @@
 
 ## 任务
 
-请根据以下信息，**只输出一个 Python 因子函数**（完整可执行），不要解释、不要 markdown 包装。
+请根据以下信息生成一个 Python 因子策略产物。**只输出严格 JSON**，不要解释、不要 markdown 包装。
 
 ## 函数签名
 
@@ -23,20 +23,33 @@ def factor_func(df: pd.DataFrame) -> pd.Series:
 2. 不能 import 网络/文件 IO/外部 API
 3. 不能修改 df
 4. 必须正确处理 NaN（用 .fillna() 或 .dropna()）
-5. 调仓频率：日频
-6. 选股数量：每日最多 10 只（TopK）
+5. 调仓频率、持有上限和选股数量属于策略，必须在 contract 中声明；平台不会替策略决定
+6. `selection_count` 不得超过 {top_n}
 
-## 输出格式
+## 输出格式（严格 JSON）
 
-只输出函数定义（包含 import），不要包装在 markdown 里：
+顶层字段必须精确为 `schema_version/form/code/contract`。`code` 是完整函数源码字符串。
+`required_fields` 必须与源码实际使用的 `$字段` 精确一致；`max_signal_lookback_sessions`
+必须覆盖所有 rolling/shift/diff/pct_change 窗口；无参数也必须声明空的
+`parameter_constraints`。当前平台只支持收盘信号、下一交易日开盘执行，因此策略若选择
+该时序，必须显式写 `close` / `next_open`，不能省略。无限持有须明确写 null。
 
-```python
-import pandas as pd
-import numpy as np
-
-def factor_func(df: pd.DataFrame) -> pd.Series:
-    ...
-```
+示例结构：
+{
+  "schema_version": 1,
+  "form": "func",
+  "code": "import pandas as pd\n\ndef factor_func(df):\n    return df['$close']",
+  "contract": {
+    "required_fields": ["$close"],
+    "max_signal_lookback_sessions": 1,
+    "signal_time": "close",
+    "execution_time": "next_open",
+    "rebalance_every_sessions": 1,
+    "max_holding_sessions": null,
+    "selection_count": 5,
+    "parameter_constraints": {}
+  }
+}
 
 ## 任务
 

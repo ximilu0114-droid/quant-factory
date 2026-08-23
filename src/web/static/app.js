@@ -19,6 +19,11 @@ const fmtPct = (v) => (v == null || !isFinite(v)) ? "—" : `${(v * 100).toFixed
 const fmtNum = (v, d = 2) => (v == null || !isFinite(v)) ? "—" : Number(v).toFixed(d);
 const fmtMoney = (v) => (v == null || !isFinite(v)) ? "—" : v.toLocaleString("en-US", { maximumFractionDigits: 0 });
 const fmtDate = (s) => (s ? String(s).slice(0, 10) : "");
+const fmtDateTime = (s) => {
+  if (!s) return "—";
+  const value = new Date(s);
+  return Number.isNaN(value.getTime()) ? String(s) : value.toLocaleString("zh-CN", { hour12: false });
+};
 const esc = (s) => String(s == null ? "" : s)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
   .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -31,33 +36,56 @@ const colorClass = (v) => sign(v);
 // 导航
 // ============================================================
 
-const PANELS = ["dashboard", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "reports", "settings"];
+const PANELS = ["workflow", "protocol", "dashboard", "workbench", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "locked-oos", "reports", "settings"];
 const PANEL_TITLES = {
-  dashboard: "Dashboard",
+  workflow: "研究工作流",
+  protocol: "研究协议",
+  dashboard: "历史总览",
+  workbench: "监督工作台",
   data: "数据",
   universe: "股票池",
-  generate: "AI 工厂",
+  generate: "策略生成",
   strategies: "策略库",
-  backtest: "回测工作台",
-  optimize: "双重优化",
-  "anti-overfit": "反过拟合 (P5)",
-  reports: "报告中心",
-  settings: "设置",
+  backtest: "日频回测",
+  optimize: "M6 优化",
+  "anti-overfit": "反过拟合",
+  "locked-oos": "Locked OOS",
+  reports: "证据与报告",
+  settings: "运行环境",
 };
 
-let currentPanel = "dashboard";
+const TOOL_PANELS = new Set(["protocol", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "locked-oos"]);
+const MUTATION_CONTROLS = ["data-pull-btn", "data-convert-btn", "gen-btn", "bt-btn", "opt-param-btn", "ci-btn", "ao-run-btn"];
+
+let currentPanel = "workflow";
 let wsCurrent = null;
+let workflowState = null;
+let dashboardChartBox = null;
+
+window.addEventListener("resize", () => {
+  if (!dashboardChartBox?.isConnected || !window.Plotly?.Plots?.resize) return;
+  window.requestAnimationFrame(() => {
+    if (dashboardChartBox?.isConnected) window.Plotly.Plots.resize(dashboardChartBox);
+  });
+}, { passive: true });
 
 function showPanel(name) {
-  if (!PANELS.includes(name)) name = "dashboard";
+  if (!PANELS.includes(name)) name = "workflow";
   currentPanel = name;
   $$(".panel").forEach(p => p.classList.add("hidden"));
-  $(`#panel-${name}`).classList.remove("hidden");
-  $$(".nav-item").forEach(a => a.classList.toggle("active", a.dataset.panel === name));
-  $("#topbar-title").textContent = PANEL_TITLES[name];
+  const panel = $(`#panel-${name}`);
+  panel.classList.remove("hidden");
+  $$(".nav-item[data-panel]").forEach(a => a.classList.toggle("active", a.dataset.panel === name));
+  $("#rail-menu-toggle")?.classList.toggle("active", TOOL_PANELS.has(name));
+  $("#topbar-kicker").textContent = name === "workflow" ? "当前研究批次" : "研究工作台";
+  $("#topbar-title").textContent = name === "workflow"
+    ? (workflowState?.campaign?.label || "加载研究批次…")
+    : PANEL_TITLES[name];
+  $("#topbar-back").classList.toggle("invisible", name === "workflow");
+  closeRailMenu();
   // 调用对应渲染器
   const fn = RENDERERS[name];
-  if (fn) fn();
+  if (fn) Promise.resolve(fn()).finally(() => applyReadOnlyBoundary(panel, name));
   // 关闭可能打开的报告 iframe
   if (name !== "reports" && currentReportIframe) {
     currentReportIframe.remove();
@@ -65,7 +93,7 @@ function showPanel(name) {
   }
 }
 
-$$(".nav-item").forEach(a => {
+$$(".nav-item[data-panel]").forEach(a => {
   a.addEventListener("click", (e) => {
     e.preventDefault();
     const name = a.dataset.panel;
@@ -75,8 +103,79 @@ $$(".nav-item").forEach(a => {
 });
 
 window.addEventListener("hashchange", () => {
-  const name = location.hash.replace(/^#/, "") || "dashboard";
+  const name = location.hash.replace(/^#/, "") || "workflow";
   showPanel(name);
+});
+
+function navigatePanel(name) {
+  const target = PANELS.includes(name) ? name : "workflow";
+  history.replaceState(null, "", `#${target}`);
+  showPanel(target);
+}
+
+function closeRailMenu() {
+  const menu = $("#rail-menu");
+  const toggle = $("#rail-menu-toggle");
+  if (menu) menu.classList.add("hidden");
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+}
+
+$("#rail-menu-toggle")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  const menu = $("#rail-menu");
+  const toggle = $("#rail-menu-toggle");
+  const willOpen = menu?.classList.contains("hidden");
+  menu?.classList.toggle("hidden", !willOpen);
+  toggle?.setAttribute("aria-expanded", String(Boolean(willOpen)));
+});
+
+$$('#rail-menu [data-panel]').forEach((item) => {
+  item.addEventListener("click", (event) => {
+    event.preventDefault();
+    navigatePanel(item.dataset.panel);
+  });
+});
+
+$("#topbar-back")?.addEventListener("click", () => navigatePanel("workflow"));
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#rail-menu") && !event.target.closest("#rail-menu-toggle")) {
+    closeRailMenu();
+  }
+});
+
+function openDetail({ kicker = "EVIDENCE DETAIL", title = "证据详情", body = null }) {
+  const backdrop = $("#detail-backdrop");
+  $("#detail-kicker").textContent = kicker;
+  $("#detail-title").textContent = title;
+  const target = $("#detail-body");
+  target.innerHTML = "";
+  if (body?.nodeType) target.append(body);
+  else if (Array.isArray(body)) {
+    const list = el("ul", { className: "drawer-list" });
+    for (const item of body) list.append(el("li", {}, String(item)));
+    target.append(list);
+  } else if (body != null) {
+    target.append(el("p", { className: "drawer-copy", textContent: String(body) }));
+  }
+  backdrop.classList.remove("hidden");
+  document.body.classList.add("drawer-open");
+  $("#detail-close")?.focus();
+}
+
+function closeDetail() {
+  $("#detail-backdrop")?.classList.add("hidden");
+  document.body.classList.remove("drawer-open");
+}
+
+$("#detail-close")?.addEventListener("click", closeDetail);
+$("#detail-backdrop")?.addEventListener("click", (event) => {
+  if (event.target.id === "detail-backdrop") closeDetail();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    closeDetail();
+    closeRailMenu();
+  }
 });
 
 // ============================================================
@@ -212,7 +311,7 @@ function dispatchEvent(jobId, data) {
     }
     if (state.refs.progressBarEl?.isConnected) state.refs.progressBarEl.style.width = "100%";
     if (state.refs.statusEl?.isConnected) {
-      state.refs.statusEl.textContent = status === "done" ? "✅ 完成" : `❌ ${status}`;
+      state.refs.statusEl.textContent = status === "done" ? "完成" : status.toUpperCase();
     }
     if (state.refs.onDone) state.refs.onDone(state.result);
     // 完成后 5 分钟清理
@@ -312,6 +411,10 @@ const JOB_REF_SELECTORS = {
     "optimize.param": { logEl: "#opt-param-log", progressBarEl: "#opt-param-bar" },
     "optimize.code_iter": { logEl: "#ci-log" },
   },
+  "anti-overfit": {
+    "anti-overfit.run": { logEl: "#ao-log", progressBarEl: "#ao-bar", metricEl: "#ao-summary" },
+    "anti_overfit.run": { logEl: "#ao-log", progressBarEl: "#ao-bar", metricEl: "#ao-summary" },
+  },
 };
 
 function setStatus(kind, text) {
@@ -321,38 +424,129 @@ function setStatus(kind, text) {
   if (txt) txt.textContent = text;
 }
 
+async function applyReadOnlyBoundary(root, panelName) {
+  if (!root) return;
+  const controls = MUTATION_CONTROLS
+    .map((id) => root.querySelector(`#${id}`))
+    .filter(Boolean);
+  controls.push(...root.querySelectorAll("[data-mutation]"));
+
+  const panelReasons = {
+    data: "数据拉取、转换和 snapshot 发布属于写操作；当前 M0 Web 未注入 DevDataSession。",
+    generate: "生成必须绑定封存协议、显式 DEV data session 与后端；当前 Web 不具备这些授权。",
+    backtest: "正式回测必须绑定封存协议、数据会话、成本与区间；当前仅开放历史证据查看。",
+    optimize: "M6 优化与人工冻结不得绕过预冻结隔离；当前 Web 只读。",
+    "anti-overfit": "此页旧 P5 路径仅属 EXPERIMENTAL，不能替代严格 M7 门禁；执行入口保持关闭。",
+    settings: "运行设置会改变研究行为；M0 Web 仅展示当前环境，不允许编辑。",
+  };
+  const reason = panelReasons[panelName] || workflowState?.capabilities?.blocked_reason
+    || "M0 阶段 Web 仅允许只读访问；禁止启动任务或修改状态。";
+
+  for (const control of controls) {
+    control.disabled = true;
+    control.setAttribute("aria-disabled", "true");
+    control.classList.add("blocked-action");
+    control.title = reason;
+  }
+
+  if ((controls.length || panelName === "settings") && !root.querySelector(".boundary-banner")) {
+    const banner = el("div", { className: "boundary-banner", role: "status" },
+      el("i", { className: "ph ph-lock-simple", ariaHidden: "true" }),
+      el("div", {},
+        el("strong", {}, "只读边界"),
+        el("p", {}, reason),
+      ),
+    );
+    const subtitle = root.querySelector(".page-sub");
+    if (subtitle) subtitle.insertAdjacentElement("afterend", banner);
+    else root.prepend(banner);
+  }
+
+  if ((panelName === "optimize" || panelName === "anti-overfit") && !workflowState) {
+    try { await ensureWorkflow(); } catch (error) { /* The read-only boundary remains active. */ }
+  }
+
+  if (panelName === "anti-overfit" && workflowState?.sources?.m7 && !root.querySelector(".strict-m7-strip")) {
+    const m7 = workflowState.sources.m7;
+    const strip = el("div", { className: "strict-m7-strip" },
+      el("div", {}, el("span", { className: "section-kicker", textContent: "STRICT M7 PROJECTION" }), el("strong", {}, `严格门禁：${m7.status}`)),
+      el("span", { className: `event-status status-${statusKind(m7.status)}`, textContent: m7.credibility }),
+      el("span", { className: "muted", textContent: `${(m7.blockers || []).length} 个 blocker · 未触碰 Locked OOS` }),
+    );
+    const banner = root.querySelector(".boundary-banner");
+    if (banner) banner.insertAdjacentElement("afterend", strip);
+    else root.prepend(strip);
+  }
+
+  if (panelName === "optimize" && workflowState?.sources?.m6 && !root.querySelector(".m6-history-strip")) {
+    const m6 = workflowState.sources.m6;
+    const strip = el("div", { className: "strict-m7-strip m6-history-strip" },
+      el("div", {}, el("span", { className: "section-kicker", textContent: "AUTHENTICATED M6 HISTORY" }), el("strong", {}, `注册表：${m6.integrity}`)),
+      el("span", { className: `event-status status-${statusKind(m6.credibility)}`, textContent: `${m6.credibility} · NOT FROZEN` }),
+      el("span", { className: "muted", textContent: `${m6.family_count} 家族 · ${m6.candidate_execution_count} 候选执行 · ${m6.recommendation_event_count} 运行内推荐` }),
+    );
+    const banner = root.querySelector(".boundary-banner");
+    if (banner) banner.insertAdjacentElement("afterend", strip);
+    else root.prepend(strip);
+  }
+}
+
 // ============================================================
 // API helpers
 // ============================================================
 
+async function parseApiResponse(response, path) {
+  const contentType = response.headers.get("content-type") || "";
+  let payload = null;
+  if (contentType.includes("application/json")) {
+    try { payload = await response.json(); } catch (e) { payload = null; }
+  } else {
+    try { payload = await response.text(); } catch (e) { payload = null; }
+  }
+  if (!response.ok) {
+    const rawDetail = payload && typeof payload === "object"
+      ? (payload.detail ?? payload.error ?? payload.message)
+      : payload;
+    const detail = rawDetail && typeof rawDetail === "object"
+      ? JSON.stringify(rawDetail)
+      : String(rawDetail || "请求失败");
+    throw new Error(`${response.status} · ${detail}`);
+  }
+  return payload;
+}
+
+function newIdempotencyKey() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `web-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
 const api = {
   async get(path) {
     const r = await fetch(path);
-    if (!r.ok) throw new Error(`${path}: ${r.status}`);
-    return r.json();
+    return parseApiResponse(r, path);
   },
   async post(path, body) {
     const r = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Idempotency-Key": newIdempotencyKey() },
       body: JSON.stringify(body || {}),
     });
-    if (!r.ok) throw new Error(`${path}: ${r.status}`);
-    return r.json();
+    return parseApiResponse(r, path);
   },
   async put(path, body) {
     const r = await fetch(path, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Idempotency-Key": newIdempotencyKey() },
       body: JSON.stringify(body || {}),
     });
-    if (!r.ok) throw new Error(`${path}: ${r.status}`);
-    return r.json();
+    return parseApiResponse(r, path);
   },
   async del(path) {
-    const r = await fetch(path, { method: "DELETE" });
-    if (!r.ok) throw new Error(`${path}: ${r.status}`);
-    return r.json();
+    const r = await fetch(path, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": newIdempotencyKey() },
+    });
+    return parseApiResponse(r, path);
   },
 };
 
@@ -447,6 +641,255 @@ function renderMetricsInto(box, metrics) {
 
 const RENDERERS = {};
 
+const STATUS_KINDS = {
+  SEALED: "ok", VERIFIED: "ok", PASSED: "ok", COMPLETE: "ok",
+  BLOCKED: "err", ERROR: "err", FAILED: "err",
+  INDETERMINATE: "warn", UNVERIFIED: "warn", DEMO: "warn", EXPERIMENTAL: "warn",
+  "READ ONLY": "info", "NOT EVALUATED": "mut", NOT_RUN: "mut", CANDIDATE: "info",
+};
+
+function statusKind(value) {
+  return STATUS_KINDS[String(value || "").toUpperCase()] || "mut";
+}
+
+async function ensureWorkflow(force = false) {
+  if (!workflowState || force) workflowState = await api.get("/api/workflow");
+  return workflowState;
+}
+
+function detailGrid(entries) {
+  const box = el("dl", { className: "detail-grid" });
+  for (const [label, value, mono = false] of entries) {
+    box.append(
+      el("div", { className: "detail-row" },
+        el("dt", {}, label),
+        el("dd", { className: mono ? "mono" : "", textContent: value || "—" }),
+      ),
+    );
+  }
+  return box;
+}
+
+function workflowStageButton(stage, index, total) {
+  const button = el("button", {
+    className: `stage-step stage-${stage.state || "future"}`,
+    type: "button",
+    ariaLabel: `${stage.label}：${stage.status}`,
+    onclick: () => navigatePanel(stage.panel),
+  });
+  button.append(
+    el("span", { className: "stage-label", textContent: stage.label }),
+    el("span", { className: "stage-track", ariaHidden: "true" },
+      el("span", { className: "stage-node" },
+        el("i", {
+          className: stage.state === "complete" ? "ph ph-check" : stage.state === "active" ? "ph ph-dot-outline" : "",
+        }),
+      ),
+    ),
+    el("span", { className: `stage-status status-${statusKind(stage.status)}`, textContent: stage.status }),
+    el("span", {
+      className: "stage-time",
+      textContent: stage.timestamp ? fmtDateTime(stage.timestamp) : (index === total - 1 ? "等待前置阶段" : "待开始"),
+    }),
+  );
+  return button;
+}
+
+function openStageEvidence(stage) {
+  const body = el("div", {},
+    detailGrid([
+      ["阶段", stage.label],
+      ["状态", stage.status],
+      ["只读来源", stage.endpoint, true],
+      ["更新时间", fmtDateTime(stage.timestamp)],
+    ]),
+    el("p", { className: "drawer-copy", textContent: stage.summary }),
+  );
+  openDetail({ kicker: "WORKFLOW STAGE", title: stage.label, body });
+}
+
+RENDERERS.workflow = async function () {
+  const root = $("#panel-workflow");
+  root.innerHTML = `<div class="workflow-loading"><span></span>正在核验协议、快照与证据链…</div>`;
+  try {
+    const data = await ensureWorkflow(true);
+    $("#topbar-title").textContent = data.campaign.label;
+    $("#mode-badge").textContent = data.capabilities.mode;
+    $("#mode-badge").className = "mode-badge mode-readonly";
+    root.innerHTML = `
+      <h1 class="sr-only">QuantFactory 研究工作流</h1>
+      <section class="workflow-pipeline" aria-label="研究阶段">
+        <div class="workflow-pipeline-inner" id="workflow-stages"></div>
+      </section>
+      <section class="workflow-main">
+        <div class="gate-pane">
+          <header class="gate-heading">
+            <div>
+              <p class="section-kicker">NEXT REQUIRED DECISION</p>
+              <h2>下一步：补全并封存研究协议</h2>
+              <p>协议仍为 DEMO 草案。只有所有 owner 决策项被确认并形成不可变版本后，后续阶段才可进入正式研究。</p>
+            </div>
+            <button class="btn btn-quiet" id="workflow-protocol-btn" type="button"><i class="ph ph-clipboard-text"></i>查看研究协议</button>
+          </header>
+          <div class="gate-checks" id="workflow-checks"></div>
+          <footer class="gate-actions">
+            <button class="btn btn-primary" id="workflow-blockers-btn" type="button"><i class="ph ph-list-checks"></i>查看阻断项</button>
+            <span class="gate-estimate">当前 Web 保持只读，不会写入协议或触碰 Locked OOS</span>
+          </footer>
+        </div>
+        <aside class="evidence-pane">
+          <header class="evidence-heading">
+            <div><p class="section-kicker">VERIFIED ACTIVITY</p><h2>活动与证据日志</h2></div>
+            <button class="icon-button" id="workflow-refresh" type="button" aria-label="刷新工作流" title="刷新"><i class="ph ph-arrows-clockwise"></i></button>
+          </header>
+          <div class="event-table-wrap"><table class="event-table">
+            <thead><tr><th>时间</th><th>事件</th><th>来源</th><th>详情</th></tr></thead>
+            <tbody id="workflow-events"></tbody>
+          </table></div>
+        </aside>
+      </section>
+    `;
+
+    const stagesBox = $("#workflow-stages");
+    data.stages.forEach((stage, index) => stagesBox.append(workflowStageButton(stage, index, data.stages.length)));
+
+    const checksBox = $("#workflow-checks");
+    data.checks.forEach((check) => {
+      const passed = check.state === "passed";
+      checksBox.append(el("div", { className: `gate-check ${passed ? "passed" : "blocked"}` },
+        el("span", { className: "check-icon" }, el("i", { className: passed ? "ph ph-check" : "ph ph-x" })),
+        el("div", { className: "check-copy" },
+          el("strong", {}, check.title),
+          el("p", {}, check.detail),
+        ),
+        el("span", { className: "check-source mono", textContent: check.source }),
+        el("button", {
+          className: "text-button", type: "button", textContent: "查看",
+          onclick: () => openDetail({
+            kicker: "GATE EVIDENCE",
+            title: check.title,
+            body: detailGrid([["结论", passed ? "PASSED" : "BLOCKED"], ["证据来源", check.source], ["说明", check.detail]]),
+          }),
+        }),
+      ));
+    });
+
+    const eventsBox = $("#workflow-events");
+    if (!data.events.length) {
+      eventsBox.append(el("tr", {}, el("td", { colSpan: 4, className: "empty-state" }, "尚无可验证事件")));
+    } else {
+      data.events.forEach((event) => {
+        eventsBox.append(el("tr", {},
+          el("td", { className: "event-time", textContent: fmtDateTime(event.timestamp) }),
+          el("td", {}, el("strong", {}, event.event), el("span", { className: `event-status status-${statusKind(event.status)}`, textContent: event.status })),
+          el("td", { className: "mono", textContent: event.source }),
+          el("td", {}, el("button", {
+            className: "text-button", type: "button", textContent: "查看",
+            onclick: () => openDetail({
+              kicker: "PROVENANCE EVENT",
+              title: event.event,
+              body: detailGrid([["时间", fmtDateTime(event.timestamp)], ["状态", event.status], ["来源", event.source, true], ["对象", event.detail, true]]),
+            }),
+          })),
+        ));
+      });
+    }
+
+    $("#workflow-protocol-btn").onclick = () => navigatePanel("protocol");
+    $("#workflow-blockers-btn").onclick = () => openDetail({
+      kicker: "OWNER DECISIONS REQUIRED",
+      title: `${data.sources.protocol.tbd_count} 项协议阻断`,
+      body: data.sources.protocol.tbd_fields,
+    });
+    $("#workflow-refresh").onclick = () => RENDERERS.workflow();
+    $$(".stage-step", stagesBox).forEach((button, index) => {
+      button.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        openStageEvidence(data.stages[index]);
+      });
+    });
+  } catch (error) {
+    root.innerHTML = `<div class="alert error">工作流投影加载失败：${esc(error.message)}</div>`;
+  }
+};
+
+RENDERERS.protocol = async function () {
+  const root = $("#panel-protocol");
+  root.innerHTML = `<div class="workflow-loading"><span></span>正在校验研究协议…</div>`;
+  try {
+    const data = await ensureWorkflow();
+    const protocol = data.sources.protocol;
+    root.innerHTML = `
+      <div class="detail-page-heading">
+        <div><p class="section-kicker">RESEARCH PROTOCOL</p><h1 class="page-title">研究协议</h1><p class="page-sub">当前 Web 仅核验与展示；协议封存必须走受控 owner 流程。</p></div>
+        <button class="btn btn-quiet" id="protocol-back" type="button"><i class="ph ph-arrow-left"></i>返回工作流</button>
+      </div>
+      <div class="detail-layout">
+        <section class="detail-section"><div class="section-title-row"><h2>协议身份</h2><span id="protocol-state"></span></div><div id="protocol-facts"></div></section>
+        <section class="detail-section"><div class="section-title-row"><h2>待 owner 确认</h2><span class="mono">${protocol.tbd_count} ITEMS</span></div><div id="protocol-tbd" class="decision-list"></div></section>
+      </div>
+    `;
+    $("#protocol-state").append(tag(protocol.research_ready ? "RESEARCH" : "BLOCKED", protocol.research_ready ? "ok" : "err"));
+    $("#protocol-facts").append(detailGrid([
+      ["名称", protocol.name], ["版本", protocol.version, true], ["可信度", protocol.credibility],
+      ["封存", protocol.sealed ? "是" : "否"], ["结构校验", protocol.structurally_valid ? "通过" : "失败"],
+      ["作者", protocol.author], ["provenance hash", protocol.provenance_hash, true], ["修改时间", fmtDateTime(protocol.modified_at)],
+    ]));
+    const list = $("#protocol-tbd");
+    if (!protocol.tbd_fields.length) list.append(el("p", { className: "empty-state" }, "没有待确认字段"));
+    protocol.tbd_fields.forEach((field, index) => list.append(
+      el("div", { className: "decision-row" },
+        el("span", { className: "decision-index mono", textContent: String(index + 1).padStart(2, "0") }),
+        el("code", { textContent: field }),
+        tag("TBD-USER", "warn"),
+      ),
+    ));
+    $("#protocol-back").onclick = () => navigatePanel("workflow");
+  } catch (error) {
+    root.innerHTML = `<div class="alert error">协议加载失败：${esc(error.message)}</div>`;
+  }
+};
+
+RENDERERS["locked-oos"] = async function () {
+  const root = $("#panel-locked-oos");
+  root.innerHTML = `<div class="workflow-loading"><span></span>正在核验 Locked OOS 准入条件…</div>`;
+  try {
+    const data = await ensureWorkflow();
+    const m7 = data.sources.m7;
+    const blockers = [
+      ...data.sources.protocol.blockers,
+      ...data.sources.snapshots.blockers,
+      ...m7.blockers,
+      "尚无绑定候选、协议与 snapshot 的签名冻结凭据",
+      "尚无外部 evaluator 部署与一次性凭据链",
+    ];
+    root.innerHTML = `
+      <div class="detail-page-heading">
+        <div><p class="section-kicker">ISOLATED EVALUATION</p><h1 class="page-title">Locked OOS</h1><p class="page-sub">此界面不会暴露 vault 路径、凭据、原始数据或未签名指标。</p></div>
+        <span class="large-status status-mut">NOT EVALUATED</span>
+      </div>
+      <div class="locked-layout">
+        <section class="detail-section locked-summary"><i class="ph ph-lock-key"></i><div><h2>评估入口未开放</h2><p>只有严格 M7 通过、候选人工冻结、独立 evaluator 凭据就绪后，才允许一次性评估。</p></div></section>
+        <section class="detail-section"><div class="section-title-row"><h2>准入核验</h2><span class="mono">${blockers.length} BLOCKERS</span></div><div id="locked-blockers" class="decision-list"></div></section>
+        <section class="detail-section"><div class="section-title-row"><h2>最新 M7 证据</h2><span id="locked-m7-state"></span></div><div id="locked-m7"></div></section>
+      </div>
+    `;
+    $("#locked-m7-state").append(tag(m7.status, statusKind(m7.status)));
+    const list = $("#locked-blockers");
+    blockers.forEach((blocker, index) => list.append(el("div", { className: "decision-row blocker" },
+      el("span", { className: "decision-index mono", textContent: String(index + 1).padStart(2, "0") }),
+      el("span", { textContent: blocker }), tag("BLOCKED", "err"),
+    )));
+    $("#locked-m7").append(detailGrid([
+      ["可信度", m7.credibility], ["研究就绪", m7.research_ready ? "是" : "否"],
+      ["candidate", m7.candidate_id, true], ["snapshot", m7.snapshot_id, true],
+      ["report hash", m7.report_hash, true], ["更新时间", fmtDateTime(m7.modified_at)],
+    ]));
+  } catch (error) {
+    root.innerHTML = `<div class="alert error">Locked OOS 状态加载失败：${esc(error.message)}</div>`;
+  }
+};
+
 RENDERERS.dashboard = async function () {
   const root = $("#panel-dashboard");
   root.innerHTML = `
@@ -492,11 +935,23 @@ function renderDashAlerts(alerts) {
 function renderDashMetrics(data) {
   const box = $("#dash-metrics");
   box.innerHTML = "";
+  const inventory = data.run_inventory || {};
+  const reportScope = `${inventory.canonical_runs ?? data.n_runs} 次规范运行 · ${inventory.legacy_reports ?? 0} 份旧格式`;
   const cards = [
-    { label: "历史回测", value: String(data.n_runs), sub: "次" },
-    { label: "策略数", value: String(data.n_strategies), sub: "种" },
-    { label: "QLib 转换", value: data.data_status?.qlib_data?.exists ? "已生成" : "未生成", sub: "" },
-    { label: "原始数据", value: data.data_status?.raw_daily?.exists ? "已拉取" : "未拉取", sub: "" },
+    { label: "可读取历史报告", value: String(data.n_runs), sub: reportScope },
+    { label: "已注册策略", value: String(data.n_strategies), sub: `${data.recent_strategy_identity_count ?? 0} 个最近运行身份` },
+    {
+      label: "QLib 转换",
+      value: data.data_status?.qlib_data?.exists === true
+        ? "已生成" : data.data_status?.qlib_data?.exists === false ? "未生成" : "不可核验",
+      sub: "",
+    },
+    {
+      label: "原始数据",
+      value: data.data_status?.raw_daily?.exists === true
+        ? "已拉取" : data.data_status?.raw_daily?.exists === false ? "未拉取" : "不可核验",
+      sub: "",
+    },
   ];
   for (const c of cards) {
     box.append(
@@ -515,7 +970,7 @@ function renderDashDataStatus(s) {
     ["Tushare daily", s.raw_daily],
     ["Tushare adj_factor", s.raw_adj_factor],
     ["Tushare daily_basic", s.raw_daily_basic],
-    ["Tushare ST 状态", s.raw_st_status],
+    ["历史 ST 缓存（只读）", s.raw_st_status],
     ["Tushare trade_cal", s.raw_trade_cal],
     ["Qlib bin", s.qlib_data],
   ];
@@ -528,17 +983,29 @@ function renderDashDataStatus(s) {
     )),
     el("tbody", {}, ...rows.map(([label, st]) => {
       const exists = st?.exists;
+      const statusTag = exists === true
+        ? tag("OK", "ok")
+        : exists === false ? tag("缺失", "err") : tag("BLOCKED", "warn");
       return el("tr", {},
         el("td", { textContent: label }),
-        el("td", {}, exists ? tag("OK", "ok") : tag("缺失", "err")),
-        el("td", { className: "num", textContent: String(st?.rows || st?.instruments || st?.calendar_days || 0) }),
-        el("td", { classContent: "", textContent: (st?.first_date || "") + " ~ " + (st?.last_date || "") })
+        el("td", {}, statusTag),
+        el("td", {
+          className: "num",
+          textContent: exists == null ? "—" : String(st?.rows || st?.instruments || st?.calendar_days || 0),
+        }),
+        el("td", {
+          textContent: exists == null ? "未授权读取" : `${st?.first_date || "—"} ~ ${st?.last_date || "—"}`,
+        })
       );
     }))
   );
-  // 修一下 typo
-  table.querySelectorAll('[textContent]').forEach(n => {});
   box.innerHTML = "";
+  if (s.access === "BLOCKED") {
+    box.append(el("div", { className: "alert warn" },
+      el("strong", {}, "数据访问被研究边界阻断"),
+      el("div", { className: "mt-1", textContent: s.reason || "缺少显式 DevDataSession" }),
+    ));
+  }
   box.append(table);
 }
 
@@ -572,6 +1039,7 @@ function renderDashRecent(runs) {
 
 async function renderDashNavChart(runs) {
   const box = $("#dash-nav-chart");
+  dashboardChartBox = box;
   if (!runs.length) {
     box.innerHTML = `<p class="muted">无净值数据</p>`;
     return;
@@ -609,6 +1077,101 @@ function openReport(runId) {
 }
 
 // ============================================================
+// Panel: Read-only workbench
+// ============================================================
+
+RENDERERS.workbench = async function () {
+  const root = $("#panel-workbench");
+  root.innerHTML = `
+    <h1 class="page-title">监督工作台</h1>
+    <p class="page-sub">持久作业身份、状态链和结果摘要（本机只读）</p>
+    <div class="alert warn mb-3">前向观察仅为可选诊断，不阻塞导出；这里不会启动、取消或批准任务，线程式作业的 cancel_requested 也不代表底层已终止。</div>
+    <div class="grid mb-3" style="grid-template-columns: minmax(460px, 1.2fr) minmax(360px, 1fr); gap: 16px;">
+      <div class="card">
+        <div class="flex-between mb-2">
+          <div class="card-title" style="margin-bottom: 0;">持久作业</div>
+          <button class="btn" id="workbench-refresh">刷新</button>
+        </div>
+        <div id="workbench-jobs"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">选中作业的核验状态链</div>
+        <div id="workbench-detail"><p class="muted">选择左侧作业查看完整 hash-chain。</p></div>
+      </div>
+    </div>
+  `;
+  $("#workbench-refresh").onclick = () => RENDERERS.workbench();
+  try {
+    const payload = await api.get("/api/jobs");
+    renderWorkbenchJobs(payload.jobs || []);
+  } catch (e) {
+    $("#workbench-jobs").innerHTML = `<div class="alert error">加载失败: ${esc(e.message)}</div>`;
+  }
+};
+
+function renderWorkbenchJobs(jobs) {
+  const box = $("#workbench-jobs");
+  if (!jobs.length) {
+    box.innerHTML = `<p class="muted">暂无持久作业。</p>`;
+    return;
+  }
+  const statusKinds = {
+    done: "ok", cancelled: "warn", cancel_requested: "warn",
+    running: "info", pending: "mut", error: "err", interrupted: "err",
+  };
+  const table = el("table", { className: "tbl" },
+    el("thead", {}, el("tr", {},
+      el("th", { textContent: "任务" }),
+      el("th", { textContent: "状态" }),
+      el("th", { textContent: "提交时间" }),
+      el("th", { textContent: "请求 hash" }),
+    )),
+    el("tbody", {}, ...jobs.map(job =>
+      el("tr", {
+        style: "cursor: pointer;",
+        onclick: () => loadWorkbenchJob(job.job_id),
+      },
+        el("td", { textContent: job.name }),
+        el("td", {}, tag(job.status, statusKinds[job.status] || "mut")),
+        el("td", { textContent: fmtDate(job.submitted_at) }),
+        el("td", { textContent: String(job.request_hash || "").slice(0, 12) + "…" }),
+      )
+    ))
+  );
+  box.innerHTML = "";
+  box.append(table);
+}
+
+async function loadWorkbenchJob(jobId) {
+  const box = $("#workbench-detail");
+  box.innerHTML = `<p class="muted">正在复验状态链…</p>`;
+  try {
+    const payload = await api.get(`/api/jobs/${encodeURIComponent(jobId)}`);
+    const registry = payload.registry || {};
+    box.innerHTML = "";
+    box.append(
+      el("div", { className: "grid grid-2 mb-2" },
+        el("div", { className: "metric-card" },
+          el("div", { className: "metric-label", textContent: "全局事件数" }),
+          el("div", { className: "metric-value", textContent: String(registry.event_count || 0) }),
+        ),
+        el("div", { className: "metric-card" },
+          el("div", { className: "metric-label", textContent: "全局链头" }),
+          el("div", { className: "mono", style: "font-size: 11px; overflow-wrap: anywhere;", textContent: registry.chain_head_hash || "—" }),
+        ),
+      ),
+      el("pre", {
+        className: "mono",
+        style: "background: var(--bg-base); padding: 12px; border-radius: 4px; max-height: 520px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;",
+        textContent: JSON.stringify({ job: payload.job, events: payload.events }, null, 2),
+      }),
+    );
+  } catch (e) {
+    box.innerHTML = `<div class="alert error">加载失败: ${esc(e.message)}</div>`;
+  }
+}
+
+// ============================================================
 // Panel: Data
 // ============================================================
 
@@ -616,7 +1179,12 @@ RENDERERS.data = function () {
   const root = $("#panel-data");
   root.innerHTML = `
     <h1 class="page-title">数据</h1>
-    <p class="page-sub">Tushare 拉数 + Qlib 转换（任务切换页面不丢日志）</p>
+    <p class="page-sub">DEV snapshot、研究认证与本机数据访问边界</p>
+
+    <div class="card mb-3 data-projection-card">
+      <div class="card-title">只读数据投影</div>
+      <div id="data-access-projection"><p class="muted">正在核验 snapshot manifests 与 DevDataSession…</p></div>
+    </div>
 
     <div class="card mb-3">
       <div class="card-title">Tushare 拉数</div>
@@ -648,7 +1216,6 @@ RENDERERS.data = function () {
       </div>
       <div class="flex flex-gap">
         <button class="btn btn-primary" id="data-pull-btn">开始拉数</button>
-        <button class="btn" id="data-st-btn">拉取 ST 状态</button>
         <button class="btn" id="data-check-btn">检查数据完整性</button>
       </div>
       <div class="progress mt-2"><div class="progress-bar" id="data-pull-bar"></div></div>
@@ -684,13 +1251,60 @@ RENDERERS.data = function () {
   `;
 
   $("#data-pull-btn").onclick = () => startDataPull();
-  $("#data-st-btn").onclick = () => startDataPullSt();
-  $("#data-check-btn").onclick = () => { showPanel("dashboard"); RENDERERS.dashboard(); };
+  $("#data-check-btn").onclick = () => navigatePanel("dashboard");
   $("#data-convert-btn").onclick = () => startDataConvert();
 
   // panel 重渲时，恢复当前 panel 还在跑的任务
   restoreActiveJobsForPanel("data");
+  renderDataAccessProjection();
 };
+
+async function renderDataAccessProjection() {
+  const box = $("#data-access-projection");
+  if (!box) return;
+  box.innerHTML = "";
+  try {
+    const workflow = await ensureWorkflow();
+    const snapshots = workflow.sources.snapshots;
+    box.append(
+      el("div", { className: "grid grid-3 mb-2" },
+        el("div", { className: "metric-card" },
+          el("div", { className: "metric-label", textContent: "发现的 DEV manifests" }),
+          el("div", { className: "metric-value", textContent: String(snapshots.discovered_count ?? snapshots.count) }),
+          el("div", { className: "metric-sub", textContent: `${snapshots.projected_count ?? 0} 可解析 · ${snapshots.blocked_count ?? 0} 阻断` }),
+        ),
+        el("div", { className: "metric-card" },
+          el("div", { className: "metric-label", textContent: "快照可信度" }),
+          el("div", { className: "metric-value warn", textContent: snapshots.credibility }),
+        ),
+        el("div", { className: "metric-card" },
+          el("div", { className: "metric-label", textContent: "正式研究认证" }),
+          el("div", { className: "metric-value neg", textContent: snapshots.research_ready ? "READY" : "BLOCKED" }),
+        ),
+      ),
+      detailGrid([
+        ["最新已发现目录", snapshots.newest_discovered?.directory_id || "—", true],
+        ["投影状态", snapshots.newest_discovered?.projection_status || "—"],
+        ["manifest 大小", snapshots.newest_discovered?.manifest_size_bytes == null ? "—" : `${snapshots.newest_discovered.manifest_size_bytes.toLocaleString()} bytes`, true],
+        ["最新可解析 snapshot", snapshots.latest?.snapshot_id || "—", true],
+        ["claimed manifest hash", snapshots.latest?.manifest_hash || "—", true],
+        ["max event date", snapshots.latest?.max_event_date || "—", true],
+      ]),
+    );
+    for (const blocker of snapshots.blockers || []) {
+      box.append(el("p", { className: "data-blocker", textContent: blocker }));
+    }
+    const access = workflow.sources.data_access || {};
+    box.append(el("div", { className: `data-access-result ${access.access === "BLOCKED" ? "blocked" : ""}` },
+      tag(access.access === "BLOCKED" ? "EXPECTED-BLOCKED" : (access.access || "AVAILABLE"), access.access === "BLOCKED" ? "warn" : "ok"),
+      el("span", {
+        textContent: `/api/workflow → data_access · ${access.reason || "已通过显式 data session 读取"}`,
+      }),
+    ));
+  } catch (error) {
+    box.append(el("div", { className: "alert error", textContent: `数据投影加载失败：${error.message}` }));
+  }
+}
 
 async function startDataPull() {
   const tables = $("#data-tables").value.split(",").filter(Boolean);
@@ -705,20 +1319,6 @@ async function startDataPull() {
     title: `开始拉数 (${tables.join(", ")})`,
     panel: "data",
     start: () => api.post("/api/data/pull", { tables, start, end, pool_csv }),
-    logEl, progressBarEl: barEl, progressEl: null, statusEl,
-  });
-}
-
-async function startDataPullSt() {
-  const start = $("#data-start").value;
-  const end = $("#data-end").value;
-  const logEl = $("#data-pull-log");
-  const barEl = $("#data-pull-bar");
-  const statusEl = $("#data-pull-status");
-  await runJob({
-    title: "拉取 ST 状态",
-    panel: "data",
-    start: () => api.post("/api/data/pull-st-status", { start, end }),
     logEl, progressBarEl: barEl, progressEl: null, statusEl,
   });
 }
@@ -1022,12 +1622,13 @@ async function startGenerate() {
     progressBarEl: null, progressEl: null, metricEl: metricsEl,
     onArtifact: (p) => {
       if (p.kind === "generated_code" && p.inline_code) {
-        streamBox.innerHTML = p.inline_code + '<span class="stream-cursor"></span>';
+        streamBox.textContent = p.inline_code;
+        streamBox.append(el("span", { className: "stream-cursor", ariaHidden: "true" }));
       }
     },
     onDone: (p) => {
-      if (p.result?.code) {
-        streamBox.innerHTML = p.result.code;
+      if (p?.code) {
+        streamBox.textContent = p.code;
       }
     },
   });
@@ -1089,8 +1690,8 @@ RENDERERS.backtest = function () {
         <div class="field">
           <label>公司行动</label>
           <select id="bt-corp">
-            <option value="factor_receivable" selected>应收（默认）</option>
-            <option value="strict">遇事件报错</option>
+            <option value="factor_receivable">应收（仅 DEMO 近似）</option>
+            <option value="strict" selected>严格阻断（默认）</option>
             <option value="none">忽略</option>
           </select>
         </div>
@@ -1205,14 +1806,14 @@ async function startBacktest() {
     logEl, progressBarEl: null, progressEl: null, metricEl: metricsEl,
     onArtifact: () => { /* 由 runJob 的包装函数统一写日志（带 buffer） */ },
     onDone: (p) => {
-      const m = p.result?.metrics;
+      const m = p?.metrics;
       if (m) {
         renderMetricsInto(metricsEl, m);
-        const src = p.result?.pool_source || "";
-        const n = p.result?.n_stocks || "";
+        const src = esc(p?.pool_source || "");
+        const n = esc(p?.n_stocks || "");
         const banner = `<div class="card" style="grid-column: 1 / -1; margin-bottom: 12px;">
           <div class="dim">股票池: ${n} 只 · 来源: ${src}</div>
-          <a class="btn btn-primary" href="${p.result.report_url}/report.html" target="_blank">📊 在新页打开完整报告</a>
+          <a class="btn btn-primary" href="${esc(p?.report_url || "")}/report.html" target="_blank"><i class="ph ph-chart-line-up"></i>在新页打开完整报告</a>
         </div>`;
         metricsEl.insertAdjacentHTML("afterbegin", banner);
       }
@@ -1527,7 +2128,7 @@ RENDERERS["anti-overfit"] = function () {
       panel: "anti-overfit",
       start: () => api.post("/api/anti-overfit/run", payload),
       logEl, progressBarEl, progressEl: null, metricEl: null,
-      onResult: (result) => {
+      onDone: (result) => {
         renderAntiOverfitSummary(result);
         loadAntiOverfitList();
       },
@@ -1747,9 +2348,13 @@ RENDERERS.settings = async function () {
     }
     const setBox = $("#runtime-settings");
     setBox.innerHTML = `<pre class="mono" style="background: var(--bg-base); padding: 12px; border-radius: 4px;">${JSON.stringify(s.settings, null, 2) || "{}"}</pre>`;
-    setBox.append(
-      el("button", { className: "btn mt-2", onclick: () => alert("TODO: 设置编辑") }, "编辑设置")
-    );
+    setBox.append(el("button", {
+      className: "btn mt-2 blocked-action",
+      id: "settings-edit-btn",
+      disabled: true,
+      ariaDisabled: "true",
+      title: "运行设置会改变研究行为；M0 Web 仅展示当前环境，不允许编辑。",
+    }, "当前为只读"));
   } catch (e) {
     root.innerHTML = `<div class="alert error">加载失败: ${e.message}</div>`;
   }
@@ -1779,5 +2384,5 @@ function tick() {
 setInterval(tick, 1000);
 tick();
 
-const initial = (location.hash || "#dashboard").replace(/^#/, "");
+const initial = (location.hash || "#workflow").replace(/^#/, "");
 showPanel(initial);

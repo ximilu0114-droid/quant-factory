@@ -21,58 +21,50 @@
         start="2023-01-02", end="2025-12-31",
     )
 """
+
 from __future__ import annotations
 
 import asyncio
 import math
 import statistics
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Callable, Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from src.anti_overfit.cpcv import (
-    Block,
-    CPCVPath,
-    compute_sharpe_ci,
-    enumerate_cpcv_paths,
-    run_cpcv,
-    t_test_sharpe_gt_zero,
-)
-from src.anti_overfit.composite import OverfitRiskReport, compute_overfit_risk
-from src.anti_overfit.credibility import EXPERIMENTAL, is_promotable
-from src.anti_overfit.robustness import ParamSpec, parameter_plateau
-from src.anti_overfit.splitter import (
-    DateRange,
-    Split,
-    split_three_way,
-    walk_forward_windows,
-)
-from src.anti_overfit.walk_forward import (
-    WalkForwardResult,
-    WindowResult,
-    _run_backtest_sync,
-    evaluate_walk_forward,
-)
 from src.anti_overfit.capacity import (
     CapacityEstimate,
     PoolLiquidity,
     estimate_capacity,
 )
+from src.anti_overfit.composite import compute_overfit_risk
+from src.anti_overfit.cpcv import CPCVDisabledError
+from src.anti_overfit.credibility import EXPERIMENTAL, is_promotable
+from src.anti_overfit.robustness import ParamSpec, parameter_plateau
+from src.anti_overfit.splitter import (
+    split_three_way,
+    walk_forward_windows,
+)
 from src.anti_overfit.stats_test import (
-    HolmResult,
-    StrategyTest,
-    holm_bonferroni,
     sharpe_significance,
 )
+from src.anti_overfit.walk_forward import (
+    WalkForwardResult,
+    _run_backtest_sync,
+    evaluate_walk_forward,
+)
 from src.backtest.costs import CostConfig
+from src.data_access import DevDataSession
+from src.data_layer.index_universe import PointInTimeIndexUniverse
 
 
 @dataclass
 class OrchestratorReport:
     """一站式反过拟合报告。"""
+
     strategy_name: str
     base_params: dict[str, Any]
     pool: list[str]
@@ -144,6 +136,8 @@ async def _run_p51_test_segment(
     start: str,
     end: str,
     cost_cfg: CostConfig,
+    data_session: DevDataSession | None,
+    point_in_time_universe: PointInTimeIndexUniverse | None,
     n_days_proxy: int = 500,
 ) -> float:
     """P5.1: 跑三段切分，返回 test 段夏普。
@@ -158,10 +152,14 @@ async def _run_p51_test_segment(
     # 跑 test 段
     strat = strategy_factory(**base_params)
     metrics = await asyncio.to_thread(
-        _run_backtest_sync, strat, list(pool),
+        _run_backtest_sync,
+        strat,
+        list(pool),
         test_range.start.strftime("%Y-%m-%d"),
         test_range.end.strftime("%Y-%m-%d"),
         cost_cfg,
+        data_session=data_session,
+        point_in_time_universe=point_in_time_universe,
     )
     return float(metrics.get("sharpe", float("nan")))
 
@@ -174,6 +172,8 @@ async def _run_p52_walk_forward(
     start: str,
     end: str,
     cost_cfg: CostConfig,
+    data_session: DevDataSession | None,
+    point_in_time_universe: PointInTimeIndexUniverse | None,
     n_windows: int = 3,
 ) -> WalkForwardResult:
     """P5.2: walk-forward 评估。"""
@@ -187,6 +187,8 @@ async def _run_p52_walk_forward(
         pool=list(pool),
         windows=windows,
         cost_cfg=cost_cfg,
+        data_session=data_session,
+        point_in_time_universe=point_in_time_universe,
     )
 
 
@@ -198,26 +200,26 @@ async def _run_p53_cpcv(
     start: str,
     end: str,
     cost_cfg: CostConfig,
+    data_session: DevDataSession | None,
+    point_in_time_universe: PointInTimeIndexUniverse | None,
     n_blocks: int = 5,
     k_test: int = 2,
 ) -> tuple[float, float, float]:
-    """P5.3: CPCV，返回 (mean_sharpe, ci_low, p_value)。"""
-    idx = pd.bdate_range(start=start, end=end)
-    placeholder = pd.Series(np.ones(len(idx)), index=idx)
-    _, paths = enumerate_cpcv_paths(placeholder, n_blocks=n_blocks, k_test=k_test, purge_days=0)
-    result = await run_cpcv(
-        strategy_factory=strategy_factory,
-        strategy_name=strategy_name,
-        params=base_params,
-        pool=list(pool),
-        paths=paths,
-        cost_cfg=cost_cfg,
+    """P5.3 remains unavailable while discontinuous masks cannot be represented."""
+    del (
+        strategy_factory,
+        strategy_name,
+        base_params,
+        pool,
+        start,
+        end,
+        cost_cfg,
+        data_session,
+        point_in_time_universe,
+        n_blocks,
+        k_test,
     )
-    return (
-        result.mean_sharpe,
-        result.ci_low,
-        result.p_value,
-    )
+    raise CPCVDisabledError("P5.3 CPCV 已禁用：旧实现无法安全表示不连续交易日 mask")
 
 
 def _run_p54_holm_single(
@@ -259,6 +261,8 @@ async def _run_p56_plateau(
     start: str,
     end: str,
     cost_cfg: CostConfig,
+    data_session: DevDataSession | None,
+    point_in_time_universe: PointInTimeIndexUniverse | None,
     n_samples: int = 30,
 ) -> float:
     """P5.6 参数平原。"""
@@ -271,6 +275,8 @@ async def _run_p56_plateau(
         start=start,
         end=end,
         cost_cfg=cost_cfg,
+        data_session=data_session,
+        point_in_time_universe=point_in_time_universe,
         n_samples=n_samples,
     )
     return result.plateau_ratio
@@ -290,6 +296,8 @@ async def run_full_anti_overfit(
     base_sharpe_hint: float | None = None,
     specs: Sequence[ParamSpec] | None = None,
     cost_cfg: CostConfig | None = None,
+    data_session: DevDataSession | None = None,
+    point_in_time_universe: PointInTimeIndexUniverse | None = None,
     skip_p53: bool = False,
     skip_p55: bool = False,
     skip_p56: bool = False,
@@ -313,6 +321,7 @@ async def run_full_anti_overfit(
         base_sharpe_hint: P5.4 / P5.5 用的 sharpe 提示（None = 从 P5.2 推算）
         specs: P5.6 参数扰动规格（None = 跳过 P5.6）
         cost_cfg: 成本配置
+        data_session: 由调用方授权并覆盖整个 P5 物理读取窗口的 DEV 会话
         skip_p53, skip_p55, skip_p56: 显式跳过某些防线（用于 quick 模式）
         n_windows: P5.2 walk-forward 窗口数
         n_cpcv_blocks, n_cpcv_k: P5.3 CPCV 参数
@@ -320,7 +329,7 @@ async def run_full_anti_overfit(
         on_progress: 进度回调 (phase, info)
     """
     cost_cfg = cost_cfg or CostConfig()
-    started_at = datetime.now().isoformat()
+    started_at = datetime.now(UTC).isoformat()
     report = OrchestratorReport(
         strategy_name=strategy_name,
         base_params=dict(base_params),
@@ -334,14 +343,21 @@ async def run_full_anti_overfit(
         if on_progress:
             try:
                 on_progress(phase, info)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110 - progress callback is isolated
                 pass
 
     # P5.1
     _emit("p51", status="running")
     try:
         sharpe_test = await _run_p51_test_segment(
-            strategy_factory, base_params, pool, start, end, cost_cfg,
+            strategy_factory,
+            base_params,
+            pool,
+            start,
+            end,
+            cost_cfg,
+            data_session,
+            point_in_time_universe,
         )
         report.p51_test_sharpe = sharpe_test
         _emit("p51", status="done", sharpe=sharpe_test)
@@ -352,8 +368,16 @@ async def run_full_anti_overfit(
     _emit("p52", status="running")
     try:
         wf = await _run_p52_walk_forward(
-            strategy_factory, strategy_name, base_params, pool, start, end,
-            cost_cfg, n_windows=n_windows,
+            strategy_factory,
+            strategy_name,
+            base_params,
+            pool,
+            start,
+            end,
+            cost_cfg,
+            data_session,
+            point_in_time_universe,
+            n_windows=n_windows,
         )
         report.p52_robustness = wf.robustness_score
         report.p52_n_windows = len(wf.windows)
@@ -363,18 +387,9 @@ async def run_full_anti_overfit(
 
     # P5.3 CPCV
     if not skip_p53:
-        _emit("p53", status="running")
-        try:
-            mean, ci_low, p_val = await _run_p53_cpcv(
-                strategy_factory, strategy_name, base_params, pool, start, end,
-                cost_cfg, n_blocks=n_cpcv_blocks, k_test=n_cpcv_k,
-            )
-            report.p53_cpcv_mean = mean
-            report.p53_cpcv_ci_low = ci_low
-            report.p53_cpcv_p_value = p_val
-            _emit("p53", status="done", mean=mean, ci_low=ci_low, p=p_val)
-        except Exception as exc:  # noqa: BLE001
-            _emit("p53", status="error", error=str(exc))
+        reason = "CPCV_DISABLED_DISCONTINUOUS_MASK_UNSAFE"
+        report.risk_notes.append(reason)
+        _emit("p53", status="blocked", reason=reason)
 
     # 推算 base_sharpe_hint
     if base_sharpe_hint is None:
@@ -392,7 +407,9 @@ async def run_full_anti_overfit(
     # P5.4 单策略
     n_obs = max(int((pd.Timestamp(end) - pd.Timestamp(start)).days), 1)
     report.p54_holm_p_adjusted = _run_p54_holm_single(
-        strategy_name, base_sharpe_hint, n_obs,
+        strategy_name,
+        base_sharpe_hint,
+        n_obs,
     )
     _emit("p54", status="done", p_adjusted=report.p54_holm_p_adjusted)
 
@@ -401,8 +418,11 @@ async def run_full_anti_overfit(
         _emit("p55", status="running")
         try:
             cap = _run_p55_capacity(
-                strategy_name, pool_liquidity, daily_turnover,
-                annual_volatility, base_sharpe_hint,
+                strategy_name,
+                pool_liquidity,
+                daily_turnover,
+                annual_volatility,
+                base_sharpe_hint,
             )
             report.p55_recommended_aum = cap.recommended_aum
             report.p55_risk_level = cap.risk_level
@@ -415,8 +435,17 @@ async def run_full_anti_overfit(
         _emit("p56", status="running")
         try:
             ratio = await _run_p56_plateau(
-                strategy_factory, strategy_name, base_params, specs,
-                pool, start, end, cost_cfg, n_samples=n_plateau_samples,
+                strategy_factory,
+                strategy_name,
+                base_params,
+                specs,
+                pool,
+                start,
+                end,
+                cost_cfg,
+                data_session,
+                point_in_time_universe,
+                n_samples=n_plateau_samples,
             )
             report.p56_plateau_ratio = ratio
             if ratio >= 0.7:
@@ -436,17 +465,24 @@ async def run_full_anti_overfit(
         p52_robustness=report.p52_robustness if report.p52_robustness is not None else 0.0,
         p53_cpcv_mean=report.p53_cpcv_mean if report.p53_cpcv_mean is not None else 0.0,
         p53_cpcv_ci_low=report.p53_cpcv_ci_low if report.p53_cpcv_ci_low is not None else 0.0,
-        p54_holm_p_adjusted=report.p54_holm_p_adjusted if report.p54_holm_p_adjusted is not None else 1.0,
-        p55_recommended_aum=report.p55_recommended_aum if report.p55_recommended_aum is not None else 0.0,
+        p54_holm_p_adjusted=(
+            report.p54_holm_p_adjusted if report.p54_holm_p_adjusted is not None else 1.0
+        ),
+        p55_recommended_aum=(
+            report.p55_recommended_aum if report.p55_recommended_aum is not None else 0.0
+        ),
         p56_plateau_ratio=report.p56_plateau_ratio if report.p56_plateau_ratio is not None else 0.0,
     )
+    structural_notes = list(report.risk_notes)
+    if point_in_time_universe is not None:
+        structural_notes.extend(getattr(point_in_time_universe, "research_blockers", ()))
     report.risk_score = risk.score
     report.risk_level = risk.risk_level
-    report.risk_notes = risk.notes
+    report.risk_notes = structural_notes + risk.notes
     # 防御性兜底：万一上游改坏了 credibility，强制回到 EXPERIMENTAL。
-    # PLAN §10 P1：在 M0–M4 完整门禁落地前，P5 结果禁止晋级。
+    # PLAN §10 P1：无 owner-sealed campaign 的逐项证据时，P5 结果禁止晋级。
     report.credibility = EXPERIMENTAL
     report.promotion_allowed = is_promotable(report)
-    report.finished_at = datetime.now().isoformat()
+    report.finished_at = datetime.now(UTC).isoformat()
     _emit("done", score=risk.score, level=risk.risk_level)
     return report

@@ -2,6 +2,7 @@
 
 不依赖真实回测：构造固定收益序列 + monkeypatch backtest stub。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -17,11 +18,11 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.anti_overfit.cpcv import (  # noqa: E402
-    Block,
-    CPCVPath,
+from src.anti_overfit.cpcv import (
+    CPCVDisabledError,
     CPCVResult,
-    PathResult,
+    _enumerate_cpcv_paths_unsafe_legacy,
+    _run_cpcv_unsafe_legacy,
     compute_sharpe_ci,
     enumerate_cpcv_paths,
     run_cpcv,
@@ -29,8 +30,14 @@ from src.anti_overfit.cpcv import (  # noqa: E402
     t_test_sharpe_gt_zero,
 )
 
+# The following legacy aliases keep unit coverage over the historical prototype only.
+# Production callers import the public names, which must fail closed below.
+legacy_enumerate_cpcv_paths = _enumerate_cpcv_paths_unsafe_legacy
+legacy_run_cpcv = _run_cpcv_unsafe_legacy
+
 
 # ============= 工具 =============
+
 
 def make_trading_series(start: str, end: str, n_days: int = 500, seed: int = 0) -> pd.Series:
     """构造一个单调递增的"假"净值序列（DatetimeIndex 工作日）。"""
@@ -44,6 +51,7 @@ def make_trading_series(start: str, end: str, n_days: int = 500, seed: int = 0) 
 
 
 # ============= Block 划分 =============
+
 
 def test_split_into_blocks_basic():
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
@@ -75,10 +83,11 @@ def test_split_into_blocks_rejects_too_short():
 
 # ============= 路径枚举 =============
 
+
 def test_enumerate_cpcv_paths_count():
     """N=5, k=2 → C(5,2)=10 paths。"""
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
-    blocks, paths = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
+    blocks, paths = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
     assert len(blocks) == 5
     assert len(paths) == 10
     # 每个 path 的 test block 都是 2 个，train block 都是 3 个
@@ -93,7 +102,7 @@ def test_enumerate_cpcv_paths_count():
 def test_enumerate_cpcv_paths_unique():
     """所有 paths 的 (test, train) 组合互不相同。"""
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
-    _, paths = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
+    _, paths = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
     seen = set()
     for p in paths:
         key = (tuple(sorted(p.test_block_indices)), tuple(sorted(p.train_block_indices)))
@@ -104,8 +113,8 @@ def test_enumerate_cpcv_paths_unique():
 def test_enumerate_cpcv_paths_with_purge():
     """purge_days > 0 时, train block 紧邻 test block 的尾部会被扣减。"""
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
-    _, paths_no = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
-    _, paths_purge = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=30)
+    _, paths_no = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
+    _, paths_purge = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=30)
     # 有 purge 时, 那些 train 块紧邻 test 块的 path, train 段更短
     for p_no, p_p in zip(paths_no, paths_purge):
         assert p_p.train.end <= p_no.train.end
@@ -114,12 +123,19 @@ def test_enumerate_cpcv_paths_with_purge():
 def test_enumerate_cpcv_paths_rejects_invalid_k():
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
     with pytest.raises(ValueError, match="k_test 必须在"):
-        enumerate_cpcv_paths(s, n_blocks=5, k_test=5)  # k_test == n_blocks 不行
+        legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=5)  # k_test == n_blocks 不行
     with pytest.raises(ValueError, match="k_test 必须在"):
-        enumerate_cpcv_paths(s, n_blocks=5, k_test=0)
+        legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=0)
+
+
+def test_public_cpcv_path_enumeration_is_fail_closed():
+    series = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
+    with pytest.raises(CPCVDisabledError, match="不连续"):
+        enumerate_cpcv_paths(series, n_blocks=5, k_test=2, purge_days=0)
 
 
 # ============= Sharps 统计 =============
+
 
 def test_compute_sharpe_ci_basic():
     sharpes = [1.0, 1.2, 0.8, 1.1, 0.9, 1.0]
@@ -156,6 +172,7 @@ def test_t_test_sharpe_gt_zero_not_significant():
 
 # ============= run_cpcv 端到端 =============
 
+
 def _run_async(coro):
     return asyncio.run(coro)
 
@@ -179,11 +196,18 @@ def make_sharpe_stub(sharpes: list[float], train_sharpes: list[float] | None = N
             sharpe = sharpes[i // 2] if i // 2 < len(sharpes) else 0.0
         annual = annual_map.get(sharpe, 0.1)
         return {
-            "start": start, "end": end, "n_days": 60,
-            "total_return": annual, "annual_return": annual,
-            "max_drawdown": -0.10, "sharpe": sharpe,
-            "calmar": sharpe * 0.5, "volatility": 0.15,
-            "win_rate": 0.55, "turnover": 0.5, "n_trades": 50,
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": annual,
+            "annual_return": annual,
+            "max_drawdown": -0.10,
+            "sharpe": sharpe,
+            "calmar": sharpe * 0.5,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 50,
         }
 
     return fake
@@ -191,7 +215,7 @@ def make_sharpe_stub(sharpes: list[float], train_sharpes: list[float] | None = N
 
 def test_run_cpcv_all_positive(monkeypatch):
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
-    blocks, paths = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
+    _blocks, paths = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
     n = len(paths)
     sharpes = [1.2] * n
     train = [1.5] * n
@@ -203,14 +227,16 @@ def test_run_cpcv_all_positive(monkeypatch):
     def on_done(idx, pr):
         progress.append(idx)
 
-    result = _run_async(run_cpcv(
-        strategy_factory=lambda **k: object(),
-        strategy_name="stub",
-        params={"p": 1},
-        pool=["000001.SZ"],
-        paths=paths,
-        on_path_done=on_done,
-    ))
+    result = _run_async(
+        legacy_run_cpcv(
+            strategy_factory=lambda **k: object(),
+            strategy_name="stub",
+            params={"p": 1},
+            pool=["000001.SZ"],
+            paths=paths,
+            on_path_done=on_done,
+        )
+    )
     assert isinstance(result, CPCVResult)
     assert result.n_paths == n
     assert all(not p.error for p in result.paths)
@@ -227,18 +253,62 @@ def test_run_cpcv_all_positive(monkeypatch):
     assert math.isclose(result.ci_high, 1.2, abs_tol=1e-3)
 
 
+def test_cpcv_forwards_same_point_in_time_universe_to_train_and_test(monkeypatch):
+    series = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
+    _, paths = legacy_enumerate_cpcv_paths(series, n_blocks=5, k_test=2, purge_days=0)
+    sentinel = object()
+    observed = []
+
+    def capturing_backtest(strategy_obj, pool, start, end, cost_cfg, **kwargs):
+        observed.append(kwargs["point_in_time_universe"])
+        return {
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": 0.1,
+            "annual_return": 0.1,
+            "max_drawdown": -0.1,
+            "sharpe": 1.0,
+            "calmar": 1.0,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 10,
+        }
+
+    monkeypatch.setattr("src.anti_overfit.cpcv._run_backtest_sync", capturing_backtest)
+
+    _run_async(
+        legacy_run_cpcv(
+            strategy_factory=lambda **_kwargs: object(),
+            strategy_name="pit",
+            params={},
+            pool=["000001.SZ"],
+            paths=paths[:1],
+            point_in_time_universe=sentinel,
+            n_bootstrap=10,
+        )
+    )
+
+    assert observed == [sentinel, sentinel]
+
+
 def test_run_cpcv_mixed(monkeypatch):
     """5 正 5 负 → mean ≈ 0, p_value 应该不显著。"""
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
-    _, paths = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
-    n = len(paths)
+    _, paths = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
     sharpes = [1.2, 1.0, 0.8, -0.5, 1.5, -0.3, 0.9, 1.1, -0.7, 0.6]
     fake = make_sharpe_stub(sharpes)
     monkeypatch.setattr("src.anti_overfit.cpcv._run_backtest_sync", fake)
-    result = _run_async(run_cpcv(
-        strategy_factory=lambda **k: object(),
-        strategy_name="stub", params={}, pool=["000001.SZ"], paths=paths,
-    ))
+    result = _run_async(
+        legacy_run_cpcv(
+            strategy_factory=lambda **k: object(),
+            strategy_name="stub",
+            params={},
+            pool=["000001.SZ"],
+            paths=paths,
+        )
+    )
     assert result.n_positive_paths == 7
     assert result.n_negative_paths == 3
     # mean = 0.66, p_value 应不显著（因为有负值拉低）
@@ -248,7 +318,7 @@ def test_run_cpcv_mixed(monkeypatch):
 def test_run_cpcv_with_error(monkeypatch):
     """让 path 0 的 train 报错 → path 0 整体标记失败。"""
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
-    _, paths = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
+    _, paths = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
     # 第一次 factory 调用返回 poison obj → fake raise → path 0 整体失败
     path0_obj = object()
 
@@ -256,11 +326,18 @@ def test_run_cpcv_with_error(monkeypatch):
         if strategy_obj is path0_obj:
             raise RuntimeError("simulated")
         return {
-            "start": start, "end": end, "n_days": 60,
-            "total_return": 0.1, "annual_return": 0.1,
-            "max_drawdown": -0.10, "sharpe": 1.0,
-            "calmar": 0.5, "volatility": 0.15,
-            "win_rate": 0.55, "turnover": 0.5, "n_trades": 50,
+            "start": start,
+            "end": end,
+            "n_days": 60,
+            "total_return": 0.1,
+            "annual_return": 0.1,
+            "max_drawdown": -0.10,
+            "sharpe": 1.0,
+            "calmar": 0.5,
+            "volatility": 0.15,
+            "win_rate": 0.55,
+            "turnover": 0.5,
+            "n_trades": 50,
         }
 
     monkeypatch.setattr("src.anti_overfit.cpcv._run_backtest_sync", fake_by_obj)
@@ -271,10 +348,15 @@ def test_run_cpcv_with_error(monkeypatch):
         # 第一次调用 (path 0 train) 返回 path0_obj → raise → path 0 整体失败
         return path0_obj if state_f["n"] == 1 else object()
 
-    result = _run_async(run_cpcv(
-        strategy_factory=factory,
-        strategy_name="stub", params={}, pool=["000001.SZ"], paths=paths,
-    ))
+    result = _run_async(
+        legacy_run_cpcv(
+            strategy_factory=factory,
+            strategy_name="stub",
+            params={},
+            pool=["000001.SZ"],
+            paths=paths,
+        )
+    )
     assert result.n_paths == 10
     assert result.n_paths_with_error == 1
     failed = [p for p in result.paths if p.error]
@@ -288,29 +370,45 @@ def test_run_cpcv_with_error(monkeypatch):
 def test_run_cpcv_rejects_empty(monkeypatch):
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
     with pytest.raises(ValueError, match="paths 不能为空"):
-        _run_async(run_cpcv(
-            strategy_factory=lambda **k: object(),
-            strategy_name="stub", params={}, pool=["000001.SZ"], paths=[],
-        ))
-    _, paths = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
+        _run_async(
+            legacy_run_cpcv(
+                strategy_factory=lambda **k: object(),
+                strategy_name="stub",
+                params={},
+                pool=["000001.SZ"],
+                paths=[],
+            )
+        )
+    _, paths = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
     with pytest.raises(ValueError, match="pool 不能为空"):
-        _run_async(run_cpcv(
-            strategy_factory=lambda **k: object(),
-            strategy_name="stub", params={}, pool=[], paths=paths,
-        ))
+        _run_async(
+            legacy_run_cpcv(
+                strategy_factory=lambda **k: object(),
+                strategy_name="stub",
+                params={},
+                pool=[],
+                paths=paths,
+            )
+        )
 
 
 def test_run_cpcv_serialization(monkeypatch):
     s = make_trading_series("2023-01-02", "2025-01-01", n_days=500)
-    _, paths = enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
+    _, paths = legacy_enumerate_cpcv_paths(s, n_blocks=5, k_test=2, purge_days=0)
     n = len(paths)
     fake = make_sharpe_stub([1.0] * n, [1.2] * n)
     monkeypatch.setattr("src.anti_overfit.cpcv._run_backtest_sync", fake)
-    result = _run_async(run_cpcv(
-        strategy_factory=lambda **k: object(),
-        strategy_name="stub", params={"p": 1}, pool=["000001.SZ"], paths=paths,
-    ))
+    result = _run_async(
+        legacy_run_cpcv(
+            strategy_factory=lambda **k: object(),
+            strategy_name="stub",
+            params={"p": 1},
+            pool=["000001.SZ"],
+            paths=paths,
+        )
+    )
     import json
+
     d = result.to_dict()
     s_json = json.dumps(d, default=str)
     assert "n_paths" in s_json
@@ -318,3 +416,20 @@ def test_run_cpcv_serialization(monkeypatch):
     assert "ci_low" in s_json
     assert d["strategy_name"] == "stub"
     assert d["n_paths"] == 10
+
+
+def test_public_cpcv_runner_is_fail_closed_before_backtest(monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("backtest must not run")
+
+    monkeypatch.setattr("src.anti_overfit.cpcv._run_backtest_sync", forbidden)
+    with pytest.raises(CPCVDisabledError, match="不连续"):
+        _run_async(
+            run_cpcv(
+                strategy_factory=lambda **_kwargs: object(),
+                strategy_name="blocked",
+                params={},
+                pool=["000001.SZ"],
+                paths=[],
+            )
+        )

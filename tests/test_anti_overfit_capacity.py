@@ -1,4 +1,5 @@
 """P5.5 容量估计的单元测试。"""
+
 from __future__ import annotations
 
 import math
@@ -11,8 +12,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.anti_overfit.capacity import (  # noqa: E402
-    CapacityEstimate,
+from src.anti_overfit.capacity import (
     PoolLiquidity,
     estimate_capacity,
     estimate_participation_capacity,
@@ -20,8 +20,8 @@ from src.anti_overfit.capacity import (  # noqa: E402
     estimate_volatility_capacity,
 )
 
-
 # ============= estimate_participation_capacity =============
+
 
 def test_participation_capacity_basic():
     """3 只股票各 1 亿日均成交额, 5% 参与率 → 总容量 1500 万。"""
@@ -49,6 +49,7 @@ def test_participation_capacity_rejects_invalid_pct():
 
 # ============= estimate_turnover_capacity =============
 
+
 def test_turnover_capacity_basic():
     """参与率容量 1000 万, 日换手 10% → 容量 1 亿。"""
     cap = estimate_turnover_capacity(1e7, daily_turnover=0.1)
@@ -68,6 +69,7 @@ def test_turnover_capacity_rejects_negative():
 
 # ============= estimate_volatility_capacity =============
 
+
 def test_vol_capacity_basic():
     """sharpe=2, vol=0.2 → 相对容量 = 0.1 * 4 / 0.04 = 10.0。"""
     rel = estimate_volatility_capacity(sharpe=2.0, volatility=0.2)
@@ -85,6 +87,7 @@ def test_vol_capacity_rejects_zero_vol():
 
 
 # ============= estimate_capacity 综合 =============
+
 
 def test_estimate_capacity_basic():
     """10 只各 5000 万, 换手 5%, sharpe=1.5, vol=0.15 → 综合容量。"""
@@ -112,17 +115,29 @@ def test_estimate_capacity_high_turnover_constrains():
     """高换手率策略的换手率容量应该小于低换手率。"""
     pool = [PoolLiquidity(f"00000{i}.SZ", 5e7) for i in range(10)]
     est_low = estimate_capacity(
-        "low_turnover", pool, daily_turnover=0.05, annual_volatility=0.2, sharpe=1.5,
+        "low_turnover",
+        pool,
+        daily_turnover=0.05,
+        annual_volatility=0.2,
+        sharpe=1.5,
     )
     est_high = estimate_capacity(
-        "high_turnover", pool, daily_turnover=0.6, annual_volatility=0.2, sharpe=1.5,
+        "high_turnover",
+        pool,
+        daily_turnover=0.6,
+        annual_volatility=0.2,
+        sharpe=1.5,
     )
     # 高换手率的换手率容量更小（t_cap = p_cap / turnover，turnover 越大 t_cap 越小）
     assert est_high.turnover_capacity < est_low.turnover_capacity
     # 换手率越高，p_cap 仍是不变的 hard 约束（t_cap > p_cap 表示换手率不是约束）
     # 但当 turnover >= 1 时，t_cap < p_cap
     est_daily = estimate_capacity(
-        "daily_flip", pool, daily_turnover=1.5, annual_volatility=0.2, sharpe=1.5,
+        "daily_flip",
+        pool,
+        daily_turnover=1.5,
+        annual_volatility=0.2,
+        sharpe=1.5,
     )
     assert est_daily.turnover_capacity < est_daily.total_participation_capacity
     # notes 应提示
@@ -154,9 +169,14 @@ def test_estimate_capacity_risk_levels():
 def test_estimate_capacity_serialization():
     pool = [PoolLiquidity("000001.SZ", 1e8)]
     est = estimate_capacity(
-        "x", pool, daily_turnover=0.05, annual_volatility=0.15, sharpe=1.5,
+        "x",
+        pool,
+        daily_turnover=0.05,
+        annual_volatility=0.15,
+        sharpe=1.5,
     )
     import json
+
     d = est.to_dict()
     s = json.dumps(d, default=str)
     assert "recommended_aum" in s

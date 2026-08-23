@@ -1,0 +1,51 @@
+"""Optimization building blocks and the only freeze-capable M6 orchestrator."""
+
+from .m6 import (
+    UnifiedStrategyCandidate,
+    build_artifact_candidates,
+    build_parameter_grid_candidates,
+    run_strategy_family_optimization,
+)
+from .orchestrator import (
+    CandidateEvaluation,
+    CandidateKind,
+    ControlAction,
+    EvaluationRequest,
+    FrozenOptimizationCandidate,
+    HumanControlDecision,
+    MetricConstraint,
+    MetricObjective,
+    OptimizationBudget,
+    OptimizationCandidate,
+    OptimizationContractError,
+    OptimizationResult,
+    OptimizationRunContract,
+    OptimizationRunStatus,
+    ParameterRelation,
+    freeze_optimization_candidate,
+    run_bounded_optimization,
+)
+
+__all__ = [
+    "CandidateEvaluation",
+    "CandidateKind",
+    "ControlAction",
+    "EvaluationRequest",
+    "FrozenOptimizationCandidate",
+    "HumanControlDecision",
+    "MetricConstraint",
+    "MetricObjective",
+    "OptimizationBudget",
+    "OptimizationCandidate",
+    "OptimizationContractError",
+    "OptimizationResult",
+    "OptimizationRunContract",
+    "OptimizationRunStatus",
+    "ParameterRelation",
+    "UnifiedStrategyCandidate",
+    "build_artifact_candidates",
+    "build_parameter_grid_candidates",
+    "freeze_optimization_candidate",
+    "run_bounded_optimization",
+    "run_strategy_family_optimization",
+]

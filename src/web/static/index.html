@@ -3,80 +3,77 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>QuantFactory</title>
+  <meta name="theme-color" content="#071019" />
+  <title>QuantFactory — 研究工作流</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@300;400;500;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/vendor/phosphor/regular/style.css" />
   <link rel="stylesheet" href="/static/style.css" />
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
 </head>
 <body>
   <div class="app">
-    <!-- Sidebar -->
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">
-          <span class="mark-dot"></span>
-          <span class="mark-dot"></span>
-          <span class="mark-dot"></span>
-        </div>
-        <div class="brand-text">
-          <div class="brand-name">QuantFactory</div>
-          <div class="brand-sub">AI Strategy Factory</div>
-        </div>
-      </div>
+    <aside class="sidebar" aria-label="应用导航">
+      <a href="#workflow" class="brand" aria-label="QuantFactory 工作流">QF</a>
 
-      <nav class="nav">
-        <a href="#dashboard" class="nav-item" data-panel="dashboard">
-          <span class="nav-icon">◉</span><span>Dashboard</span>
+      <nav class="nav" aria-label="主要功能">
+        <a href="#workflow" class="nav-item" data-panel="workflow" aria-label="研究工作流" title="研究工作流">
+          <i class="ph ph-stack-simple" aria-hidden="true"></i><span class="nav-label">工作流</span>
         </a>
-        <a href="#data" class="nav-item" data-panel="data">
-          <span class="nav-icon">▤</span><span>数据</span>
+        <button class="nav-item rail-menu-toggle" id="rail-menu-toggle" type="button" aria-label="研究工具" aria-expanded="false" title="研究工具">
+          <i class="ph ph-flask" aria-hidden="true"></i><span class="nav-label">研究工具</span>
+        </button>
+        <a href="#workbench" class="nav-item" data-panel="workbench" aria-label="作业监督" title="作业监督">
+          <i class="ph ph-activity" aria-hidden="true"></i><span class="nav-label">监督台</span>
         </a>
-        <a href="#universe" class="nav-item" data-panel="universe">
-          <span class="nav-icon">◇</span><span>股票池</span>
+        <a href="#reports" class="nav-item" data-panel="reports" aria-label="证据与报告" title="证据与报告">
+          <i class="ph ph-file-text" aria-hidden="true"></i><span class="nav-label">证据</span>
         </a>
-        <a href="#generate" class="nav-item" data-panel="generate">
-          <span class="nav-icon">✦</span><span>AI 工厂</span>
-        </a>
-        <a href="#strategies" class="nav-item" data-panel="strategies">
-          <span class="nav-icon">▣</span><span>策略库</span>
-        </a>
-        <a href="#backtest" class="nav-item" data-panel="backtest">
-          <span class="nav-icon">▶</span><span>回测</span>
-        </a>
-        <a href="#optimize" class="nav-item" data-panel="optimize">
-          <span class="nav-icon">⟳</span><span>优化</span>
-        </a>
-        <a href="#anti-overfit" class="nav-item" data-panel="anti-overfit">
-          <span class="nav-icon">⛨</span><span>反过拟合</span>
-        </a>
-        <a href="#reports" class="nav-item" data-panel="reports">
-          <span class="nav-icon">▥</span><span>报告</span>
-        </a>
-        <a href="#settings" class="nav-item" data-panel="settings">
-          <span class="nav-icon">⚙</span><span>设置</span>
+        <a href="#settings" class="nav-item" data-panel="settings" aria-label="运行环境" title="运行环境">
+          <i class="ph ph-gear-six" aria-hidden="true"></i><span class="nav-label">设置</span>
         </a>
       </nav>
 
+      <div class="rail-menu hidden" id="rail-menu" role="menu" aria-label="研究工具菜单">
+        <p>研究工具</p>
+        <a href="#protocol" data-panel="protocol" role="menuitem"><i class="ph ph-clipboard-text"></i>研究协议</a>
+        <a href="#data" data-panel="data" role="menuitem"><i class="ph ph-database"></i>数据</a>
+        <a href="#universe" data-panel="universe" role="menuitem"><i class="ph ph-selection-all"></i>股票池</a>
+        <a href="#strategies" data-panel="strategies" role="menuitem"><i class="ph ph-books"></i>策略库</a>
+        <a href="#generate" data-panel="generate" role="menuitem"><i class="ph ph-sparkle"></i>策略生成</a>
+        <a href="#backtest" data-panel="backtest" role="menuitem"><i class="ph ph-chart-line-up"></i>日频回测</a>
+        <a href="#optimize" data-panel="optimize" role="menuitem"><i class="ph ph-sliders-horizontal"></i>M6 优化</a>
+        <a href="#anti-overfit" data-panel="anti-overfit" role="menuitem"><i class="ph ph-shield-check"></i>反过拟合</a>
+        <a href="#locked-oos" data-panel="locked-oos" role="menuitem"><i class="ph ph-lock-key"></i>Locked OOS</a>
+      </div>
+
       <div class="sidebar-footer">
-        <div class="status-dot" id="ws-status"></div>
-        <span class="status-text" id="ws-status-text">未连接</span>
+        <button class="profile" type="button" title="local-owner">QF</button>
+        <span class="status-dot" id="ws-status" aria-hidden="true"></span>
+        <span class="sr-only" id="ws-status-text">未连接</span>
       </div>
     </aside>
 
-    <!-- Main -->
     <main class="main">
       <header class="topbar">
-        <div class="topbar-title" id="topbar-title">Dashboard</div>
+        <button class="topbar-back" id="topbar-back" type="button" aria-label="返回工作流" title="返回工作流">
+          <i class="ph ph-arrow-left" aria-hidden="true"></i>
+        </button>
+        <div class="topbar-context">
+          <span class="topbar-kicker" id="topbar-kicker">当前研究批次</span>
+          <div class="topbar-title" id="topbar-title">加载中…</div>
+        </div>
         <div class="topbar-right">
-          <span class="ts" id="ts-now"></span>
+          <span class="mode-badge" id="mode-badge">READ ONLY</span>
+          <time class="ts" id="ts-now"></time>
         </div>
       </header>
 
       <div class="content" id="content">
-        <!-- 各 panel 容器 -->
-        <section class="panel" id="panel-dashboard"></section>
+        <section class="panel workflow-panel" id="panel-workflow"></section>
+        <section class="panel hidden" id="panel-protocol"></section>
+        <section class="panel hidden" id="panel-workbench"></section>
         <section class="panel hidden" id="panel-data"></section>
         <section class="panel hidden" id="panel-universe"></section>
         <section class="panel hidden" id="panel-generate"></section>
@@ -84,10 +81,23 @@
         <section class="panel hidden" id="panel-backtest"></section>
         <section class="panel hidden" id="panel-optimize"></section>
         <section class="panel hidden" id="panel-anti-overfit"></section>
+        <section class="panel hidden" id="panel-locked-oos"></section>
         <section class="panel hidden" id="panel-reports"></section>
+        <section class="panel hidden" id="panel-dashboard"></section>
         <section class="panel hidden" id="panel-settings"></section>
       </div>
     </main>
+  </div>
+
+  <div class="detail-backdrop hidden" id="detail-backdrop" role="presentation">
+    <aside class="detail-drawer" id="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+      <button class="detail-close" id="detail-close" type="button" aria-label="关闭详情">
+        <i class="ph ph-x" aria-hidden="true"></i>
+      </button>
+      <p class="drawer-kicker" id="detail-kicker">EVIDENCE DETAIL</p>
+      <h2 id="detail-title">证据详情</h2>
+      <div id="detail-body"></div>
+    </aside>
   </div>
 
   <script src="/static/app.js"></script>

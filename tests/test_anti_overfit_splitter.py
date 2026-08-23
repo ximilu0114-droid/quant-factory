@@ -1,4 +1,5 @@
 """P5.1 时间切分工具的单元测试。"""
+
 from __future__ import annotations
 
 import sys
@@ -12,12 +13,12 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.anti_overfit.splitter import (  # noqa: E402
+from src.anti_overfit.splitter import (
     DateRange,
     Split,
     WalkForwardWindow,
-    _to_datetime_index,
     _next_trading_day,
+    _to_datetime_index,
     date_range_for,
     len_days,
     split_by_dates,
@@ -25,8 +26,8 @@ from src.anti_overfit.splitter import (  # noqa: E402
     walk_forward_windows,
 )
 
-
 # ============= Fixtures =============
+
 
 @pytest.fixture
 def daily_index() -> pd.DatetimeIndex:
@@ -41,6 +42,7 @@ def nav_series(daily_index) -> pd.Series:
 
 
 # ============= 基础工具 =============
+
 
 def test_to_datetime_index_sorts_and_dedupes():
     idx = pd.DatetimeIndex(["2024-03-05", "2024-01-02", "2024-01-02", "2024-02-01"])
@@ -76,6 +78,7 @@ def test_len_days():
 
 # ============= split_three_way =============
 
+
 def test_split_three_way_basic(nav_series, daily_index):
     split = split_three_way(nav_series, train_ratio=0.5, valid_ratio=0.2)
     assert isinstance(split, Split)
@@ -109,6 +112,7 @@ def test_split_three_way_rejects_short_series(daily_index):
 
 # ============= split_by_dates =============
 
+
 def test_split_by_dates_basic(nav_series, daily_index):
     # train_end = 2023-04-30, valid_end = 2023-08-31
     train_end = daily_index[80]  # 2023-04-04 approx
@@ -133,6 +137,7 @@ def test_split_by_dates_rejects_invalid_order(nav_series, daily_index):
 
 # ============= walk_forward_windows =============
 
+
 def test_walk_forward_windows_count(nav_series):
     windows = walk_forward_windows(nav_series, n_windows=3, train_ratio=0.6)
     assert len(windows) == 3
@@ -152,7 +157,10 @@ def test_walk_forward_windows_advance(nav_series, daily_index):
 
 def test_walk_forward_windows_with_purge(nav_series, daily_index):
     windows = walk_forward_windows(
-        nav_series, n_windows=2, train_ratio=0.5, purge_days=5,
+        nav_series,
+        n_windows=2,
+        train_ratio=0.5,
+        purge_days=5,
     )
     for w in windows:
         assert w.gap is not None
@@ -162,7 +170,10 @@ def test_walk_forward_windows_with_purge(nav_series, daily_index):
 
 def test_walk_forward_windows_no_purge(nav_series):
     windows = walk_forward_windows(
-        nav_series, n_windows=2, train_ratio=0.5, purge_days=0,
+        nav_series,
+        n_windows=2,
+        train_ratio=0.5,
+        purge_days=0,
     )
     for w in windows:
         assert w.gap is None
@@ -185,6 +196,7 @@ def test_walk_forward_windows_rejects_short_series(daily_index):
 
 # ============= date_range_for =============
 
+
 def test_date_range_for_subsets(nav_series, daily_index):
     split = split_three_way(nav_series, train_ratio=0.5, valid_ratio=0.2)
     sub = date_range_for(nav_series, split.train)
@@ -194,6 +206,7 @@ def test_date_range_for_subsets(nav_series, daily_index):
 
 
 # ============= Window labels =============
+
 
 def test_walk_forward_label():
     w = WalkForwardWindow(

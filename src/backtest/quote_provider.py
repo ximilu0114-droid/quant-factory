@@ -7,24 +7,27 @@
 
 完全绕开 D.features / joblib。
 """
+
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 # 让 `from src.xxx import ...` 能工作
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from typing import Iterable
 
 import numpy as np
 import pandas as pd
 from loguru import logger
 
+from src.data_access import DataAccessDenied, DateWindow, DevDataSession
 from src.utils.qlib_init import QLIB_STATE_LOCK, init_qlib
-from src.utils.paths import QLIB_DIR
+
+MAX_QUOTE_MATRIX_ROWS = 300_000
 
 
 class FileQuoteProvider:
@@ -49,10 +52,10 @@ class FileQuoteProvider:
         "pe",
         "pb",
     )
-    OPTIONAL_FIELDS = ("open_volume",)
+    OPTIONAL_FIELDS = ("open_volume", "up_limit", "down_limit")
     CRITICAL_FIELDS = ("open", "close", "volume")
 
-    FIELD_ALIASES = {
+    FIELD_ALIASES: ClassVar[dict[str, tuple[str, ...]]] = {
         # 旧版转换器把 Tushare 复权因子写成 adj_factor；读取时兼容旧数据，
         # 新版转换器会同时写入标准的 factor 字段。
         "factor": ("factor", "adj_factor"),
@@ -63,22 +66,19 @@ class FileQuoteProvider:
         codes: list[str],
         start_time: str | pd.Timestamp,
         end_time: str | pd.Timestamp,
-        provider_uri: str | Path | None = None,
+        data_session: DevDataSession,
         coverage_start_time: str | pd.Timestamp | None = None,
     ) -> None:
-        self.provider_uri = Path(provider_uri or QLIB_DIR).expanduser().resolve()
-        with QLIB_STATE_LOCK:
-            init_qlib(provider_uri=self.provider_uri, region="cn")
-
-            # 延迟 import：必须在 init_qlib 之后
-            from qlib.data.storage.file_storage import (
-                FileCalendarStorage,
-                FileFeatureStorage,
-            )
-
-            self._FileFeatureStorage = FileFeatureStorage
-            self._FileCalendarStorage = FileCalendarStorage
-
+        if not isinstance(data_session, DevDataSession):
+            raise DataAccessDenied("FileQuoteProvider 缺少 DEV data session")
+        requested_window = DateWindow(
+            pd.Timestamp(start_time).date(),
+            pd.Timestamp(end_time).date(),
+        )
+        if not data_session.window.contains(requested_window):
+            raise DataAccessDenied("FileQuoteProvider 请求窗口越出 DEV data session 授权范围")
+        self.data_session = data_session
+        self.provider_uri = data_session.qlib_root()
         self.codes = list(codes)
         self.start_time = pd.Timestamp(start_time)
         self.end_time = pd.Timestamp(end_time)
@@ -89,6 +89,47 @@ class FileQuoteProvider:
             raise ValueError("coverage_start_time 不能早于行情加载起点")
         if self.coverage_start_time > self.end_time:
             raise ValueError("coverage_start_time 不能晚于 end_time")
+
+        # Qlib init and FileStorage may open several paths internally. Validate
+        # every existing component the provider can reach before initialization.
+        self._authorize_qlib_layout()
+        with QLIB_STATE_LOCK:
+            init_qlib(data_session=self.data_session, region="cn")
+
+            # 延迟 import：必须在 init_qlib 之后
+            from qlib.data.storage.file_storage import (
+                FileCalendarStorage,
+                FileFeatureStorage,
+            )
+
+            self._FileFeatureStorage = FileFeatureStorage
+            self._FileCalendarStorage = FileCalendarStorage
+
+    def _authorize_qlib_layout(self) -> None:
+        """Reject path indirection before Qlib or a storage object can open it."""
+        root = self.provider_uri
+        required = ("calendars/day.txt",)
+        for relative in required:
+            self.data_session.qlib_resource(relative)
+
+        optional_paths = ["instruments/all.txt"]
+        fields = {*self.REQUIRED_FIELDS, *self.OPTIONAL_FIELDS}
+        for aliases in self.FIELD_ALIASES.values():
+            fields.update(aliases)
+        for code in self.codes:
+            instrument_dir = Path("features") / code.lower()
+            candidate_dir = root / instrument_dir
+            if candidate_dir.exists() or candidate_dir.is_symlink():
+                self.data_session.qlib_resource(instrument_dir)
+            for field in fields:
+                relative = instrument_dir / f"{field.lower()}.day.bin"
+                candidate = root / relative
+                if candidate.exists() or candidate.is_symlink():
+                    optional_paths.append(relative.as_posix())
+        for relative in optional_paths:
+            candidate = root / relative
+            if candidate.exists() or candidate.is_symlink():
+                self.data_session.qlib_resource(relative)
 
     def _read_field(self, code: str, field: str) -> pd.Series:
         """读单只股票单字段的 pd.Series（index=datetime）。"""
@@ -114,12 +155,14 @@ class FileQuoteProvider:
 
     def build_quote_df(self) -> pd.DataFrame:
         """构造 Qlib 期望的 quote_df，并在整个读取期间锁定数据源。"""
+        verified_root = self.data_session.qlib_root()
+        if verified_root != self.provider_uri:
+            raise DataAccessDenied("Qlib root 与已授权 session 不一致")
         with QLIB_STATE_LOCK:
             # Provider 的构造和读取可能被其他 Provider 穿插；实际读取前必须
             # 重新激活自己的目录，不能假定构造时的全局 Qlib 状态仍然有效。
-            provider_uri = getattr(self, "provider_uri", None)
-            if provider_uri is not None:
-                init_qlib(provider_uri=provider_uri, region="cn")
+            if getattr(self, "provider_uri", None) is not None:
+                init_qlib(data_session=self.data_session, region="cn")
             return self._build_quote_df_locked()
 
     def _build_quote_df_locked(self) -> pd.DataFrame:
@@ -130,6 +173,23 @@ class FileQuoteProvider:
         full_cal = self._build_calendar()
         if len(full_cal) == 0:
             raise ValueError("Calendar 为空")
+        requested_cal = full_cal[(full_cal >= self.start_time) & (full_cal <= self.end_time)]
+        if len(requested_cal) == 0:
+            raise ValueError(
+                "Qlib calendar 与请求区间没有交集："
+                f"{self.start_time.date()} ~ {self.end_time.date()}"
+            )
+        requested_rows = len(requested_cal) * len(self.codes)
+        if requested_rows > MAX_QUOTE_MATRIX_ROWS:
+            raise ValueError(
+                f"行情矩阵需要 {requested_rows} 行，超过轻量运行上限 "
+                f"{MAX_QUOTE_MATRIX_ROWS}；请缩短日期或减少股票池"
+            )
+        first_position = int(full_cal.get_indexer(requested_cal[:1])[0])
+        last_position = int(full_cal.get_indexer(requested_cal[-1:])[0])
+        # 仅额外保留窗口前一个交易日，用于复权前收和
+        # change 派生；该行在返回策略前会被裁掉。
+        working_cal = full_cal[max(first_position - 1, 0) : last_position + 1]
 
         # 1. 读每只股票每字段的数据
         records: dict[str, pd.DataFrame] = {}
@@ -141,7 +201,7 @@ class FileQuoteProvider:
                 series = self._read_field(code, field)
                 code_sources[field] = not series.empty
                 if series.empty:
-                    rows[f"${field}"] = pd.Series(np.nan, index=full_cal)
+                    rows[f"${field}"] = pd.Series(np.nan, index=working_cal)
                     continue
                 # series 的 index 是 RangeIndex(start_idx, ...)，从 bin 文件里读出的
                 # 我们需要把 index 替换成 full_cal 的对应位置
@@ -159,12 +219,16 @@ class FileQuoteProvider:
                         else:
                             new_index = full_cal[:0]
                     series.index = new_index
-                # 重索引到全 calendar
-                rows[f"${field}"] = series.reindex(full_cal)
+                # 只展开请求窗口及一个前置交易日，避免长快照
+                # 在小内存机器上构造与本次回测无关的全日历矩阵。
+                rows[f"${field}"] = series.reindex(working_cal)
             df = pd.DataFrame(rows)
             df["instrument"] = code
             # 记录“该证券是否有因子数据源”，而不是在合并后窥看未来区间来判断。
             df["_factor_source_available"] = code_sources["factor"]
+            # 前收可能在后面由复权因子反推。必须保留原始来源身份，
+            # 否则公司行动对账会拿同一个因子同时生成证据和结论。
+            df["_pre_close_source_available"] = code_sources["pre_close"]
             records[code] = df
             source_availability[code] = code_sources
 
@@ -179,19 +243,14 @@ class FileQuoteProvider:
         # 也会漏记公司行动。
         all_df = all_df.sort_index()
         raw_factor = pd.to_numeric(all_df["$factor"], errors="coerce")
-        valid_raw_factor = raw_factor.where(
-            np.isfinite(raw_factor) & raw_factor.gt(0)
-        )
+        valid_raw_factor = raw_factor.where(np.isfinite(raw_factor) & raw_factor.gt(0))
         filled_factor = valid_raw_factor.groupby(level="instrument").ffill()
-        active_quote = (
-            pd.to_numeric(all_df["$open"], errors="coerce").gt(0)
-            | pd.to_numeric(all_df["$close"], errors="coerce").gt(0)
-        )
+        active_quote = pd.to_numeric(all_df["$open"], errors="coerce").gt(0) | pd.to_numeric(
+            all_df["$close"], errors="coerce"
+        ).gt(0)
         # 整只证券都没有因子时才按“不复权”处理。若只是前段缺失，则保留 NaN，
         # 这样不会在首个可用因子日凭空制造一次公司行动。
-        factor_source_available = all_df.pop(
-            "_factor_source_available"
-        ).astype(bool)
+        factor_source_available = all_df.pop("_factor_source_available").astype(bool)
         factor_observed = valid_raw_factor.notna()
         factor_value = filled_factor.where(~active_quote, valid_raw_factor)
         all_df["factor_source_available"] = factor_source_available
@@ -217,12 +276,17 @@ class FileQuoteProvider:
         derived_pre_close = derived_pre_close.where(
             np.isfinite(derived_pre_close) & (derived_pre_close > 0)
         )
+        pre_close_source_available = all_df.pop("_pre_close_source_available").astype(bool)
+        official_pre_close = pd.to_numeric(all_df["$pre_close"], errors="coerce")
+        pre_close_observed = np.isfinite(official_pre_close) & official_pre_close.gt(0)
+        all_df["pre_close_source_available"] = pre_close_source_available
+        all_df["pre_close_observed"] = pre_close_observed
+        all_df["pre_close_derived"] = ~pre_close_observed & derived_pre_close.notna()
         if "$pre_close" not in all_df.columns:
             all_df["$pre_close"] = derived_pre_close
         else:
-            official_pre_close = pd.to_numeric(all_df["$pre_close"], errors="coerce")
             all_df["$pre_close"] = all_df["$pre_close"].where(
-                np.isfinite(official_pre_close) & (official_pre_close > 0),
+                pre_close_observed,
                 derived_pre_close,
             )
         pre_close = all_df["$pre_close"]
@@ -261,9 +325,7 @@ class FileQuoteProvider:
             "coverage_start_time",
             self.start_time,
         )
-        coverage_df = all_df[
-            all_df.index.get_level_values("datetime") >= coverage_start
-        ]
+        coverage_df = all_df[all_df.index.get_level_values("datetime") >= coverage_start]
         coverage: dict[str, dict[str, object]] = {}
         fatal_issues: list[str] = []
         for code in self.codes:
@@ -273,29 +335,19 @@ class FileQuoteProvider:
                 fatal_issues.append(f"{code}: 请求区间无任何记录")
                 continue
 
-            valid_open = pd.to_numeric(
-                code_df["$open"], errors="coerce"
-            ).gt(0)
-            valid_close = pd.to_numeric(
-                code_df["$close"], errors="coerce"
-            ).gt(0)
-            valid_volume = pd.to_numeric(
-                code_df["$volume"], errors="coerce"
-            ).notna()
+            valid_open = pd.to_numeric(code_df["$open"], errors="coerce").gt(0)
+            valid_close = pd.to_numeric(code_df["$close"], errors="coerce").gt(0)
+            valid_volume = pd.to_numeric(code_df["$volume"], errors="coerce").notna()
             active = valid_open & valid_close
             market_activity = valid_open | valid_close
             missing_sources = [
-                field
-                for field in self.CRITICAL_FIELDS
-                if not source_availability[code][field]
+                field for field in self.CRITICAL_FIELDS if not source_availability[code][field]
             ]
             missing_open_rows = int((valid_close & ~valid_open).sum())
             missing_close_rows = int((valid_open & ~valid_close).sum())
-            missing_volume_rows = int(
-                (market_activity & ~valid_volume).sum()
-            )
+            missing_volume_rows = int((market_activity & ~valid_volume).sum())
             coverage[code] = {
-                "rows": int(len(code_df)),
+                "rows": len(code_df),
                 "active_rows": int(active.sum()),
                 "missing_critical_sources": missing_sources,
                 "close_without_open_rows": missing_open_rows,

@@ -1,9 +1,16 @@
 import builtins
+import json
+import subprocess
+import sys
+import venv
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
+from src.backtest.signals import ClassStrategy, StrategyExecutionError
+from src.strategy_factory import validator as validator_module
 from src.strategy_factory.generator import generate_strategy
 from src.strategy_factory.validator import (
     ast_check,
@@ -157,6 +164,63 @@ def test_sandbox_compatibility_path_allows_safe_numeric_setup() -> None:
     assert result.ok, result.error or result.issues
 
 
+def test_sandbox_times_out_infinite_loop() -> None:
+    result = sandbox_run("while True:\n    pass", timeout=1)
+
+    assert not result.ok
+    assert "超时" in result.error
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists(),
+    reason="macOS Seatbelt regression",
+)
+def test_sandbox_can_launch_clean_venv_interpreter_below_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    isolated = tmp_path / "isolated-venv"
+    venv.EnvBuilder(with_pip=False, symlinks=False).create(isolated)
+    python = isolated / "bin/python"
+    assert not python.is_symlink()
+    worker = tmp_path / "worker"
+    worker.mkdir()
+
+    monkeypatch.setattr(validator_module.sys, "executable", str(python))
+    monkeypatch.setattr(validator_module.sys, "prefix", str(isolated))
+    command = validator_module._sandbox_command(worker, "print('CLEAN_VENV_OK')")
+    assert command[0] == "/usr/bin/sandbox-exec"
+    completed = subprocess.run(
+        command,
+        check=False,
+        cwd=worker,
+        env=validator_module._child_environment(),
+        capture_output=True,
+        timeout=10,
+    )
+
+    assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+    assert completed.stdout.strip() == b"CLEAN_VENV_OK"
+    profile = validator_module._sandbox_profile(worker)
+    assert f'(subpath "{Path.home()}")' in profile
+    assert f'(require-not (subpath "{isolated.resolve()}"))' in profile
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import socket\n\ndef factor_func(df):\n    return df['$close']",
+        "def factor_func(df):\n    return df['$close'].shift(-1)",
+        "def factor_func(df):\n    return df['$close'].fillna(method='bfill')",
+        "def factor_func(df):\n    return df['$close'].interpolate()",
+    ],
+)
+def test_generated_factor_rejects_network_and_future_lookahead(code: str) -> None:
+    result = validate_factor_func(code)
+
+    assert not result.ok
+
+
 def test_strategy_base_is_injected_before_generated_class_definition() -> None:
     code = """
 import pandas as pd
@@ -186,16 +250,35 @@ class SafeStrategy(Strategy):
         self.weight = 1.0
 
     def generate_target(self, trade_date, current_holdings, history, cash):
+        _ = history["$close"]
         instruments = history.index.get_level_values("instrument").unique()
         return {str(instruments[0]): self.weight}
 """
+
+    response = json.dumps(
+        {
+            "schema_version": 1,
+            "form": "class",
+            "code": code,
+            "contract": {
+                "required_fields": ["$close"],
+                "max_signal_lookback_sessions": 1,
+                "signal_time": "close",
+                "execution_time": "next_open",
+                "rebalance_every_sessions": 1,
+                "max_holding_sessions": None,
+                "selection_count": 1,
+                "parameter_constraints": {},
+            },
+        }
+    )
 
     class FakeClient:
         backend = "fake"
         model = "fake-1"
 
         def chat(self, *args, **kwargs):
-            return SimpleNamespace(content=code, model=self.model)
+            return SimpleNamespace(content=response, model=self.model)
 
     def forbidden_main_exec(*args, **kwargs):
         raise AssertionError("generated code was exec'd in the main process")
@@ -208,6 +291,7 @@ class SafeStrategy(Strategy):
     )
 
     assert generated.validation.ok, generated.error
+    assert generated.artifact is not None
     history = pd.DataFrame(
         {"$close": [10.0]},
         index=pd.MultiIndex.from_tuples(
@@ -221,3 +305,44 @@ class SafeStrategy(Strategy):
         history,
         1_000_000.0,
     ) == {"A": 1.0}
+
+
+def test_generated_class_cannot_exceed_declared_selection_count() -> None:
+    class TooMany:
+        def generate_target(self, **kwargs):
+            return {"A": 0.5, "B": 0.5}
+
+    strategy = ClassStrategy(TooMany(), selection_count=1)
+
+    with pytest.raises(StrategyExecutionError, match="selection_count"):
+        strategy.generate_target(pd.Timestamp("2024-01-01"), {}, pd.DataFrame(), 1_000.0)
+
+
+def test_generated_class_uses_explicit_validated_constructor_parameters() -> None:
+    code = """
+class ParameterStrategy(Strategy):
+    def __init__(self, weight=0.1):
+        self.weight = weight
+
+    def generate_target(self, trade_date, current_holdings, history, cash):
+        instrument = str(history.index.get_level_values("instrument")[0])
+        return {instrument: self.weight}
+"""
+    history = pd.DataFrame(
+        {"$close": [10.0]},
+        index=pd.MultiIndex.from_tuples(
+            [(pd.Timestamp("2024-01-01"), "A")],
+            names=["datetime", "instrument"],
+        ),
+    )
+    strategy = ClassStrategy(
+        code,
+        constructor_params={"weight": 0.4},
+        selection_count=1,
+    )
+
+    assert strategy.generate_target(pd.Timestamp("2024-01-01"), {}, history, 1_000.0) == {"A": 0.4}
+
+    invalid = ClassStrategy(code, constructor_params={"_secret": "bad"})
+    with pytest.raises(StrategyExecutionError, match="构造参数名"):
+        invalid.generate_target(pd.Timestamp("2024-01-01"), {}, history, 1_000.0)

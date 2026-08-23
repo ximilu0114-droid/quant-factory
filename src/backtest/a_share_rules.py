@@ -6,12 +6,12 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
-from functools import lru_cache
+from decimal import ROUND_HALF_UP, Decimal
+from enum import IntEnum
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -89,6 +89,23 @@ GEM_REFORM_DATE = date(2020, 8, 24)
 DEFAULT_PRICE_TICK = 0.01
 DEFAULT_PRICE_TOLERANCE = 1e-3
 DEFAULT_CHANGE_TOLERANCE = 1e-4
+
+
+class MarketDataState(IntEnum):
+    """日频行情与证券生命周期组合后的互斥状态。
+
+    在没有已批准停复牌数据源时，全日无行情只能标为
+    ``UNKNOWN_NO_QUOTE``，不得自行解释为停牌。
+    """
+
+    ACTIVE = 1
+    NOT_LISTED = 2
+    DELISTED = 3
+    UNKNOWN_NO_QUOTE = 4
+    UNKNOWN_NO_OPEN = 5
+    INVALID_NO_CLOSE = 6
+    SUSPENDED = 7
+
 
 # 上市初期不设涨跌幅的交易日数。
 NO_LIMIT_INITIAL_DAYS = {
@@ -291,15 +308,13 @@ def calculate_limit_prices(
     tick = Decimal(str(float(price_tick)))
     # Qlib bin 常以 float32 存价格，先把前收量化回合法价格档位，避免
     # 10.15 被表示成 10.149999… 后在涨跌停中点少算一分钱。
-    price = (
-        (Decimal(str(float(pre_close))) / tick)
-        .quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        * tick
-    )
-    up = price * (Decimal("1") + Decimal(str(float(up_threshold)))) / tick
-    down = price * (Decimal("1") - Decimal(str(float(down_threshold)))) / tick
-    up_price = up.quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
-    down_price = down.quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
+    price = (Decimal(str(float(pre_close))) / tick).quantize(
+        Decimal(1), rounding=ROUND_HALF_UP
+    ) * tick
+    up = price * (Decimal(1) + Decimal(str(float(up_threshold)))) / tick
+    down = price * (Decimal(1) - Decimal(str(float(down_threshold)))) / tick
+    up_price = up.quantize(Decimal(1), rounding=ROUND_HALF_UP) * tick
+    down_price = down.quantize(Decimal(1), rounding=ROUND_HALF_UP) * tick
     return float(up_price), float(down_price)
 
 
@@ -352,26 +367,46 @@ def is_limit_down(
 # ============= ST 判定 =============
 
 
-def _load_stock_basic() -> pd.DataFrame:
-    """读 stock_basic 缓存（其中 ST 标记只代表抓取时点）。"""
-    from src.utils.paths import RAW_DIR
-
-    p = RAW_DIR / "stock_basic" / "all.parquet"
-    if not p.exists():
+def _read_parquet_parts(paths: Iterable[Path], *, table: str) -> pd.DataFrame:
+    """只读取调用方已授权的确切 Parquet 对象。"""
+    frames = [pd.read_parquet(path) for path in paths]
+    if not frames:
         return pd.DataFrame()
-    df = pd.read_parquet(p)
+    try:
+        return pd.concat(frames, ignore_index=True)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{table} Parquet shards 无法合并") from exc
+
+
+def _load_stock_basic(paths: Iterable[Path]) -> pd.DataFrame:
+    """合并已授权的 legacy 单文件或逐请求 stock_basic shards。"""
+    df = _read_parquet_parts(paths, table="stock_basic")
+    if df.empty:
+        return df
+    required = {"ts_code", "list_date", "delist_date"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"stock_basic 缺少字段: {sorted(missing)}")
+    codes = df["ts_code"].astype("string").str.strip()
+    if codes.isna().any() or codes.eq("").any():
+        raise ValueError("stock_basic ts_code 不得为空")
+    if codes.duplicated().any():
+        duplicated = sorted(codes[codes.duplicated(keep=False)].unique().tolist())
+        raise ValueError(f"stock_basic 含重复证券: {duplicated[:3]}")
+    df = df.copy()
+    df["ts_code"] = codes
     if "is_st_current" not in df.columns and "name" in df.columns:
         df["is_st_current"] = df["name"].str.contains("ST", na=False)
     return df
 
 
-def is_st_stock(code: str) -> bool:
+def is_st_stock(code: str, stock_basic: pd.DataFrame | None = None) -> bool:
     """根据 stock_basic 名字判断抓取时点是否 ST/*ST。
 
     此函数不能用于历史回测。历史规则应向 :func:`compute_limit_flags`
     注入逐日 ``st_status``。
     """
-    df = _load_stock_basic()
+    df = stock_basic if stock_basic is not None else pd.DataFrame()
     if df.empty:
         return False
     sub = df[df["ts_code"] == code]
@@ -380,9 +415,12 @@ def is_st_stock(code: str) -> bool:
     return bool(sub.iloc[0].get("is_st_current", False))
 
 
-def get_list_date(code: str) -> pd.Timestamp | None:
+def get_list_date(
+    code: str,
+    stock_basic: pd.DataFrame | None = None,
+) -> pd.Timestamp | None:
     """获取上市日期。"""
-    df = _load_stock_basic()
+    df = stock_basic if stock_basic is not None else pd.DataFrame()
     if df.empty:
         return None
     sub = df[df["ts_code"] == code]
@@ -394,11 +432,14 @@ def get_list_date(code: str) -> pd.Timestamp | None:
     return _normalize_date(ld)
 
 
-def _get_list_dates(codes: Iterable[str]) -> dict[str, pd.Timestamp | None]:
-    """一次读取 stock_basic，批量返回上市日期。"""
+def _get_list_dates(
+    codes: Iterable[str],
+    stock_basic: pd.DataFrame | None = None,
+) -> dict[str, pd.Timestamp | None]:
+    """从显式注入的 stock_basic 批量返回上市日期。"""
     requested = [str(code) for code in codes]
     result = dict.fromkeys(requested)
-    df = _load_stock_basic()
+    df = stock_basic if stock_basic is not None else pd.DataFrame()
     if df.empty or not {"ts_code", "list_date"}.issubset(df.columns):
         return result
 
@@ -412,15 +453,101 @@ def _get_list_dates(codes: Iterable[str]) -> dict[str, pd.Timestamp | None]:
     return result
 
 
-@lru_cache(maxsize=1)
-def _load_trading_calendar() -> pd.DatetimeIndex:
-    """合并本地 Tushare 与 Qlib 日历，避免窄区间缓存遮蔽完整日历。"""
-    from src.utils.paths import QLIB_DIR, RAW_DIR
+def _optional_lifecycle_date(value: object, *, field: str, code: str) -> pd.Timestamp | None:
+    if value is None or pd.isna(value) or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        normalized = _normalize_date(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"stock_basic {code} {field} 非法: {value!r}") from exc
+    if pd.isna(normalized):
+        raise ValueError(f"stock_basic {code} {field} 非法: {value!r}")
+    return normalized
 
+
+def _get_security_lifecycle(
+    codes: Iterable[str],
+    stock_basic: pd.DataFrame | None,
+) -> dict[str, tuple[pd.Timestamp | None, pd.Timestamp | None]]:
+    """返回 ``code -> (list_date, delist_date)``；缺失保持 unknown。"""
+    requested = [str(code) for code in codes]
+    result = {code: (None, None) for code in requested}
+    df = stock_basic if stock_basic is not None else pd.DataFrame()
+    if df.empty or "ts_code" not in df.columns:
+        return result
+    if df["ts_code"].astype(str).duplicated().any():
+        raise ValueError("stock_basic 用于生命周期时不得含重复 ts_code")
+    rows = df.set_index(df["ts_code"].astype(str), drop=False)
+    for code in requested:
+        if code not in rows.index:
+            continue
+        row = rows.loc[code]
+        listed = _optional_lifecycle_date(row.get("list_date"), field="list_date", code=code)
+        delisted = _optional_lifecycle_date(
+            row.get("delist_date"),
+            field="delist_date",
+            code=code,
+        )
+        if listed is not None and delisted is not None and delisted < listed:
+            raise ValueError(f"stock_basic {code} delist_date 早于 list_date")
+        result[code] = (listed, delisted)
+    return result
+
+
+def _classify_market_data_states(
+    quote_df: pd.DataFrame,
+    stock_basic: pd.DataFrame | None,
+    suspension_status: pd.Series,
+) -> tuple[np.ndarray, np.ndarray]:
+    """区分已上市无行情、未上市、已退市和部分行情。"""
+    codes_index = quote_df.index.get_level_values("instrument")
+    lifecycle = _get_security_lifecycle(codes_index.unique(), stock_basic)
+    dates = pd.to_datetime(quote_df.index.get_level_values("datetime"))
+    opens = pd.to_numeric(quote_df["$open"], errors="coerce").to_numpy(dtype=float)
+    closes = pd.to_numeric(quote_df["$close"], errors="coerce").to_numpy(dtype=float)
+    valid_open = np.isfinite(opens) & (opens > 0)
+    valid_close = np.isfinite(closes) & (closes > 0)
+    explicitly_suspended = suspension_status.fillna(False).to_numpy(dtype=bool)
+    states = np.full(len(quote_df), int(MarketDataState.UNKNOWN_NO_QUOTE), dtype=np.int8)
+    known = np.zeros(len(quote_df), dtype=bool)
+
+    for position, (raw_day, raw_code) in enumerate(zip(dates, codes_index, strict=True)):
+        if valid_open[position] and valid_close[position]:
+            states[position] = int(MarketDataState.ACTIVE)
+            known[position] = True
+            continue
+        listed, delisted = lifecycle[str(raw_code)]
+        day = pd.Timestamp(raw_day).normalize()
+        if listed is not None and day < listed:
+            states[position] = int(MarketDataState.NOT_LISTED)
+            known[position] = True
+            continue
+        if delisted is not None and day >= delisted:
+            states[position] = int(MarketDataState.DELISTED)
+            known[position] = True
+            continue
+        if explicitly_suspended[position]:
+            states[position] = int(MarketDataState.SUSPENDED)
+            known[position] = True
+            continue
+        if not valid_open[position] and valid_close[position]:
+            states[position] = int(MarketDataState.UNKNOWN_NO_OPEN)
+            continue
+        if valid_open[position] and not valid_close[position]:
+            states[position] = int(MarketDataState.INVALID_NO_CLOSE)
+            continue
+
+    return states, known
+
+
+def _load_trading_calendar(
+    raw_paths: Iterable[Path],
+    qlib_calendar_path: Path | None,
+) -> pd.DatetimeIndex:
+    """合并已授权的 Tushare shards 与 Qlib 交易日历。"""
     calendars: list[pd.DatetimeIndex] = []
-    tushare_path = RAW_DIR / "trade_cal" / "all.parquet"
-    if tushare_path.exists():
-        df = pd.read_parquet(tushare_path)
+    df = _read_parquet_parts(raw_paths, table="trade_cal")
+    if not df.empty:
         if "is_open" in df.columns:
             is_open = pd.to_numeric(df["is_open"], errors="coerce").fillna(0)
             df = df[is_open.eq(1)]
@@ -430,9 +557,11 @@ def _load_trading_calendar() -> pd.DatetimeIndex:
                 calendars.append(pd.DatetimeIndex(values.dropna()).normalize())
                 break
 
-    qlib_path = QLIB_DIR / "calendars" / "day.txt"
-    if qlib_path.exists():
-        values = pd.to_datetime(pd.read_csv(qlib_path, header=None).iloc[:, 0], errors="coerce")
+    if qlib_calendar_path is not None:
+        values = pd.to_datetime(
+            pd.read_csv(qlib_calendar_path, header=None).iloc[:, 0],
+            errors="coerce",
+        )
         calendars.append(pd.DatetimeIndex(values.dropna()).normalize())
 
     if not calendars:
@@ -441,17 +570,14 @@ def _load_trading_calendar() -> pd.DatetimeIndex:
     return pd.DatetimeIndex(combined).dropna().unique().sort_values()
 
 
-@lru_cache(maxsize=1)
-def _load_st_status_history() -> pd.DataFrame:
+def _load_st_status_history(raw_root: Path) -> pd.DataFrame:
     """读取可选的逐日 ST 状态缓存。
 
     约定路径为 ``data/raw/st_status/all.parquet``，至少包含
     ``ts_code``、``trade_date``、``is_st``。没有缓存时返回空表，
     调用方必须把状态标成 unknown，不能回退到当前股票名称。
     """
-    from src.utils.paths import RAW_DIR
-
-    path = RAW_DIR / "st_status" / "all.parquet"
+    path = raw_root / "st_status" / "all.parquet"
     if not path.exists():
         return pd.DataFrame()
     df = pd.read_parquet(path)
@@ -496,7 +622,7 @@ def _status_mapping(
             raise ValueError("st_status DataFrame 需要 (trade_date, ts_code) 列或 MultiIndex")
     elif isinstance(status, pd.Series):
         if not isinstance(status.index, pd.MultiIndex):
-            raise ValueError("st_status Series 必须使用 (datetime, instrument) MultiIndex")
+            raise TypeError("st_status Series 必须使用 (datetime, instrument) MultiIndex")
         items = status.items()
     elif isinstance(status, Mapping):
         items = status.items()
@@ -519,10 +645,6 @@ def _resolve_st_status(
     if st_status is None and "is_st" in quote_df.columns:
         values = [_to_nullable_bool(value) for value in quote_df["is_st"]]
         return pd.Series(values, index=quote_df.index, dtype="boolean")
-
-    if st_status is None:
-        cached = _load_st_status_history()
-        st_status = cached if not cached.empty else None
 
     if st_status is None:
         return pd.Series(pd.NA, index=quote_df.index, dtype="boolean")
@@ -566,18 +688,26 @@ def compute_limit_flags(
     quote_df: pd.DataFrame,
     *,
     st_status: pd.Series | pd.DataFrame | Mapping | None = None,
+    suspension_status: pd.Series | pd.DataFrame | Mapping | None = None,
+    stock_basic: pd.DataFrame | None = None,
     trading_calendar: Iterable[pd.Timestamp | date | str] | None = None,
     price_tick: float = DEFAULT_PRICE_TICK,
     price_tolerance: float = DEFAULT_PRICE_TOLERANCE,
-    unknown_st_policy: Literal["assume_non_st", "block", "raise"] = "assume_non_st",
+    unknown_st_policy: Literal["assume_non_st", "block", "raise"] = "block",
 ) -> pd.DataFrame:
     """添加开盘成交限制和收盘涨跌停状态。
 
     Args:
         quote_df: MultiIndex (datetime, instrument)，至少含 ``$open``、``$close``。
             若有官方 ``$pre_close`` 会优先使用，否则使用上一有效 ``$close``。
+            若同时有官方 ``$up_limit``/``$down_limit``，直接使用盘前发布的实际
+            涨跌停价；只有缺失时才回退到板块/ST/上市阶段规则推导。
         st_status: 可选逐日 ST 状态。可传 MultiIndex Series、DataFrame 或
             ``{(date, code): bool}``；也可直接在 quote_df 放 ``is_st`` 列。
+        suspension_status: 可选逐日已观测停复牌状态。``True`` 表示
+            Tushare ``suspend_d`` 明确 S 事件，``False`` 表示 R 事件；
+            缺行必须保留 ``pd.NA``，不得猜成未停牌。
+        stock_basic: 经数据网关读取后显式注入的上市日期元数据。
         trading_calendar: 完整交易日历，用于计算上市后第几个交易日。
         price_tick: 价格最小变动单位。
         price_tolerance: 与涨跌停价比较时的绝对价格容差。
@@ -606,6 +736,14 @@ def compute_limit_flags(
         raise ValueError("unknown_st_policy 必须是 assume_non_st、block 或 raise")
 
     out = quote_df.copy()
+    daily_suspension = _resolve_st_status(out, suspension_status)
+    suspension_known = daily_suspension.notna().to_numpy()
+    suspension_observed = daily_suspension.fillna(False).to_numpy(dtype=bool)
+    market_state_codes, market_state_known = _classify_market_data_states(
+        out,
+        stock_basic,
+        daily_suspension,
+    )
 
     # 当前 stock_basic 名称不能代表历史状态；只接受逐日状态，缺失则保留 unknown。
     daily_st = _resolve_st_status(out, st_status)
@@ -615,12 +753,13 @@ def compute_limit_flags(
         raise ValueError(f"缺少 {unknown_count} 行逐日 ST 状态")
 
     codes_index = out.index.get_level_values("instrument")
-    code_meta = _get_list_dates(codes_index.unique())
+    if stock_basic is None:
+        code_meta = _get_list_dates(codes_index.unique())
+    else:
+        code_meta = _get_list_dates(codes_index.unique(), stock_basic)
 
     if trading_calendar is None:
-        calendar = _load_trading_calendar()
-        if calendar.empty:
-            calendar = _normalize_calendar(out.index.get_level_values("datetime"))
+        calendar = _normalize_calendar(out.index.get_level_values("datetime"))
     else:
         calendar = _normalize_calendar(trading_calendar)
 
@@ -631,6 +770,25 @@ def compute_limit_flags(
     close_unavailable = ~np.isfinite(close_prices)
     open_unavailable = ~np.isfinite(open_prices) | (open_prices <= 0)
     pre_close = _derive_pre_close(out)
+    official_up = pd.to_numeric(
+        out["$up_limit"] if "$up_limit" in out else pd.Series(np.nan, index=out.index),
+        errors="coerce",
+    ).to_numpy(dtype=float)
+    official_down = pd.to_numeric(
+        out["$down_limit"] if "$down_limit" in out else pd.Series(np.nan, index=out.index),
+        errors="coerce",
+    ).to_numpy(dtype=float)
+    official_limit_available = (
+        np.isfinite(official_up)
+        & np.isfinite(official_down)
+        & (official_up > 0)
+        & (official_down > 0)
+        & (official_down <= official_up)
+    )
+    finite_reference = np.isfinite(pre_close) & (pre_close > 0)
+    official_limit_available &= ~finite_reference | (
+        (official_down <= pre_close) & (pre_close <= official_up)
+    )
 
     # 开盘 flag 用于成交，收盘 flag 只用于报告。
     open_limit_up_arr = np.zeros(len(out), dtype=bool)
@@ -658,7 +816,9 @@ def compute_limit_flags(
             listing_rule_known[i] = False
         elif initial_rule_applies:
             listing_session = _get_listing_session_from_index(d, list_date, calendar)
-            if listing_session is None and d.normalize() - list_date.normalize() >= pd.Timedelta(days=30):
+            if listing_session is None and d.normalize() - list_date.normalize() >= pd.Timedelta(
+                days=30
+            ):
                 # 即使本地日历从上市日之后才开始，满 30 个日历日也可确定已越过
                 # 首五个交易日；不应把多年老股永久标成规则未知。
                 listing_session = NO_LIMIT_INITIAL_DAYS[board] + 1
@@ -696,6 +856,11 @@ def compute_limit_flags(
             dn_th,
             price_tick=price_tick,
         )
+        if official_limit_available[i]:
+            up_price = official_up[i]
+            dn_price = official_down[i]
+            if finite_reference[i]:
+                limit_rates[i] = (up_price / pre_close[i]) - 1.0
         limit_up_prices[i] = up_price
         limit_dn_prices[i] = dn_price
         open_limit_up_arr[i] = is_price_limit_up(
@@ -711,13 +876,19 @@ def compute_limit_flags(
             close_prices[i], dn_price, tolerance=price_tolerance
         )
 
-    reference_known = (limit_rates == 0) | (np.isfinite(pre_close) & (pre_close > 0))
-    rule_known = st_known & listing_rule_known & reference_known
+    reference_known = (limit_rates == 0) | finite_reference
+    rule_known = official_limit_available | (st_known & listing_rule_known & reference_known)
     unknown_block = ~rule_known if unknown_st_policy == "block" else np.zeros(len(out), dtype=bool)
+    unsupported_initial_block = unsupported_ipo_first_day & ~official_limit_available
 
     out["is_st"] = daily_st
+    out["market_state_code"] = market_state_codes
+    out["market_state_known"] = market_state_known
+    out["suspension_status_known"] = suspension_known
+    out["suspension_event_observed"] = suspension_observed
     out["st_status_known"] = st_known
     out["limit_rule_known"] = rule_known
+    out["official_limit_available"] = official_limit_available
     out["price_limit_rate"] = limit_rates
     out["limit_up_price"] = limit_up_prices
     out["limit_down_price"] = limit_dn_prices
@@ -727,20 +898,16 @@ def compute_limit_flags(
     out["limit_down"] = close_limit_dn_arr
     # 开盘涨停不能买、开盘跌停不能卖；收盘状态不参与开盘成交判断。
     out["limit_buy"] = (
-        open_limit_up_arr
-        | open_unavailable
-        | unknown_block
-        | unsupported_ipo_first_day
+        open_limit_up_arr | open_unavailable | unknown_block | unsupported_initial_block
     )
     out["limit_sell"] = (
-        open_limit_dn_arr
-        | open_unavailable
-        | unknown_block
-        | unsupported_ipo_first_day
+        open_limit_dn_arr | open_unavailable | unknown_block | unsupported_initial_block
     )
-    out["open_suspended"] = open_unavailable
+    # 只有显式 S 事件才能标记已知停牌；无行情且无 S 证据仍由
+    # market_state=UNKNOWN_NO_* 保守阻断，不伪造停牌原因。
+    out["open_suspended"] = open_unavailable & suspension_observed
     out["close_unavailable"] = close_unavailable
     # 保留旧字段给收盘估值/报告；成交逻辑不得使用它。
-    out["suspended"] = close_unavailable
+    out["suspended"] = open_unavailable & close_unavailable & suspension_observed
 
     return out

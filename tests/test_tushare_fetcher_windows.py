@@ -8,6 +8,16 @@ import pytest
 from src.data_layer import tushare_fetcher
 
 
+@pytest.fixture(autouse=True)
+def _exercise_retained_m1_ingest_algorithms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover helpers retained for M1, not the public M0 gate."""
+    monkeypatch.setattr(
+        tushare_fetcher,
+        "assert_mutable_ingest_available",
+        lambda: None,
+    )
+
+
 class FakeDailyPro:
     def __init__(self):
         self.calls: dict[str, list[dict]] = {
@@ -76,9 +86,7 @@ def test_daily_endpoints_use_complete_windows_and_merge_cache(
     monkeypatch.setattr(
         tushare_fetcher,
         "_load_existing",
-        lambda requested_table: (
-            existing.copy() if requested_table == table else pd.DataFrame()
-        ),
+        lambda requested_table: (existing.copy() if requested_table == table else pd.DataFrame()),
     )
 
     def fake_save(frame: pd.DataFrame, requested_table: str) -> Path:
@@ -97,10 +105,7 @@ def test_daily_endpoints_use_complete_windows_and_merge_cache(
     )
 
     calls = pro.calls[table]
-    assert [
-        (call["start_date"], call["end_date"])
-        for call in calls
-    ] == [
+    assert [(call["start_date"], call["end_date"]) for call in calls] == [
         ("20240101", "20240103"),
         ("20240104", "20240106"),
         ("20240107", "20240108"),
@@ -120,14 +125,14 @@ def test_daily_endpoints_use_complete_windows_and_merge_cache(
         "20240108",
     ]
     assert not result.duplicated(["ts_code", "trade_date"]).any()
-    assert stock_rows.loc[
-        stock_rows["trade_date"].eq("20240103"),
-        "payload",
-    ].item() == 10_003.0
     assert (
-        result.loc[result["ts_code"].eq("999999.SZ"), "payload"].item()
-        == 7.0
+        stock_rows.loc[
+            stock_rows["trade_date"].eq("20240103"),
+            "payload",
+        ].item()
+        == 10_003.0
     )
+    assert result.loc[result["ts_code"].eq("999999.SZ"), "payload"].item() == 7.0
     assert saved["table"] == table
     pd.testing.assert_frame_equal(saved["frame"], result)
 
@@ -164,8 +169,7 @@ def test_incremental_daily_uses_each_security_cache_boundary(
     )
 
     assert [
-        (call["ts_code"], call["start_date"], call["end_date"])
-        for call in pro.calls["daily"]
+        (call["ts_code"], call["start_date"], call["end_date"]) for call in pro.calls["daily"]
     ] == [
         ("000001.SZ", "20240103", "20240105"),
         ("000001.SZ", "20240106", "20240108"),

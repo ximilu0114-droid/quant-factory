@@ -7,9 +7,14 @@
 4. 适配成 Strategy
 5. 返回（Strategy, code, validation_result）
 """
+
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -25,6 +30,11 @@ from src.backtest.signals import (
     ExprStrategy,
     FuncStrategy,
 )
+from src.strategy_factory.artifact import (
+    StrategyArtifact,
+    StrategyArtifactError,
+    build_strategy_artifact,
+)
 from src.strategy_factory.llm_client import LLMClient, create_client
 from src.strategy_factory.validator import (
     ValidationResult,
@@ -33,6 +43,7 @@ from src.strategy_factory.validator import (
     validate_factor_func,
     validate_full_strategy,
 )
+from src.utils.redaction import redact_secrets
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
 
@@ -50,9 +61,10 @@ class GenerationResult:
     model: str
     user_request: str
     error: str = ""
+    artifact: StrategyArtifact | None = None
 
 
-def _load_prompt(form: StrategyForm, user_request: str) -> str:
+def _load_prompt(form: StrategyForm, user_request: str, selection_limit: int = 5) -> str:
     """加载并填充提示词。"""
     fname = {
         "expr": "factor_expr.txt",
@@ -61,7 +73,11 @@ def _load_prompt(form: StrategyForm, user_request: str) -> str:
     }[form]
     p = PROMPT_DIR / fname
     # 用 str.replace 而不是 str.format，避免提示词里的 {code}/{class} 等 dict 字面量被误伤
-    return p.read_text(encoding="utf-8").replace("{user_request}", user_request)
+    return (
+        p.read_text(encoding="utf-8")
+        .replace("{user_request}", user_request)
+        .replace("{top_n}", str(selection_limit))
+    )
 
 
 def _strip_code_block(text: str) -> str:
@@ -80,6 +96,7 @@ def _strip_code_block(text: str) -> str:
 
 # ============= 主入口 =============
 
+
 def generate_strategy(
     user_request: str,
     form: StrategyForm = "func",
@@ -93,7 +110,7 @@ def generate_strategy(
         user_request: 用户的策略需求（自然语言）
         form: 产出形态 - "expr" / "func" / "class"
         backend: LLM backend - "openai" / "anthropic" / "deepseek" / "qwen" / "mock"
-        top_n: 选股数量
+        top_n: 策略可声明的最大选股数量（实际数量由 artifact 决定）
         client: 自定义 client（None=自动创建）
     """
     if client is None:
@@ -102,27 +119,62 @@ def generate_strategy(
         if hasattr(client, "set_form"):
             client.set_form(form)
 
-    prompt = _load_prompt(form, user_request)
+    prompt = _load_prompt(form, user_request, top_n)
     logger.info(f"📝 提示词 ({form}): {len(prompt)} 字符")
 
     # 调 LLM
     logger.info(f"🤖 调用 LLM ({client.backend}) ...")
+    call_error: str | None = None
     try:
-        # 在 system 里追加 form 提示（让 LLM 知道）
         resp = client.chat(
             prompt,
-            system=f"请只返回代码，不要解释。form={form}",
-            temperature=0.7, max_tokens=2048,
+            system=f"只返回严格 StrategyArtifact JSON，不要解释。form={form}",
+            temperature=0.7,
+            max_tokens=2048,
         )
     except Exception as e:  # noqa: BLE001 - LLM backend exceptions are not uniform.
-        logger.error(f"LLM 调用失败: {e}")
+        call_error = redact_secrets(e)
+        resp = None
+    if call_error is not None:
+        # Log outside the provider exception handler.  A failing logging sink
+        # must not print the active exception traceback containing credentials.
+        logger.error(f"LLM 调用失败: {call_error}")
         return GenerationResult(
-            form=form, code="", strategy=None, validation=ValidationResult(ok=False, error=str(e)),
-            backend=client.backend, model=getattr(client, "model", ""), user_request=user_request,
-            error=str(e),
+            form=form,
+            code="",
+            strategy=None,
+            validation=ValidationResult(ok=False, error=call_error),
+            backend=client.backend,
+            model=getattr(client, "model", ""),
+            user_request=user_request,
+            error=call_error,
+        )
+    assert resp is not None
+
+    try:
+        artifact = build_strategy_artifact(
+            resp.content,
+            expected_form=form,
+            backend=client.backend,
+            model=resp.model,
+            prompt=prompt,
+            selection_limit=top_n,
+        )
+    except StrategyArtifactError as exc:
+        safe_error = redact_secrets(exc)
+        logger.warning(f"❌ StrategyArtifact 拒绝: {safe_error}")
+        return GenerationResult(
+            form=form,
+            code="",
+            strategy=None,
+            validation=ValidationResult(ok=False, error=safe_error),
+            backend=client.backend,
+            model=resp.model,
+            user_request=user_request,
+            error=safe_error,
         )
 
-    code = _strip_code_block(resp.content)
+    code = artifact.code
     logger.info(f"📄 生成代码 ({len(code)} 字符): {code[:200]}{'...' if len(code) > 200 else ''}")
 
     # 校验
@@ -136,42 +188,74 @@ def generate_strategy(
     if not validation.ok:
         logger.warning(f"❌ 校验失败: {validation.error or validation.issues}")
         return GenerationResult(
-            form=form, code=code, strategy=None, validation=validation,
-            backend=client.backend, model=resp.model, user_request=user_request,
+            form=form,
+            code=code,
+            strategy=None,
+            validation=validation,
+            backend=client.backend,
+            model=resp.model,
+            user_request=user_request,
             error=validation.error or "; ".join(validation.issues),
         )
 
     # 适配成 Strategy
     try:
         if form == "expr":
-            strategy = ExprStrategy(code, top_n=top_n)
+            strategy = ExprStrategy(
+                code,
+                top_n=artifact.contract.selection_count,
+                rebalance_every_sessions=artifact.contract.rebalance_every_sessions,
+            )
         elif form == "func":
             # 源码保留为数据，验证期和回测期都只在受限子进程执行。
-            strategy = FuncStrategy(code, top_n=top_n)
+            strategy = FuncStrategy(
+                code,
+                top_n=artifact.contract.selection_count,
+                rebalance_every_sessions=artifact.contract.rebalance_every_sessions,
+            )
         else:  # class
             class_name = (
                 validation.parsed
                 if isinstance(validation.parsed, str)
                 else get_strategy_class_name(code)
             )
-            strategy = ClassStrategy(code, class_name=class_name)
+            strategy = ClassStrategy(
+                code,
+                class_name=class_name,
+                rebalance_every_sessions=artifact.contract.rebalance_every_sessions,
+                selection_count=artifact.contract.selection_count,
+            )
+        strategy.strategy_artifact = artifact
     except Exception as e:  # noqa: BLE001 - return a structured generation failure.
-        logger.error(f"适配失败: {e}")
+        safe_error = redact_secrets(e)
+        logger.error(f"适配失败: {safe_error}")
         return GenerationResult(
-            form=form, code=code, strategy=None,
-            validation=ValidationResult(ok=False, error=str(e)),
-            backend=client.backend, model=resp.model, user_request=user_request,
-            error=str(e),
+            form=form,
+            code=code,
+            strategy=None,
+            validation=ValidationResult(ok=False, error=safe_error),
+            backend=client.backend,
+            model=resp.model,
+            user_request=user_request,
+            error=safe_error,
+            artifact=artifact,
         )
 
     logger.info("✅ 策略生成成功")
     return GenerationResult(
-        form=form, code=code, strategy=strategy, validation=validation,
-        backend=client.backend, model=resp.model, user_request=user_request,
+        form=form,
+        code=code,
+        strategy=strategy,
+        validation=validation,
+        backend=client.backend,
+        model=resp.model,
+        user_request=user_request,
+        artifact=artifact,
     )
 
 
 # ============= 批量生成 =============
+
 
 def generate_batch(
     user_requests: list[tuple[str, StrategyForm]],
@@ -185,3 +269,45 @@ def generate_batch(
         r = generate_strategy(req, form=form, backend=backend, top_n=top_n)
         results.append(r)
     return results
+
+
+def save_strategy_artifact(result: GenerationResult, root: str | Path) -> Path:
+    """Atomically persist one validated artifact without raw prompt/response or secrets."""
+    if result.artifact is None or result.strategy is None or not result.validation.ok:
+        raise ValueError("只有完整通过验证的 StrategyArtifact 才能保存")
+    parent = Path(root)
+    parent.mkdir(parents=True, exist_ok=True)
+    final = parent / result.artifact.artifact_hash
+    payload = {
+        "strategy_artifact": result.artifact.to_dict(),
+        "generation": {
+            "user_request_hash": hashlib.sha256(result.user_request.encode("utf-8")).hexdigest(),
+            "validation_ok": True,
+            "validation_issues": list(result.validation.issues),
+        },
+    }
+    encoded = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n"
+    )
+    if final.exists():
+        existing = final / "strategy_artifact.json"
+        if not existing.is_file() or existing.read_text(encoding="utf-8") != encoded:
+            raise RuntimeError("StrategyArtifact hash 目录已存在但内容不一致")
+        return final
+    with tempfile.TemporaryDirectory(prefix=".strategy-artifact-", dir=parent) as tmp:
+        staging = Path(tmp)
+        (staging / "strategy_artifact.json").write_text(encoded, encoding="utf-8")
+        try:
+            os.rename(staging, final)
+        except FileExistsError:
+            existing = final / "strategy_artifact.json"
+            if not existing.is_file() or existing.read_text(encoding="utf-8") != encoded:
+                raise RuntimeError("并发 StrategyArtifact 发布冲突") from None
+    return final

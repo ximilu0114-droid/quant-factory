@@ -2,7 +2,7 @@
 
 ## 任务
 
-请根据以下信息，**只输出一个 Qlib Alpha 表达式**（一行），不要解释、不要 markdown 包装。
+请根据以下信息生成一个 Qlib Alpha 表达式策略产物。**只输出严格 JSON**，不要解释、不要 markdown 包装。
 
 ## Qlib 0.9.7 兼容算子白名单
 
@@ -35,14 +35,32 @@
 1. 表达式必须能在 Qlib 中直接使用（用 `$字段` 引用，调用算子）
 2. 所有窗口 n 必须直接写成有限整数字面量，不能由字段或表达式动态计算；`Ref`、`Delta` 的 n >= 0，其余窗口 n > 0。Qlib 中 `Ref(x, 0)` 表示首个样本值，`Delta(x, 0)` 表示相对首个样本的差值
 3. 输出按信号强度从大到小排序：因子值越大，越值得买入
-4. 调仓频率：日频
-5. 选股数量：每日最多 10 只（TopK）
+4. 调仓频率、持有上限和选股数量属于策略，必须在 contract 中声明
+5. `selection_count` 不得超过 {top_n}
 
-## 输出格式
+## 输出格式（严格 JSON）
 
-只输出一行表达式（不要换行、不要 markdown 注释）：
+顶层字段必须精确为 `schema_version/form/code/contract`。`code` 是一行表达式。
+`required_fields` 必须与表达式实际字段精确一致；`max_signal_lookback_sessions` 必须覆盖
+所有窗口；无参数也必须声明空的 `parameter_constraints`。当前支持 close 信号和
+next_open 执行，策略必须显式声明。无限持有写 null。
 
-例：`($close - Mean($close, 20)) / Std($close, 20)`
+示例结构：
+{
+  "schema_version": 1,
+  "form": "expr",
+  "code": "($close - Mean($close, 20)) / Std($close, 20)",
+  "contract": {
+    "required_fields": ["$close"],
+    "max_signal_lookback_sessions": 20,
+    "signal_time": "close",
+    "execution_time": "next_open",
+    "rebalance_every_sessions": 1,
+    "max_holding_sessions": null,
+    "selection_count": 5,
+    "parameter_constraints": {}
+  }
+}
 
 ## 任务
 

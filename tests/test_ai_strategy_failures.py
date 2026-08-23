@@ -37,12 +37,10 @@ def test_factor_exception_propagates_instead_of_becoming_empty_target() -> None:
 
 
 def test_restricted_factor_exception_is_explicit() -> None:
-    strategy = FuncStrategy(
-        """
+    strategy = FuncStrategy("""
 def factor_func(df):
     raise ValueError("generated factor failed")
-"""
-    )
+""")
 
     with pytest.raises(StrategyExecutionError, match="generated factor failed"):
         strategy.generate_target(
@@ -89,12 +87,15 @@ def test_class_exception_propagates_but_explicit_empty_dict_is_preserved() -> No
             1_000.0,
         )
 
-    assert ClassStrategy(Liquidate()).generate_target(
-        pd.Timestamp("2024-01-01"),
-        {"A": 100},
-        _history(),
-        1_000.0,
-    ) == {}
+    assert (
+        ClassStrategy(Liquidate()).generate_target(
+            pd.Timestamp("2024-01-01"),
+            {"A": 100},
+            _history(),
+            1_000.0,
+        )
+        == {}
+    )
 
 
 def test_generated_class_public_state_persists_across_trading_days() -> None:

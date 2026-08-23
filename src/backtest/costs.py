@@ -10,13 +10,13 @@
 
 按日期分阶段配置（印花税历史上多次调整）。
 """
+
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
 _VALID_COST_SIDES = {"both", "buy", "buy_only", "sell", "sell_only", "none"}
 
@@ -33,6 +33,7 @@ class CostConfig:
 
     所有费率都是小数（0.001 = 千 1 = 0.1%）。
     """
+
     # 佣金：万 1.5，双边，最低 5 元
     commission_rate: float = 0.00015
     commission_min: float = 5.0
@@ -82,9 +83,7 @@ class CostConfig:
         ):
             value = str(getattr(self, field_name)).lower()
             if value not in _VALID_COST_SIDES:
-                raise ValueError(
-                    f"{field_name} 必须是 {_VALID_COST_SIDES} 之一，实际为 {value!r}"
-                )
+                raise ValueError(f"{field_name} 必须是 {_VALID_COST_SIDES} 之一，实际为 {value!r}")
             setattr(self, field_name, value)
 
         for field_name in (
@@ -142,18 +141,18 @@ class CostConfig:
 STAMP_TAX_SUPPORTED_FROM = date(2001, 11, 16)
 STAMP_TAX_HISTORY = [
     # (start_date, rate, side)
-    (date(2001, 11, 16), 0.002, "both"),   # 双方分别千 2
-    (date(2005, 1, 24), 0.001, "both"),    # 双方分别千 1
-    (date(2007, 5, 30), 0.003, "both"),    # 2007-05-30: 千 3 双向
-    (date(2008, 4, 24), 0.001, "both"),    # 2008-04-24: 千 1 双向
-    (date(2008, 9, 19), 0.001, "sell"),    # 2008-09-19: 千 1 仅卖出
-    (date(2023, 8, 28), 0.0005, "sell"),   # 2023-08-28: 千 0.5 仅卖出（减半）
+    (date(2001, 11, 16), 0.002, "both"),  # 双方分别千 2
+    (date(2005, 1, 24), 0.001, "both"),  # 双方分别千 1
+    (date(2007, 5, 30), 0.003, "both"),  # 2007-05-30: 千 3 双向
+    (date(2008, 4, 24), 0.001, "both"),  # 2008-04-24: 千 1 双向
+    (date(2008, 9, 19), 0.001, "sell"),  # 2008-09-19: 千 1 仅卖出
+    (date(2023, 8, 28), 0.0005, "sell"),  # 2023-08-28: 千 0.5 仅卖出（减半）
 ]
 
 # 2015 年统一沪深过户费前，两市口径不同，当前仅按日期的接口无法准确表达。
 TRANSFER_FEE_SUPPORTED_FROM = date(2015, 8, 1)
 TRANSFER_FEE_HISTORY = [
-    (date(2015, 8, 1), 0.00002, "both"),   # 成交金额 0.02‰，双边
+    (date(2015, 8, 1), 0.00002, "both"),  # 成交金额 0.02‰，双边
     (date(2022, 4, 29), 0.00001, "both"),  # 成交金额 0.01‰，双边
 ]
 
@@ -176,11 +175,7 @@ def get_transfer_fee(trade_date: date) -> tuple[float, str]:
             "historical 过户费目前仅可靠支持 2015-08-01 及以后；"
             "更早回测请补充交易所规则，或显式使用 fixed 模式"
         )
-    applicable = [
-        (d, rate, side)
-        for d, rate, side in TRANSFER_FEE_HISTORY
-        if d <= trade_date
-    ]
+    applicable = [(d, rate, side) for d, rate, side in TRANSFER_FEE_HISTORY if d <= trade_date]
     return applicable[-1][1], applicable[-1][2]
 
 
@@ -208,26 +203,14 @@ def compute_buy_cost(
     )
     # 印花税
     tax_side = stamp_tax_side or cfg.stamp_tax_side
-    stamp = (
-        amount * stamp_tax_rate
-        if _side_applies(tax_side, "buy")
-        else 0.0
-    )
+    stamp = amount * stamp_tax_rate if _side_applies(tax_side, "buy") else 0.0
     # 过户费
-    transfer_rate = (
-        cfg.transfer_fee_rate
-        if transfer_fee_rate is None
-        else float(transfer_fee_rate)
-    )
+    transfer_rate = cfg.transfer_fee_rate if transfer_fee_rate is None else float(transfer_fee_rate)
     transfer_side = transfer_fee_side or cfg.transfer_fee_side
-    transfer = (
-        amount * transfer_rate
-        if _side_applies(transfer_side, "buy")
-        else 0.0
-    )
+    transfer = amount * transfer_rate if _side_applies(transfer_side, "buy") else 0.0
     participation = max(float(participation_rate), 0.0)
     impact = (
-        amount * cfg.impact_rate * participation ** cfg.impact_exponent
+        amount * cfg.impact_rate * participation**cfg.impact_exponent
         if cfg.impact_rate > 0 and participation > 0
         else 0.0
     )
@@ -259,25 +242,13 @@ def compute_sell_cost(
         else 0.0
     )
     tax_side = stamp_tax_side or cfg.stamp_tax_side
-    stamp = (
-        amount * stamp_tax_rate
-        if _side_applies(tax_side, "sell")
-        else 0.0
-    )
-    transfer_rate = (
-        cfg.transfer_fee_rate
-        if transfer_fee_rate is None
-        else float(transfer_fee_rate)
-    )
+    stamp = amount * stamp_tax_rate if _side_applies(tax_side, "sell") else 0.0
+    transfer_rate = cfg.transfer_fee_rate if transfer_fee_rate is None else float(transfer_fee_rate)
     transfer_side = transfer_fee_side or cfg.transfer_fee_side
-    transfer = (
-        amount * transfer_rate
-        if _side_applies(transfer_side, "sell")
-        else 0.0
-    )
+    transfer = amount * transfer_rate if _side_applies(transfer_side, "sell") else 0.0
     participation = max(float(participation_rate), 0.0)
     impact = (
-        amount * cfg.impact_rate * participation ** cfg.impact_exponent
+        amount * cfg.impact_rate * participation**cfg.impact_exponent
         if cfg.impact_rate > 0 and participation > 0
         else 0.0
     )
@@ -297,19 +268,15 @@ def apply_slippage(price: float, side: str, cfg: CostConfig) -> float:
     side: 'buy' (买入价上浮) / 'sell' (卖出入价下调)
     """
     tick = Decimal(str(cfg.price_tick))
-    base = (
-        (Decimal(str(float(price))) / tick)
-        .quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        * tick
-    )
+    base = (Decimal(str(float(price))) / tick).quantize(Decimal(1), rounding=ROUND_HALF_UP) * tick
     rate = Decimal(str(cfg.slippage_rate))
     if side == "buy":
-        slipped = base * (Decimal("1") + rate)
-        units = (slipped / tick).quantize(Decimal("1"), rounding=ROUND_CEILING)
+        slipped = base * (Decimal(1) + rate)
+        units = (slipped / tick).quantize(Decimal(1), rounding=ROUND_CEILING)
         return float(units * tick)
     if side == "sell":
-        slipped = base * (Decimal("1") - rate)
-        units = (slipped / tick).quantize(Decimal("1"), rounding=ROUND_FLOOR)
+        slipped = base * (Decimal(1) - rate)
+        units = (slipped / tick).quantize(Decimal(1), rounding=ROUND_FLOOR)
         return float(units * tick)
     return float(base)
 

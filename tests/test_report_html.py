@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 from plotly.offline import get_plotlyjs_version
 
 from src.evaluation.metrics import compute_metrics
 from src.evaluation.reports import render_html_report, save_report
-from src.evaluation.reports import html_report
 from src.evaluation.reports.charts.plotly_charts import (
     aggregate_industry_pie_categories,
     industry_pie,
@@ -67,9 +67,7 @@ def test_industry_pie_groups_tail_without_losing_exposure() -> None:
     assert "其他" in rendered or "\\u5176\\u4ed6" in rendered
 
 
-def test_html_report_does_not_truncate_categories_before_pie_aggregation(
-    monkeypatch,
-) -> None:
+def test_html_report_does_not_truncate_categories_before_pie_aggregation() -> None:
     nav = pd.Series(
         [100.0, 101.0],
         index=pd.bdate_range("2025-01-02", periods=2),
@@ -78,11 +76,24 @@ def test_html_report_does_not_truncate_categories_before_pie_aggregation(
         [{f"行业{i}": float(12 - i) for i in range(12)}],
         index=[nav.index[0]],
     )
-    monkeypatch.setattr(
-        html_report,
-        "compute_industry_exposure",
-        lambda holdings, nav: exposure,
+    rendered = render_html_report(
+        nav=nav,
+        trades=[],
+        holdings=[],
+        metrics=compute_metrics(nav, risk_free_rate=0.0),
+        point_in_time_industry_exposure=exposure,
+        industry_provenance={
+            "classification_timing": "point_in_time",
+            "manifest_hash": "a" * 64,
+            "source": "test-pit-classification",
+        },
     )
+
+    assert "其他" in rendered or "\\u5176\\u4ed6" in rendered
+
+
+def test_html_report_refuses_to_infer_historical_industry_from_current_map() -> None:
+    nav = pd.Series([100.0, 101.0], index=pd.bdate_range("2025-01-02", periods=2))
 
     rendered = render_html_report(
         nav=nav,
@@ -91,4 +102,20 @@ def test_html_report_does_not_truncate_categories_before_pie_aggregation(
         metrics=compute_metrics(nav, risk_free_rate=0.0),
     )
 
-    assert "其他" in rendered or "\\u5176\\u4ed6" in rendered
+    assert "INDETERMINATE" in rendered
+    assert "不生成行业图" in rendered
+
+
+def test_html_report_rejects_unbound_industry_exposure() -> None:
+    nav = pd.Series([100.0, 101.0], index=pd.bdate_range("2025-01-02", periods=2))
+    exposure = pd.DataFrame({"银行": [0.5]}, index=[nav.index[0]])
+
+    with pytest.raises(ValueError, match="manifest_hash"):
+        render_html_report(
+            nav=nav,
+            trades=[],
+            holdings=[],
+            metrics=compute_metrics(nav, risk_free_rate=0.0),
+            point_in_time_industry_exposure=exposure,
+            industry_provenance={"classification_timing": "point_in_time"},
+        )

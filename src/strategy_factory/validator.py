@@ -9,6 +9,7 @@
 
 这不是允许任意 Python 的通用沙箱。生成代码只应使用本文件声明的数值计算子集。
 """
+
 from __future__ import annotations
 
 import ast
@@ -27,6 +28,7 @@ from pathlib import Path
 
 # ============= 校验结果与执行错误 =============
 
+
 @dataclass
 class ValidationResult:
     ok: bool
@@ -41,10 +43,21 @@ class RestrictedExecutionError(RuntimeError):
 
 # ============= Qlib 表达式白名单 =============
 
-QLIB_FIELDS = frozenset({
-    "$open", "$high", "$low", "$close", "$volume", "$amount", "$change",
-    "$factor", "$turnover_rate", "$pe", "$pb",
-})
+QLIB_FIELDS = frozenset(
+    {
+        "$open",
+        "$high",
+        "$low",
+        "$close",
+        "$volume",
+        "$amount",
+        "$change",
+        "$factor",
+        "$turnover_rate",
+        "$pe",
+        "$pb",
+    }
+)
 
 QLIB_OPERATORS: dict[str, tuple[int, int]] = {
     "Ref": (2, 2),
@@ -71,16 +84,25 @@ QLIB_OPERATORS: dict[str, tuple[int, int]] = {
 }
 
 _FIELD_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
-QLIB_PLACEHOLDER_TO_FIELD = {
-    f"_field_{field[1:]}": field for field in QLIB_FIELDS
-}
+QLIB_PLACEHOLDER_TO_FIELD = {f"_field_{field[1:]}": field for field in QLIB_FIELDS}
 
 _EXPR_BINARY_OPERATORS = (
-    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.BitAnd, ast.BitOr,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.Pow,
+    ast.BitAnd,
+    ast.BitOr,
 )
 _EXPR_UNARY_OPERATORS = (ast.UAdd, ast.USub)
 _EXPR_COMPARISON_OPERATORS = (
-    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
 )
 _EXPR_NODE_TYPES = (
     ast.Expression,
@@ -144,10 +166,7 @@ def parse_qlib_expression(code: str) -> ast.Expression:
             raise TypeError(f"表达式不允许 {type(node).__name__}")
 
         if isinstance(node, ast.Name):
-            if (
-                node.id not in QLIB_PLACEHOLDER_TO_FIELD
-                and node.id not in QLIB_OPERATORS
-            ):
+            if node.id not in QLIB_PLACEHOLDER_TO_FIELD and node.id not in QLIB_OPERATORS:
                 raise ValueError(f"表达式名称不在白名单: {node.id}")
 
         elif isinstance(node, ast.Constant):
@@ -172,9 +191,7 @@ def parse_qlib_expression(code: str) -> ast.Expression:
             if len(node.ops) != 1 or len(node.comparators) != 1:
                 raise ValueError("表达式不允许链式比较")
             if not isinstance(node.ops[0], _EXPR_COMPARISON_OPERATORS):
-                raise TypeError(
-                    f"表达式不允许比较符 {type(node.ops[0]).__name__}"
-                )
+                raise TypeError(f"表达式不允许比较符 {type(node.ops[0]).__name__}")
 
         elif isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name):
@@ -207,16 +224,12 @@ def parse_qlib_expression(code: str) -> ast.Expression:
             if window_position is not None:
                 window = _literal_number(node.args[window_position])
                 if window is None:
-                    raise ValueError(
-                        f"{operator_name} 的窗口必须是有限整数字面量"
-                    )
+                    raise ValueError(f"{operator_name} 的窗口必须是有限整数字面量")
                 integer_window = int(window)
                 if float(window) != integer_window:
                     raise ValueError(f"{operator_name} 的窗口必须是整数")
                 if integer_window < 0 and operator_name in {"Ref", "Delta"}:
-                    raise ValueError(
-                        f"{operator_name} 不允许负窗口（会引入未来数据）"
-                    )
+                    raise ValueError(f"{operator_name} 不允许负窗口（会引入未来数据）")
                 if integer_window <= 0 and operator_name not in {"Ref", "Delta"}:
                     raise ValueError(f"{operator_name} 的窗口必须大于 0")
 
@@ -243,101 +256,418 @@ def validate_expr(code: str) -> ValidationResult:
 
 # 保留公开常量名，兼容已有调用方；实际策略采用“允许列表”而非依赖黑名单。
 FORBIDDEN_IMPORTS = {
-    "builtins", "os", "sys", "subprocess", "socket", "urllib", "urllib3",
-    "requests", "http", "ftplib", "smtplib", "telnetlib", "asyncio",
-    "shutil", "pathlib", "tempfile", "io", "pickle", "marshal", "shelve",
-    "ctypes", "cffi", "multiprocessing", "threading",
+    "builtins",
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "urllib",
+    "urllib3",
+    "requests",
+    "http",
+    "ftplib",
+    "smtplib",
+    "telnetlib",
+    "asyncio",
+    "shutil",
+    "pathlib",
+    "tempfile",
+    "io",
+    "pickle",
+    "marshal",
+    "shelve",
+    "ctypes",
+    "cffi",
+    "multiprocessing",
+    "threading",
 }
 FORBIDDEN_CALLS = {
-    "exec", "eval", "compile", "__import__", "open", "input", "getattr",
-    "setattr", "delattr", "globals", "locals", "vars", "breakpoint", "print",
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "open",
+    "input",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "breakpoint",
+    "print",
 }
 FORBIDDEN_ATTRS = {
-    "__class__", "__bases__", "__subclasses__", "__globals__", "__code__",
-    "__reduce__", "__reduce_ex__", "__getattribute__", "__dict__",
+    "__class__",
+    "__bases__",
+    "__subclasses__",
+    "__globals__",
+    "__code__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__getattribute__",
+    "__dict__",
 }
 
-_ALLOWED_IMPORT_MODULES = frozenset({
-    "pandas",
-    "numpy",
-    "scipy",
-    "scipy.stats",
-})
+_ALLOWED_IMPORT_MODULES = frozenset(
+    {
+        "pandas",
+        "numpy",
+        "scipy",
+        "scipy.stats",
+    }
+)
 
 _SAFE_MODULE_ATTRIBUTES: dict[str, frozenset[str]] = {
-    "pandas": frozenset({
-        "DataFrame", "Series", "Index", "MultiIndex", "Timestamp", "Timedelta",
-        "Categorical", "NA", "NaT", "concat", "merge", "crosstab", "cut",
-        "qcut", "date_range", "factorize", "isna", "notna", "to_datetime",
-        "to_numeric", "unique",
-    }),
-    "numpy": frozenset({
-        "abs", "absolute", "all", "any", "arange", "array", "asarray",
-        "average", "bool_", "clip", "corrcoef", "cov", "cumprod", "cumsum",
-        "diff", "divide", "e", "exp", "expm1", "fabs", "finfo", "float32",
-        "float64", "floor", "full", "full_like", "inf", "int32", "int64",
-        "isfinite", "isinf", "isnan", "log", "log1p", "maximum", "mean",
-        "median", "minimum", "nan", "nan_to_num", "nanmax", "nanmean",
-        "nanmedian", "nanmin", "nanpercentile", "nanstd", "nansum",
-        "nanvar", "newaxis", "ones", "ones_like", "percentile", "pi", "power",
-        "quantile", "rank", "repeat", "reshape", "roll", "sign", "sqrt",
-        "square", "std", "sum", "tile", "var", "where", "zeros",
-        "zeros_like", "linalg", "linalg.norm",
-    }),
+    "pandas": frozenset(
+        {
+            "DataFrame",
+            "Series",
+            "Index",
+            "MultiIndex",
+            "Timestamp",
+            "Timedelta",
+            "Categorical",
+            "NA",
+            "NaT",
+            "concat",
+            "merge",
+            "crosstab",
+            "cut",
+            "qcut",
+            "date_range",
+            "factorize",
+            "isna",
+            "notna",
+            "to_datetime",
+            "to_numeric",
+            "unique",
+        }
+    ),
+    "numpy": frozenset(
+        {
+            "abs",
+            "absolute",
+            "all",
+            "any",
+            "arange",
+            "array",
+            "asarray",
+            "average",
+            "bool_",
+            "clip",
+            "corrcoef",
+            "cov",
+            "cumprod",
+            "cumsum",
+            "diff",
+            "divide",
+            "e",
+            "exp",
+            "expm1",
+            "fabs",
+            "finfo",
+            "float32",
+            "float64",
+            "floor",
+            "full",
+            "full_like",
+            "inf",
+            "int32",
+            "int64",
+            "isfinite",
+            "isinf",
+            "isnan",
+            "log",
+            "log1p",
+            "maximum",
+            "mean",
+            "median",
+            "minimum",
+            "nan",
+            "nan_to_num",
+            "nanmax",
+            "nanmean",
+            "nanmedian",
+            "nanmin",
+            "nanpercentile",
+            "nanstd",
+            "nansum",
+            "nanvar",
+            "newaxis",
+            "ones",
+            "ones_like",
+            "percentile",
+            "pi",
+            "power",
+            "quantile",
+            "rank",
+            "repeat",
+            "reshape",
+            "roll",
+            "sign",
+            "sqrt",
+            "square",
+            "std",
+            "sum",
+            "tile",
+            "var",
+            "where",
+            "zeros",
+            "zeros_like",
+            "linalg",
+            "linalg.norm",
+        }
+    ),
     "scipy": frozenset({"stats"}),
-    "scipy.stats": frozenset({
-        "rankdata", "spearmanr", "winsorize", "zscore",
-    }),
+    "scipy.stats": frozenset(
+        {
+            "rankdata",
+            "spearmanr",
+            "winsorize",
+            "zscore",
+        }
+    ),
 }
 
 _SAFE_MODULE_CALLS = {
     (module, path)
     for module, paths in _SAFE_MODULE_ATTRIBUTES.items()
     for path in paths
-    if path not in {
-        "NA", "NaT", "nan", "inf", "pi", "e", "newaxis", "linalg", "stats",
+    if path
+    not in {
+        "NA",
+        "NaT",
+        "nan",
+        "inf",
+        "pi",
+        "e",
+        "newaxis",
+        "linalg",
+        "stats",
     }
 }
 
-_SAFE_DIRECT_CALLS = frozenset({
-    "abs", "all", "any", "bool", "dict", "enumerate", "Exception", "filter",
-    "float", "int", "isinstance", "len", "list", "map", "max", "min",
-    "pow", "range", "reversed", "round", "RuntimeError", "set", "sorted",
-    "str", "sum", "tuple", "TypeError", "ValueError", "zip",
-})
+_SAFE_DIRECT_CALLS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "enumerate",
+        "Exception",
+        "filter",
+        "float",
+        "int",
+        "isinstance",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "pow",
+        "range",
+        "reversed",
+        "round",
+        "RuntimeError",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "TypeError",
+        "ValueError",
+        "zip",
+    }
+)
 
-_SAFE_OBJECT_ATTRIBUTES = frozenset({
-    # pandas / numpy data properties
-    "T", "array", "at", "axes", "cat", "columns", "data", "date", "day",
-    "dtype", "dtypes", "dt", "empty", "flags", "flat", "hour", "iat",
-    "iloc", "index", "is_monotonic_increasing", "loc", "minute", "month",
-    "name", "names", "ndim", "quarter", "second", "shape", "size", "str",
-    "values", "year",
-    # safe methods
-    "abs", "add", "agg", "aggregate", "all", "any", "append", "apply",
-    "asfreq", "astype", "between", "clip", "combine", "combine_first",
-    "contains", "copy", "corr", "count", "cov", "cumcount", "cummax",
-    "cummin", "cumprod", "cumsum", "diff", "div", "divide",
-    "dot", "drop", "drop_duplicates", "dropna", "duplicated", "ewm",
-    "expanding", "extend", "factorize", "fillna", "first", "floordiv",
-    "get", "get_level_values", "groupby", "head", "idxmax", "idxmin",
-    "interpolate", "isin", "isna", "isnull", "items", "join", "keys",
-    "kurt", "last", "le", "lt", "map", "mask", "max", "mean", "median",
-    "merge", "min", "mod", "mul", "multiply", "nlargest", "notna",
-    "notnull", "nsmallest", "nunique", "pct_change", "pop", "pow",
-    "prod", "quantile", "rank", "reindex", "rename", "replace", "resample",
-    "reset_index", "rolling", "round", "set_index", "shift", "skew",
-    "sort_index", "sort_values", "squeeze", "stack", "std", "strftime", "sub",
-    "subtract", "sum", "swaplevel", "tail", "take", "to_dict", "to_frame",
-    "to_list", "to_numpy", "tolist", "transform", "transpose", "truediv",
-    "unique", "unstack", "update", "value_counts", "var", "where", "xs",
-})
+_SAFE_OBJECT_ATTRIBUTES = frozenset(
+    {
+        # pandas / numpy data properties
+        "T",
+        "array",
+        "at",
+        "axes",
+        "cat",
+        "columns",
+        "data",
+        "date",
+        "day",
+        "dtype",
+        "dtypes",
+        "dt",
+        "empty",
+        "flags",
+        "flat",
+        "hour",
+        "iat",
+        "iloc",
+        "index",
+        "is_monotonic_increasing",
+        "loc",
+        "minute",
+        "month",
+        "name",
+        "names",
+        "ndim",
+        "quarter",
+        "second",
+        "shape",
+        "size",
+        "str",
+        "values",
+        "year",
+        # safe methods
+        "abs",
+        "add",
+        "agg",
+        "aggregate",
+        "all",
+        "any",
+        "append",
+        "apply",
+        "asfreq",
+        "astype",
+        "between",
+        "clip",
+        "combine",
+        "combine_first",
+        "contains",
+        "copy",
+        "corr",
+        "count",
+        "cov",
+        "cumcount",
+        "cummax",
+        "cummin",
+        "cumprod",
+        "cumsum",
+        "diff",
+        "div",
+        "divide",
+        "dot",
+        "drop",
+        "drop_duplicates",
+        "dropna",
+        "duplicated",
+        "ewm",
+        "expanding",
+        "extend",
+        "factorize",
+        "fillna",
+        "first",
+        "floordiv",
+        "get",
+        "get_level_values",
+        "groupby",
+        "head",
+        "idxmax",
+        "idxmin",
+        "interpolate",
+        "isin",
+        "isna",
+        "isnull",
+        "items",
+        "join",
+        "keys",
+        "kurt",
+        "last",
+        "le",
+        "lt",
+        "map",
+        "mask",
+        "max",
+        "mean",
+        "median",
+        "merge",
+        "min",
+        "mod",
+        "mul",
+        "multiply",
+        "nlargest",
+        "notna",
+        "notnull",
+        "nsmallest",
+        "nunique",
+        "pct_change",
+        "pop",
+        "pow",
+        "prod",
+        "quantile",
+        "rank",
+        "reindex",
+        "rename",
+        "replace",
+        "resample",
+        "reset_index",
+        "rolling",
+        "round",
+        "set_index",
+        "shift",
+        "skew",
+        "sort_index",
+        "sort_values",
+        "squeeze",
+        "stack",
+        "std",
+        "strftime",
+        "sub",
+        "subtract",
+        "sum",
+        "swaplevel",
+        "tail",
+        "take",
+        "to_dict",
+        "to_frame",
+        "to_list",
+        "to_numpy",
+        "tolist",
+        "transform",
+        "transpose",
+        "truediv",
+        "unique",
+        "unstack",
+        "update",
+        "value_counts",
+        "var",
+        "where",
+        "xs",
+    }
+)
 
 _SAFE_OBJECT_CALLS = _SAFE_OBJECT_ATTRIBUTES - {
-    "T", "array", "at", "axes", "cat", "columns", "data", "day", "dtype",
-    "dtypes", "dt", "empty", "flags", "flat", "hour", "iat", "iloc",
-    "index", "is_monotonic_increasing", "loc", "minute", "month", "name",
-    "names", "ndim", "quarter", "second", "shape", "size", "str", "values",
+    "T",
+    "array",
+    "at",
+    "axes",
+    "cat",
+    "columns",
+    "data",
+    "day",
+    "dtype",
+    "dtypes",
+    "dt",
+    "empty",
+    "flags",
+    "flat",
+    "hour",
+    "iat",
+    "iloc",
+    "index",
+    "is_monotonic_increasing",
+    "loc",
+    "minute",
+    "month",
+    "name",
+    "names",
+    "ndim",
+    "quarter",
+    "second",
+    "shape",
+    "size",
+    "str",
+    "values",
     "year",
 }
 
@@ -398,34 +728,21 @@ def ast_check(
     }
     imported_symbols: dict[str, tuple[str, str]] = {}
 
-    parents = {
-        child: parent
-        for parent in ast.walk(tree)
-        for child in ast.iter_child_nodes(parent)
-    }
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     bare_function_names = {
         node.name
         for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef)
-        and not isinstance(parents.get(node), ast.ClassDef)
+        if isinstance(node, ast.FunctionDef) and not isinstance(parents.get(node), ast.ClassDef)
     }
     class_method_names = {
-        class_node: {
-            item.name
-            for item in class_node.body
-            if isinstance(item, ast.FunctionDef)
-        }
+        class_node: {item.name for item in class_node.body if isinstance(item, ast.FunctionDef)}
         for class_node in ast.walk(tree)
         if isinstance(class_node, ast.ClassDef)
     }
     function_names = bare_function_names | {
-        method
-        for methods in class_method_names.values()
-        for method in methods
+        method for methods in class_method_names.values() for method in methods
     }
-    class_names = {
-        node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-    }
+    class_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
 
     def enclosing_class(node: ast.AST) -> ast.ClassDef | None:
         parent = parents.get(node)
@@ -505,11 +822,7 @@ def ast_check(
         if isinstance(node, ast.arg) and node.arg.startswith("__"):
             issues.append(f"禁止使用参数名: {node.arg}")
 
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and "__" in node.value
-        ):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value:
             issues.append("字符串不能包含双下划线反射名称")
 
         if isinstance(node, ast.Starred):
@@ -551,13 +864,10 @@ def ast_check(
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 name = node.func.id
-                allowed = (
-                    name not in FORBIDDEN_CALLS
-                    and (
-                        name in _SAFE_DIRECT_CALLS
-                        or name in bare_function_names
-                        or name in imported_symbols
-                    )
+                allowed = name not in FORBIDDEN_CALLS and (
+                    name in _SAFE_DIRECT_CALLS
+                    or name in bare_function_names
+                    or name in imported_symbols
                 )
                 if not allowed:
                     issues.append(
@@ -582,6 +892,35 @@ def ast_check(
                 elif not attrs or attrs[-1] not in _SAFE_OBJECT_CALLS:
                     name = attrs[-1] if attrs else type(node.func.value).__name__
                     issues.append(f"方法调用不在白名单: {name}()")
+
+                method = attrs[-1] if attrs else ""
+                keyword_values = {
+                    keyword.arg: keyword.value
+                    for keyword in node.keywords
+                    if keyword.arg is not None
+                }
+                if method in {"shift", "diff", "pct_change"}:
+                    period_node = keyword_values.get("periods") or (
+                        node.args[0] if node.args else None
+                    )
+                    period = _literal_number(period_node) if period_node is not None else 1
+                    if period is not None and period < 0:
+                        issues.append(f"{method} 不允许负 periods（会引入未来数据）")
+                    if method == "shift" and "freq" in keyword_values:
+                        issues.append("shift 不允许 freq（会改变时间标签并破坏因果边界）")
+                if method == "rolling":
+                    center = keyword_values.get("center")
+                    if isinstance(center, ast.Constant) and center.value is True:
+                        issues.append("rolling 不允许 center=True（会引入未来数据）")
+                if method in {"fillna", "reindex", "asfreq", "pct_change"}:
+                    fill_method = keyword_values.get("method") or keyword_values.get("fill_method")
+                    if isinstance(fill_method, ast.Constant) and fill_method.value in {
+                        "bfill",
+                        "backfill",
+                    }:
+                        issues.append(f"{method} 不允许向后填充（会引入未来数据）")
+                if method == "interpolate":
+                    issues.append("生成策略不允许 interpolate（无法静态证明只使用过去数据）")
             else:
                 issues.append("只允许直接函数调用或白名单方法调用")
 
@@ -618,9 +957,7 @@ def check_class_signature(code: str, class_name: str) -> ValidationResult:
 
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == class_name:
-            methods = {
-                item.name for item in node.body if isinstance(item, ast.FunctionDef)
-            }
+            methods = {item.name for item in node.body if isinstance(item, ast.FunctionDef)}
             if "__init__" not in methods:
                 return ValidationResult(
                     ok=False,
@@ -652,16 +989,15 @@ def get_strategy_class_name(code: str) -> str:
             elif isinstance(base, ast.Attribute):
                 bases.append(base.attr)
         if (
-            (not bases or any(base in {"Strategy", "Signal"} for base in bases))
-            and node.name not in {"Strategy", "Signal"}
-        ):
+            not bases or any(base in {"Strategy", "Signal"} for base in bases)
+        ) and node.name not in {"Strategy", "Signal"}:
             return node.name
     raise ValueError("未找到策略类（应继承 Strategy/Signal 或无基类）")
 
 
 # ============= 独立子进程执行器 =============
 
-_WORKER_SOURCE = r'''
+_WORKER_SOURCE = r"""
 import builtins
 import json
 import math
@@ -921,7 +1257,7 @@ try:
         strategy_class = namespace.get(payload["target_name"])
         if not isinstance(strategy_class, type):
             raise ValueError("strategy class was not defined")
-        strategy = strategy_class()
+        strategy = strategy_class(**payload.get("constructor_params", {}))
         for name, value in payload.get("state", {}).items():
             if not isinstance(name, str) or name.startswith("_"):
                 raise ValueError("strategy state fields must use public names")
@@ -947,7 +1283,7 @@ except BaseException as exc:
     }
 
 sys.stdout.write(json.dumps(response, ensure_ascii=False, allow_nan=False))
-'''
+"""
 
 
 def _sandbox_profile(temp_dir: Path) -> str:
@@ -959,6 +1295,21 @@ def _sandbox_profile(temp_dir: Path) -> str:
     deny file-read* (subpath ~/)``` 拦住用户家目录，保护 .env、密钥等敏感文件。
     """
     home = str(Path.home())
+    # A clean replay venv may itself live below the user's home directory.  The
+    # blanket home deny must therefore grant back only the active interpreter
+    # and its base runtime; otherwise Seatbelt rejects execvp before our worker
+    # starts.  This does not expose the repository or user configuration.
+    runtime_roots = tuple(
+        dict.fromkeys(
+            str(Path(value).resolve())
+            for value in (sys.prefix, sys.base_prefix)
+            if isinstance(value, str) and value
+        )
+    )
+    home_read_exclusions = (str(temp_dir), *runtime_roots)
+    exclusion_filters = "\n        ".join(
+        f"(require-not (subpath {json.dumps(root)}))" for root in home_read_exclusions
+    )
     return f"""(version 1)
 (deny default)
 (allow process*)
@@ -966,7 +1317,10 @@ def _sandbox_profile(temp_dir: Path) -> str:
 (allow mach-lookup)
 (allow ipc-posix*)
 (allow file-read*)
-(deny file-read* (subpath {json.dumps(home)}))
+(deny file-read*
+    (require-all
+        (subpath {json.dumps(home)})
+        {exclusion_filters}))
 (allow file-read* (subpath {json.dumps(str(temp_dir))}))
 (allow file-write*
     (subpath {json.dumps(str(temp_dir))})
@@ -1051,16 +1405,10 @@ def _decode_worker_result(response: dict):
         raise RestrictedExecutionError("受限执行器返回未知结果类型")
 
     index = pd.MultiIndex.from_tuples(
-        [
-            (pd.Timestamp(when), instrument)
-            for when, instrument in result["index"]
-        ],
+        [(pd.Timestamp(when), instrument) for when, instrument in result["index"]],
         names=result["index_names"],
     )
-    values = [
-        np.nan if value is None else float(value)
-        for value in result["values"]
-    ]
+    values = [np.nan if value is None else float(value) for value in result["values"]]
     return pd.Series(values, index=index, name=result["name"], dtype=float)
 
 
@@ -1116,9 +1464,7 @@ def _run_restricted(
     if not isinstance(response, dict) or response.get("nonce") != nonce:
         raise RestrictedExecutionError("受限执行器响应认证失败")
     if response.get("ok") is not True:
-        raise RestrictedExecutionError(
-            str(response.get("error") or "生成策略执行失败")[:1000]
-        )
+        raise RestrictedExecutionError(str(response.get("error") or "生成策略执行失败")[:1000])
     return _decode_worker_result(response)
 
 
@@ -1141,11 +1487,24 @@ def execute_strategy_code(
     current_holdings,
     history,
     cash: float,
+    constructor_params: dict[str, object] | None = None,
     state: dict | None = None,
     return_state: bool = False,
     timeout: int = 20,
 ):
-    """在受限子进程实例化并运行完整策略类。"""
+    """在受限子进程用显式构造参数实例化并运行完整策略类。"""
+    normalized_params: dict[str, object] = {}
+    for name, value in (constructor_params or {}).items():
+        if not isinstance(name, str) or not name.isidentifier() or name.startswith("_"):
+            raise RestrictedExecutionError("策略构造参数名必须是公开 Python 标识符")
+        if (
+            value is None
+            or isinstance(value, (str, bool, int))
+            or (isinstance(value, float) and math.isfinite(value))
+        ):
+            normalized_params[name] = value
+        else:
+            raise RestrictedExecutionError("策略构造参数只允许有限 JSON 标量")
     target, updated_state = _run_restricted(
         code,
         mode="strategy",
@@ -1155,6 +1514,7 @@ def execute_strategy_code(
             "current_holdings": current_holdings,
             "history": history,
             "cash": cash,
+            "constructor_params": normalized_params,
             "state": state or {},
         },
         timeout=timeout,
@@ -1165,6 +1525,7 @@ def execute_strategy_code(
 
 
 # ============= 兼容入口与完整校验流水线 =============
+
 
 def sandbox_run(
     code: str,
@@ -1178,9 +1539,7 @@ def sandbox_run(
     三者共同接受 AST/import/call 白名单，且只获得生产 worker 的最小 builtins。
     """
     source = "\n\n".join(
-        textwrap.dedent(part).strip()
-        for part in (test_setup, code, test_call)
-        if part.strip()
+        textwrap.dedent(part).strip() for part in (test_setup, code, test_call) if part.strip()
     )
     if not source:
         return ValidationResult(ok=False, error="沙箱代码为空")
