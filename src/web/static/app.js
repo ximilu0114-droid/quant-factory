@@ -50,7 +50,7 @@ const PANEL_TITLES = {
   optimize: "M6 优化",
   "anti-overfit": "反过拟合",
   "locked-oos": "Locked OOS",
-  reports: "证据与报告",
+  reports: "回测结果与证据",
   settings: "运行环境",
 };
 
@@ -611,24 +611,27 @@ function renderMetricsInto(box, metrics) {
   if (!box) return;
   box.innerHTML = "";
   const items = [
-    ["总收益", fmtPct(metrics.total_return)],
-    ["年化", fmtPct(metrics.annual_return)],
-    ["夏普", fmtNum(metrics.sharpe)],
-    ["卡玛", fmtNum(metrics.calmar)],
-    ["最大回撤", fmtPct(metrics.max_drawdown)],
-    ["年化波动", fmtPct(metrics.volatility)],
-    ["胜率", fmtPct(metrics.win_rate)],
-    ["换手率", fmtPct(metrics.turnover)],
-    ["交易笔数", String(metrics.n_trades || 0)],
+    ["总收益", fmtPct(metrics.total_return), "ph-trend-up"],
+    ["年化", fmtPct(metrics.annual_return), "ph-chart-line-up"],
+    ["夏普", fmtNum(metrics.sharpe), "ph-scales"],
+    ["卡玛", fmtNum(metrics.calmar), "ph-gauge"],
+    ["最大回撤", fmtPct(metrics.max_drawdown), "ph-trend-down"],
+    ["年化波动", fmtPct(metrics.volatility), "ph-wave-sine"],
+    ["胜率", fmtPct(metrics.win_rate), "ph-target"],
+    ["换手率", fmtPct(metrics.turnover), "ph-arrows-clockwise"],
+    ["交易笔数", String(metrics.n_trades || 0), "ph-receipt"],
   ];
-  for (const [label, value] of items) {
+  for (const [label, value, icon] of items) {
     let cls = "neutral";
     if (label === "总收益" || label === "年化" || label === "胜率" || label === "换手率") cls = sign(metrics.total_return || metrics.annual_return || 0);
     if (label === "最大回撤") cls = "neg";
     if (label === "夏普" || label === "卡玛") cls = (metrics.sharpe > 1 ? "pos" : metrics.sharpe < 0 ? "neg" : "neutral");
     box.append(
       el("div", { className: "metric-card" },
-        el("div", { className: "metric-label", textContent: label }),
+        el("div", { className: "metric-label" },
+          el("i", { className: `ph ${icon}`, ariaHidden: "true" }),
+          label,
+        ),
         el("div", { className: `metric-value ${cls}`, textContent: value }),
       )
     );
@@ -1725,7 +1728,10 @@ RENDERERS.backtest = function () {
     </div>
 
     <div class="card mb-3">
-      <div class="card-title">回测指标</div>
+      <div class="flex-between mb-2">
+        <div class="card-title">回测结果</div>
+        <a class="btn" href="#reports"><i class="ph ph-chart-line-up"></i>查看历史结果与收益曲线</a>
+      </div>
       <div class="grid grid-3" id="bt-metrics"><p class="muted">尚无数据</p></div>
     </div>
 
@@ -2236,11 +2242,11 @@ let currentReportIframe = null;
 RENDERERS.reports = async function () {
   const root = $("#panel-reports");
   root.innerHTML = `
-    <h1 class="page-title">报告中心</h1>
-    <p class="page-sub">所有历史回测、寻优、AI 迭代报告</p>
-    <div class="grid mb-3" style="grid-template-columns: 360px 1fr; gap: 16px;">
-      <div class="card" id="report-list" style="max-height: calc(100vh - 200px); overflow-y: auto;"></div>
-      <div id="report-viewer" class="card" style="padding: 0; min-height: calc(100vh - 200px);">
+    <h1 class="page-title">回测结果与证据</h1>
+    <p class="page-sub">选择一次历史运行，查看指标、收益曲线、风险图和完整证据报告</p>
+    <div class="report-layout mb-3">
+      <div class="card report-list" id="report-list"></div>
+      <div id="report-viewer" class="report-viewer">
         <p class="muted" style="padding: 24px;">← 选择左侧报告查看</p>
       </div>
     </div>
@@ -2281,33 +2287,124 @@ async function viewReport(runId) {
   const viewer = $("#report-viewer");
   if (!viewer) return;
   viewer.innerHTML = `<p class="muted" style="padding: 24px;">加载中…</p>`;
-  // 优先嵌入 report.html（如果有）
+  if (currentReportIframe) currentReportIframe.remove();
+  currentReportIframe = null;
+
+  const encoded = encodeURIComponent(runId);
+  const [summaryResult, htmlResult] = await Promise.allSettled([
+    api.get(`/api/reports/${encoded}/summary`),
+    api.get(`/api/reports/${encoded}/html`),
+  ]);
+  const summary = summaryResult.status === "fulfilled" ? summaryResult.value : {};
+  const htmlInfo = htmlResult.status === "fulfilled" ? htmlResult.value : {};
+  const strategy = summary.strategy || summary.run_config?.strategy?.name || summary.run_config?.strategy || "历史运行";
+  const period = summary.start_date || summary.end_date
+    ? `${fmtDate(summary.start_date)} ~ ${fmtDate(summary.end_date)}`
+    : runId;
+
+  viewer.innerHTML = `
+    <section class="card report-summary">
+      <div class="flex-between report-heading">
+        <div>
+          <div class="card-title">SELECTED RUN</div>
+          <h2>${esc(strategy)}</h2>
+          <p class="dim mono">${esc(period)}</p>
+        </div>
+        ${htmlInfo.url ? `<a class="btn" href="${esc(htmlInfo.url)}" target="_blank"><i class="ph ph-arrow-square-out"></i>新页打开完整报告</a>` : ""}
+      </div>
+      <div class="grid grid-3" id="report-metrics"></div>
+    </section>
+    <section class="report-chart-grid">
+      <div class="card report-chart-card"><div class="card-title">累计收益曲线</div><div id="report-equity-chart" class="report-chart"></div></div>
+      <div class="card report-chart-card"><div class="card-title">回撤曲线</div><div id="report-drawdown-chart" class="report-chart"></div></div>
+      <div class="card report-chart-card"><div class="card-title">每日收益分布</div><div id="report-return-chart" class="report-chart"></div></div>
+      <div class="card report-chart-card"><div class="card-title">月度收益</div><div id="report-monthly-chart" class="report-chart"></div></div>
+    </section>
+    <section class="card report-document" id="report-document"></section>
+  `;
+  renderMetricsInto($("#report-metrics"), summary);
+  await renderReportCharts(runId);
+
+  const documentBox = $("#report-document");
+  if (htmlInfo.url) {
+    documentBox.innerHTML = `<div class="card-title mb-2">完整证据报告</div>`;
+    const iframe = el("iframe", { src: htmlInfo.url, className: "report-frame", style: "border: none;" });
+    documentBox.append(iframe);
+    currentReportIframe = iframe;
+  } else {
+    documentBox.innerHTML = `<div class="card-title mb-2">原始摘要</div>`;
+    documentBox.append(el("pre", {
+      className: "mono report-json",
+      textContent: JSON.stringify(summary, null, 2),
+    }));
+  }
+}
+
+function reportPlotLayout(yFormat) {
+  return {
+    paper_bgcolor: "#0b151e",
+    plot_bgcolor: "#0b151e",
+    font: { family: "IBM Plex Sans", color: "#7e899a", size: 10 },
+    margin: { t: 14, r: 16, b: 34, l: 52 },
+    xaxis: { gridcolor: "#182632", zeroline: false, showgrid: false },
+    yaxis: { gridcolor: "#182632", zeroline: false, tickformat: yFormat },
+    showlegend: false,
+    bargap: 0.12,
+  };
+}
+
+async function renderReportCharts(runId) {
+  const boxes = ["report-equity-chart", "report-drawdown-chart", "report-return-chart", "report-monthly-chart"]
+    .map(id => document.getElementById(id));
   try {
-    const htmlInfo = await api.get(`/api/reports/${runId}/html`);
-    if (htmlInfo.url) {
-      if (currentReportIframe) currentReportIframe.remove();
-      const iframe = el("iframe", { src: htmlInfo.url, className: "report-frame", style: "border: none;" });
-      viewer.innerHTML = "";
-      viewer.append(iframe);
-      currentReportIframe = iframe;
+    const data = await api.get(`/api/dashboard/nav-history?run_id=${encodeURIComponent(runId)}`);
+    const dates = Array.isArray(data.dates) ? data.dates : [];
+    const nav = Array.isArray(data.nav) ? data.nav.map(Number) : [];
+    if (!nav.length || nav.some(v => !Number.isFinite(v)) || !Number.isFinite(nav[0]) || nav[0] === 0) {
+      for (const box of boxes) box.innerHTML = `<p class="muted chart-empty">该报告没有可用的逐日净值数据</p>`;
       return;
     }
-  } catch (e) {
-    // 没有 html，回退到 summary
-  }
-  // 退化：显示 summary
-  try {
-    const summary = await api.get(`/api/reports/${runId}/summary`);
-    viewer.innerHTML = "";
-    viewer.append(
-      el("div", { style: "padding: 24px;" },
-        el("h3", { textContent: "报告概览" }),
-        el("pre", { className: "mono", style: "background: var(--bg-base); padding: 12px; border-radius: 4px; overflow: auto;",
-          textContent: JSON.stringify(summary, null, 2) })
-      )
-    );
-  } catch (e) {
-    viewer.innerHTML = `<p class="muted" style="padding: 24px;">无法加载报告: ${e.message}</p>`;
+    const equity = nav.map(v => v / nav[0] - 1);
+    let peak = nav[0];
+    const drawdown = nav.map(v => {
+      peak = Math.max(peak, v);
+      return peak === 0 ? 0 : v / peak - 1;
+    });
+    const returns = nav.slice(1).map((v, i) => nav[i] === 0 ? 0 : v / nav[i] - 1);
+    const monthlyDates = [];
+    const monthlyReturns = [];
+    let monthStart = 0;
+    for (let i = 1; i <= nav.length; i += 1) {
+      const currentMonth = dates[i]?.slice(0, 7);
+      const activeMonth = dates[monthStart]?.slice(0, 7);
+      if (i === nav.length || currentMonth !== activeMonth) {
+        monthlyDates.push(activeMonth || `M${monthlyDates.length + 1}`);
+        monthlyReturns.push(nav[i - 1] / nav[monthStart] - 1);
+        monthStart = i;
+      }
+    }
+    const config = { displayModeBar: false, responsive: true };
+    Plotly.newPlot(boxes[0], [{
+      x: dates, y: equity, type: "scatter", mode: "lines",
+      line: { color: "#00d9a6", width: 1.8 },
+      fill: "tozeroy", fillcolor: "rgba(0,217,166,0.08)",
+    }], reportPlotLayout(".1%"), config);
+    Plotly.newPlot(boxes[1], [{
+      x: dates, y: drawdown, type: "scatter", mode: "lines",
+      line: { color: "#ff6b6b", width: 1.5 },
+      fill: "tozeroy", fillcolor: "rgba(255,107,107,0.10)",
+    }], reportPlotLayout(".1%"), config);
+    Plotly.newPlot(boxes[2], [{
+      x: returns, type: "histogram", nbinsx: 42,
+      marker: { color: "#5b9bff", line: { color: "#071019", width: 1 } },
+    }], reportPlotLayout("d"), config);
+    const monthlyColors = monthlyReturns.map(v => v >= 0 ? "#00d9a6" : "#ff6b6b");
+    Plotly.newPlot(boxes[3], [{
+      x: monthlyDates, y: monthlyReturns, type: "bar",
+      marker: { color: monthlyColors },
+    }], reportPlotLayout(".1%"), config);
+  } catch (error) {
+    for (const box of boxes) box.innerHTML = `<p class="muted chart-empty">图表加载失败：${esc(error.message)}</p>`;
   }
 }
 

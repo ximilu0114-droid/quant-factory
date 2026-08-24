@@ -275,7 +275,11 @@ input, select, textarea { font-family: inherit; }
   text-transform: uppercase;
   letter-spacing: 0.08em;
   margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
 }
+.metric-label i { color: var(--accent); font-size: 15px; }
 .metric-value {
   font-family: var(--font-mono);
   font-size: 22px;
@@ -479,6 +483,42 @@ input, select, textarea { font-family: inherit; }
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: white;
+}
+
+.report-layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.report-list {
+  max-height: calc(100vh - 200px);
+  overflow-y: auto;
+  position: sticky;
+  top: 0;
+}
+.report-viewer {
+  min-width: 0;
+  display: grid;
+  gap: 16px;
+}
+.report-summary h2 { margin: 7px 0 4px; font-size: 22px; }
+.report-heading { gap: 16px; align-items: flex-start; margin-bottom: 18px; }
+.report-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.report-chart-card { padding-bottom: 8px; }
+.report-chart { width: 100%; height: 260px; min-width: 0; }
+.chart-empty { padding: 70px 18px; text-align: center; }
+.report-document { min-width: 0; }
+.report-json {
+  background: var(--bg-base);
+  padding: 14px;
+  border-radius: 4px;
+  overflow: auto;
+  max-height: 620px;
 }
 
 /* ============= Tags / Badges ============= */
@@ -1280,6 +1320,8 @@ body.drawer-open { overflow: hidden; }
   .workflow-pipeline { overflow-x: auto; }
   .detail-layout,
   .locked-layout { grid-template-columns: 1fr; }
+  .report-layout { grid-template-columns: 1fr; }
+  .report-list { position: static; max-height: 280px; }
 }
 
 @media (max-width: 760px) {
@@ -1293,6 +1335,8 @@ body.drawer-open { overflow: hidden; }
   .rail-menu { left: 62px; top: 66px; width: 218px; }
   .main { grid-template-rows: 62px minmax(0, 1fr); }
   .topbar { height: 62px; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 10px; padding: 0 12px; }
+  .report-chart-grid { grid-template-columns: 1fr; }
+  .report-heading { flex-direction: column; }
   .topbar-back { width: 30px; height: 30px; }
   .topbar-right .ts { display: none; }
   .mode-badge { padding: 4px 6px; font-size: 8px; }

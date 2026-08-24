@@ -60,6 +60,14 @@ exclude = ["tests", "tests.*"]
 [tool.setuptools.package-data]
 "src.strategy_factory" = ["prompts/*.txt"]
 "src.data_layer" = ["resources/*.csv"]
+"src.web" = [
+    "static/*.css",
+    "static/*.html",
+    "static/*.js",
+    "static/vendor/phosphor/LICENSE",
+    "static/vendor/phosphor/regular/*.css",
+    "static/vendor/phosphor/regular/*.woff2",
+]
 
 [tool.black]
 line-length = 100

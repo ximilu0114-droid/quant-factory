@@ -90,6 +90,14 @@ def test_production_shell_wires_workflow_projection_without_demo_campaign_copy()
     assert "AUTHENTICATED M6 HISTORY" in script
     assert "async function applyReadOnlyBoundary" in script
     assert "dashboardChartBox" in script
+    assert "回测结果与证据" in index + script
+    assert "累计收益曲线" in script
+    assert "回撤曲线" in script
+    assert "每日收益分布" in script
+    assert "月度收益" in script
+    assert "renderReportCharts" in script
+    assert "nav-history?run_id=" in script
+    assert ".report-chart-grid" in style
     assert "grid-template-columns: minmax(0, 1fr)" in style
     assert "#dash-recent" in style
 
