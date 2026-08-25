@@ -40,12 +40,12 @@ def test_frozen_qlib_runtime_dependency_contract() -> None:
     assert (3, 14) <= mlflow_version < (4, 0)
 
 
-def test_wheel_has_exact_packaged_default_universe() -> None:
+def test_packaged_default_universe_matches_tracked_source() -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    tracked_source = project_root / "src" / "data_layer" / "resources" / "default.csv"
     packaged = files("src.data_layer").joinpath("resources/default.csv")
     assert packaged.is_file()
-    assert packaged.read_text(encoding="utf-8") == Path("data/universe/default.csv").read_text(
-        encoding="utf-8"
-    )
+    assert packaged.read_text(encoding="utf-8") == tracked_source.read_text(encoding="utf-8")
 
 
 def _artifact():

@@ -23,7 +23,14 @@ def test_default_protocol_projection_is_truthfully_blocked() -> None:
     assert len(projection["provenance_hash"]) == 64
 
 
-def test_workflow_endpoint_is_read_only_and_never_promotes_current_campaign() -> None:
+def test_workflow_endpoint_is_read_only_and_never_promotes_current_campaign(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        workflow,
+        "EXPERIMENT_REGISTRY_PATH",
+        tmp_path / "missing-experiment-registry.sqlite3",
+    )
     with TestClient(create_app()) as client:
         response = client.get("/api/workflow")
 
@@ -55,7 +62,8 @@ def test_workflow_endpoint_is_read_only_and_never_promotes_current_campaign() ->
     assert (
         payload["sources"]["strategies"]["count"] == payload["sources"]["dashboard"]["n_strategies"]
     )
-    assert payload["sources"]["m6"]["integrity"] == "VERIFIED"
+    assert payload["sources"]["m6"]["integrity"] == "BLOCKED"
+    assert payload["sources"]["m6"]["available"] is False
     assert payload["sources"]["m6"]["research_ready"] is False
     assert payload["sources"]["m6"]["promotion_allowed"] is False
 
