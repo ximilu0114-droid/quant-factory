@@ -1,7 +1,7 @@
 """QuantFactory Web 后端。
 
-单一 FastAPI 原型，保留 P0-P5 业务路由；M0 期间统一为本机只读，
-所有会启动计算或修改状态的请求均在应用边界阻断。
+单一 FastAPI 本机应用。只开放经 owner 确认的 DEMO 生成/回测，
+其他会启动计算或修改研究状态的请求均在应用边界阻断。
 
 前端是单 HTML + Vanilla JS（见 ``src/web/static/``），所有数据通过
 ``/api/*`` 拉取，长任务通过 ``/ws/{job_id}`` 收实时进度。
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -47,9 +48,19 @@ from src.utils.paths import (
 from src.web import jobs
 from src.web.routers import register_routers
 
-_M0_READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_M0_WEB_BLOCKED_REASON = "M0 阶段 Web 仅允许只读访问；禁止启动任务或修改状态"
-_M0_REMOTE_BLOCKED_REASON = "M0 阶段 Web 仅允许本机回环访问"
+_SAFE_WEB_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_DEMO_MUTATION_ROUTES = frozenset(
+    {
+        ("POST", "/api/generate"),
+        ("POST", "/api/backtest"),
+    }
+)
+_JOB_CANCEL_PATH_RE = re.compile(r"^/api/jobs/[0-9a-f]{64}/cancel$")
+_LOCAL_WEB_ORIGINS = frozenset({"http://127.0.0.1:8000", "http://localhost:8000"})
+_WEB_MUTATION_BLOCKED_REASON = (
+    "Web 只开放本机 DEMO 策略生成、日频回测和任务取消；其他写操作仍然禁止"
+)
+_REMOTE_CLIENT_BLOCKED_REASON = "Web 仅允许本机回环访问"
 
 
 def _is_loopback_client(host: str | None) -> bool:
@@ -62,6 +73,14 @@ def _is_loopback_client(host: str | None) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _is_allowed_demo_mutation(method: str, path: str) -> bool:
+    """Allow only the owner-confirmed interactive DEMO surface."""
+    normalized_method = str(method).upper()
+    if (normalized_method, path) in _DEMO_MUTATION_ROUTES:
+        return True
+    return normalized_method == "POST" and _JOB_CANCEL_PATH_RE.fullmatch(path) is not None
 
 
 # ============= 生命周期 =============
@@ -99,30 +118,39 @@ def create_app() -> FastAPI:
     )
 
     @app.middleware("http")
-    async def m0_read_only_gate(request: Request, call_next):
-        """Keep the unverified Web prototype read-only in every launch mode.
-
-        This boundary applies when the app is started directly via uvicorn as
-        well as through ``cli.web``.  It runs before routing/body validation,
-        so a blocked request cannot create a job or reach a service payload.
-        """
+    async def local_demo_gate(request: Request, call_next):
+        """Keep local DEMO compute narrow while all research mutations fail closed."""
         client_host = request.client.host if request.client else None
         if not _is_loopback_client(client_host):
             return JSONResponse(
                 status_code=403,
                 content={
-                    "detail": f"[BLOCKED] {_M0_REMOTE_BLOCKED_REASON}",
+                    "detail": f"[BLOCKED] {_REMOTE_CLIENT_BLOCKED_REASON}",
                     "credibility": "BLOCKED",
-                    "blocked_reasons": [_M0_REMOTE_BLOCKED_REASON],
+                    "blocked_reasons": [_REMOTE_CLIENT_BLOCKED_REASON],
                 },
             )
-        if request.method not in _M0_READ_ONLY_METHODS:
+        if request.method in _SAFE_WEB_METHODS:
+            return await call_next(request)
+        if _is_allowed_demo_mutation(request.method, request.url.path):
+            origin = request.headers.get("origin")
+            if origin and origin not in _LOCAL_WEB_ORIGINS:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": "[BLOCKED] DEMO 写操作只接受本机 Web UI 来源",
+                        "credibility": "BLOCKED",
+                        "blocked_reasons": ["DEMO 写操作只接受本机 Web UI 来源"],
+                    },
+                )
+            return await call_next(request)
+        if request.method not in _SAFE_WEB_METHODS:
             return JSONResponse(
                 status_code=503,
                 content={
-                    "detail": f"[BLOCKED] {_M0_WEB_BLOCKED_REASON}",
+                    "detail": f"[BLOCKED] {_WEB_MUTATION_BLOCKED_REASON}",
                     "credibility": "BLOCKED",
-                    "blocked_reasons": [_M0_WEB_BLOCKED_REASON],
+                    "blocked_reasons": [_WEB_MUTATION_BLOCKED_REASON],
                 },
             )
         return await call_next(request)
@@ -152,7 +180,7 @@ def create_app() -> FastAPI:
     async def ws_job(websocket: WebSocket, job_id: str) -> None:
         client_host = websocket.client.host if websocket.client else None
         if not _is_loopback_client(client_host):
-            await websocket.close(code=1008, reason=_M0_REMOTE_BLOCKED_REASON)
+            await websocket.close(code=1008, reason=_REMOTE_CLIENT_BLOCKED_REASON)
             return
         await websocket.accept()
         job = await jobs.get_job(job_id)

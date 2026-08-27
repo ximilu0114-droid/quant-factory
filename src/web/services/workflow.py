@@ -1,8 +1,8 @@
-"""Read-only projection for the local seven-stage research workbench.
+"""Truthful projection for the local seven-stage research workbench.
 
 The projection deliberately reports persisted facts and blockers.  It never
 infers research promotion from the existence of a DEMO artifact and never
-opens a write or locked-data capability for the Web process.
+opens a research-promotion or locked-data capability for the Web process.
 """
 
 from __future__ import annotations
@@ -35,13 +35,15 @@ from src.web.services import reports as reports_svc
 from src.web.services import strategies as strategies_svc
 from src.web.services._paths import UnsafeWebPath, resolve_descendant
 
-_READ_ONLY_REASON = "M0 阶段 Web 仅允许只读访问；禁止启动任务或修改状态"
+_RESEARCH_MUTATION_BLOCKED_REASON = (
+    "仅开放本机 DEMO 生成/回测；正式研究、数据写入、优化、" "Locked OOS 和导出仍然失败关闭"
+)
 _M7_ROOT = Path("anti_overfit") / "m7_snapshot_replay"
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 
 
 async def summary() -> dict[str, Any]:
-    """Return one truthful, read-only projection for the workflow home."""
+    """Return one truthful projection for the workflow home."""
     protocol = _protocol_projection(default_protocol_path())
     snapshots = _snapshot_projection(DEV_SNAPSHOTS_DIR)
     dashboard = await dashboard_svc.summary()
@@ -67,10 +69,18 @@ async def summary() -> dict[str, Any]:
         "generated_at": datetime.now(UTC).isoformat(),
         "capabilities": {
             "deployment": "LOCAL_LOOPBACK_ONLY",
-            "mode": "READ_ONLY",
-            "allowed_http_methods": ["GET", "HEAD", "OPTIONS"],
-            "mutations_enabled": False,
-            "blocked_reason": _READ_ONLY_REASON,
+            "mode": "DEMO_INTERACTIVE",
+            "allowed_http_methods": ["GET", "HEAD", "OPTIONS", "POST"],
+            "mutations_enabled": True,
+            "demo_mutations_enabled": True,
+            "writable_panels": ["generate", "backtest", "workbench"],
+            "allowed_mutations": [
+                "POST /api/generate",
+                "POST /api/backtest",
+                "POST /api/jobs/{job_id}/cancel",
+            ],
+            "research_mutations_enabled": False,
+            "blocked_reason": _RESEARCH_MUTATION_BLOCKED_REASON,
         },
         "campaign": {
             "id": protocol["name"],
@@ -171,6 +181,7 @@ def _snapshot_projection(root: Path) -> dict[str, Any]:
                 "manifest_hash": "",
                 "created_at": "",
                 "max_event_date": "",
+                "coverage": None,
                 "file_count": None,
                 "manifest_size_bytes": None,
                 "discovered_at": "",
@@ -219,12 +230,14 @@ def _snapshot_projection(root: Path) -> dict[str, Any]:
                 continue
             created_at = str(payload.get("created_at") or "")
             entries = payload.get("entries")
+            coverage = payload.get("coverage")
             item.update(
                 {
                     "snapshot_id": snapshot_id,
                     "manifest_hash": manifest_hash,
                     "created_at": created_at,
                     "max_event_date": str(payload.get("max_event_date") or ""),
+                    "coverage": coverage if isinstance(coverage, dict) else None,
                     "file_count": len(entries) if isinstance(entries, list) else None,
                     "projection_status": "JSON_PARSED_UNVERIFIED",
                 }

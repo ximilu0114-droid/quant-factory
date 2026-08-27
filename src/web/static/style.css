@@ -888,6 +888,8 @@ body.drawer-open { overflow: hidden; }
   letter-spacing: 0.09em;
 }
 .mode-readonly { border-color: rgba(105, 167, 216, 0.28); color: var(--info); }
+.mode-demo { border-color: rgba(255, 184, 77, 0.38); color: var(--warn); }
+.required { color: var(--danger); }
 .ts { white-space: nowrap; }
 
 .content {

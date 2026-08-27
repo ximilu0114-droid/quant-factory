@@ -1,6 +1,6 @@
 # QuantFactory Stage Status
 
-> Audited: 2026-08-17. “Engineering gate passed” means the implementation contract is
+> Audited: 2026-08-27. “Engineering gate passed” means the implementation contract is
 > verified; it does not promote a strategy or certify live-trading fidelity.
 
 ## Current Position
@@ -23,7 +23,7 @@ locked-OOS gates pass.
 | M5 AI generation | **ENGINEERING GATE PASSED** | Real MiniMax-M3 and explicit mock are distinguishable; immutable `StrategyArtifact`; exact fields/timing/rebalance/holding/parameter contracts; AST + subprocess sandbox; deterministic artifact; request stored only by hash | Promotion still depends on the concrete campaign's M0–M4 evidence; full Python remains the higher-risk experimental form |
 | M6 Automated optimization | **ENGINEERING GATE PASSED** | One bounded parameter/code orchestrator; pre-expansion grid cap; sealed benchmark metrics; complete success/failure accounting; hard constraints; deterministic ranking; pause/reject/explicit freeze controls | Research promotion still depends on the concrete campaign's M0–M4 evidence, campaign-bound benchmark/data acceptance, and an externally isolated pre-freeze proof |
 | M7 Robustness/locked OOS | **ENGINEERING GATE PASSED** | Shared-calendar stationary bootstrap, full-family White-style max-null/DSR, exact streamed CSCV/PBO, bounded serial perturbation replay, AUM×participation×liquidity runner replay, and an identity-bound non-compensating aggregate gate | No candidate has passed M7 research promotion: owner-sealed campaign thresholds, campaign-specific M1 data acceptance, and the one-time independently authorized locked OOS remain mandatory |
-| M8 Local workbench/forward | **OPTIONAL ENGINEERING CAPABILITY** | Local-only read gate and job/hash-chain panel; durable job identities; process termination adapter; Runner-backed signal-day decision proof; optional replay/review timeline | UI completion is optional product work; no real-session count is required for promotion or export |
+| M8 Local workbench/forward | **OPTIONAL ENGINEERING CAPABILITY** | Local-loopback DEMO allowlist for strict snapshot-bound generation/backtest/cancel requests; real HTML reports; read-only job/hash-chain supervision; durable job identities; process termination adapter; Runner-backed signal-day decision proof; optional replay/review timeline | Formal research mutations, data writes, optimization, Locked OOS and export remain closed in Web; no real-session count is required for promotion or export |
 | M9 Export/productization | **ENGINEERING FOUNDATION; WAITING FOR CAMPAIGN** | Role-separated Ed25519 lifecycle with direct `LOCKED_OOS_PASS → EXPORT_APPROVED`; optional forward-evidence path; signed revocation; immutable export candidate; deterministic execution contract; clean strategy replay; an owner-benchmark-approval-bound clean replay now passes with an exact recipe/result fingerprint | A real campaign must pass upstream research gates and locked OOS, then receive owner export approval; export is the project endpoint |
 
 M0/M1 are now closed as platform engineering stages, not as blanket research

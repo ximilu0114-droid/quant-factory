@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from src.backtest.core_contract import CORE_EXECUTION_CONTRACT
 from src.data_access import DevDataSession
 from src.utils.paths import REPORTS_DIR
 from src.web import jobs
@@ -22,10 +23,16 @@ async def generate(
     pool: list[str] | None = None,
     pool_name: str | None = None,
     pool_csv: str | None = None,
+    index_universe: str | None = None,
     start: str = "2024-01-02",
     end: str = "2024-12-31",
     cash: float = 1_000_000.0,
     slippage: float = 0.001,
+    signal_price: str = CORE_EXECUTION_CONTRACT.signal_price,
+    corporate_actions: str = CORE_EXECUTION_CONTRACT.corporate_action_mode,
+    unknown_st_policy: str = CORE_EXECUTION_CONTRACT.unknown_st_policy,
+    max_stale_mark_sessions: int = CORE_EXECUTION_CONTRACT.max_stale_mark_sessions,
+    costs: dict | None = None,
     auto_backtest: bool = True,
     data_session: DevDataSession | None = None,
     **_: dict,
@@ -36,21 +43,17 @@ async def generate(
         raise ValueError("user_request 不能为空")
 
     # 多股票池解析
-    from src.data_layer.universe import get_default_universe
-    from src.web.services.backtest import resolve_effective_pool
+    from src.web.services.backtest import resolve_run_universe
 
-    codes, _source = resolve_effective_pool(
+    codes, pool_source, point_in_time_universe = resolve_run_universe(
+        data_session=session,
+        start=start,
+        end=end,
         pool=pool,
         pool_name=pool_name,
         pool_csv=pool_csv,
+        index_universe=index_universe,
     )
-    if codes is None:
-        codes = get_default_universe()
-    if not codes:
-        raise ValueError(
-            "无法运行：未指定股票池且默认 universe 为空。"
-            "请配置 data/universe/default.csv 或显式传 pool_name / pool_csv / pool"
-        )
     pool = codes
 
     await job.send_log(f"开始 AI 生成：form={form}, backend={backend}")
@@ -93,10 +96,16 @@ async def generate(
 
     # 3. 已由共享服务适配。
     strategy = generated.strategy
+    from src.strategy_factory.generator import save_strategy_artifact
 
+    artifact_dir = save_strategy_artifact(generated, REPORTS_DIR / "generate" / "artifacts")
+    artifact_file = artifact_dir / "strategy_artifact.json"
     await job.send_artifact(
-        "generated_code", str(REPORTS_DIR / "generate" / f"{job.job_id}.py"), inline_code=code
+        "strategy_artifact",
+        str(artifact_file),
+        artifact_hash=generated.artifact.artifact_hash,
     )
+    await job.send_artifact("generated_code", str(artifact_file), inline_code=code)
     result: dict = {
         "code": code,
         "form": form,
@@ -104,6 +113,8 @@ async def generate(
         "model": generated.model,
         "validation_ok": True,
         "strategy_artifact": generated.artifact.to_dict(),
+        "strategy_artifact_path": str(artifact_file.relative_to(REPORTS_DIR)),
+        "pool_source": pool_source,
     }
 
     # 4. 可选：自动回测
@@ -111,16 +122,35 @@ async def generate(
         from src.web.services.backtest import _run_strategy_backtest
 
         await job.send_progress(3, 4, label="自动回测")
+        cost_values = dict(costs or {})
+        effective_slippage = float(cost_values.pop("slippage_rate", slippage))
         bt = await _run_strategy_backtest(
             strategy,
             pool,
             start,
             end,
             cash,
-            slippage,
+            effective_slippage,
             data_session=session,
+            cost_overrides=cost_values,
+            signal_price=signal_price,
+            corporate_actions=corporate_actions,
+            unknown_st_policy=unknown_st_policy,
+            max_stale_mark_sessions=max_stale_mark_sessions,
+            point_in_time_universe=point_in_time_universe,
+            strategy_name=f"generated_{generated.artifact.artifact_hash[:12]}",
+            strategy_params={"artifact_hash": generated.artifact.artifact_hash},
+            strategy_artifact_hash=generated.artifact.artifact_hash,
         )
         result["backtest"] = bt
+        if bt.get("report_dir"):
+            await job.send_artifact(
+                "report_dir",
+                str(REPORTS_DIR / bt["report_dir"]),
+                run_id=bt["run_id"],
+            )
+        if bt.get("metrics"):
+            await job.send_metric(bt["metrics"])
 
     await job.send_progress(4, 4, label="完成")
     await job.send_log("✅ 生成完成")

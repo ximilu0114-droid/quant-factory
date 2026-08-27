@@ -23,7 +23,7 @@ def test_default_protocol_projection_is_truthfully_blocked() -> None:
     assert len(projection["provenance_hash"]) == 64
 
 
-def test_workflow_endpoint_is_read_only_and_never_promotes_current_campaign(
+def test_workflow_endpoint_exposes_demo_only_without_promoting_current_campaign(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
@@ -37,8 +37,15 @@ def test_workflow_endpoint_is_read_only_and_never_promotes_current_campaign(
     assert response.status_code == 200
     payload = response.json()
     assert payload["schema_version"] == "quantfactory.web-workflow.v1"
-    assert payload["capabilities"]["mode"] == "READ_ONLY"
-    assert payload["capabilities"]["mutations_enabled"] is False
+    assert payload["capabilities"]["mode"] == "DEMO_INTERACTIVE"
+    assert payload["capabilities"]["mutations_enabled"] is True
+    assert payload["capabilities"]["demo_mutations_enabled"] is True
+    assert payload["capabilities"]["research_mutations_enabled"] is False
+    assert payload["capabilities"]["writable_panels"] == [
+        "generate",
+        "backtest",
+        "workbench",
+    ]
     assert payload["campaign"]["sealed"] is False
     assert payload["campaign"]["research_ready"] is False
     assert payload["active_stage"] == "protocol"
@@ -97,6 +104,12 @@ def test_production_shell_wires_workflow_projection_without_demo_campaign_copy()
     assert 'label: "可读取历史报告"' in script
     assert "AUTHENTICATED M6 HISTORY" in script
     assert "async function applyReadOnlyBoundary" in script
+    assert "demo_mutations_enabled" in script
+    assert 'run_mode: "demo"' in script
+    assert "data_snapshot" in script
+    assert "MiniMax M3" in script
+    assert 'id="${prefix}-start" type="date" required' in script
+    assert 'demoScenarioFields("gen")' in script
     assert "dashboardChartBox" in script
     assert "回测结果与证据" in index + script
     assert "累计收益曲线" in script

@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import (
@@ -27,12 +29,14 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 
-from src.data_access import DataAccessDenied
+from src.data_access import DataAccessDenied, DevDataSession, open_runtime_dev_session
+from src.research_protocol import RunAuthorization, RunBlockedError, RunPurpose, authorize_run
 from src.utils.paths import (
     BACKTEST_REPORTS_DIR,
     REPORTS_DIR,
 )
 from src.web import jobs
+from src.web.contracts import DemoBacktestRequest, DemoGenerateRequest
 from src.web.job_registry import PersistentJobError
 from src.web.services import (
     anti_overfit as anti_overfit_svc,
@@ -166,14 +170,16 @@ def register_routers(app: FastAPI) -> None:
 
     @app.post("/api/generate")
     async def api_generate(
-        payload: dict = Body(...),  # noqa: B008
+        payload: DemoGenerateRequest,
         idempotency_key: str = Header(alias="Idempotency-Key"),
     ) -> dict:
+        normalized = payload.model_dump(mode="json")
+        authorization = _authorize_demo_request(normalized, RunPurpose.GENERATE)
         job = await _run_persistent_job(
             "generate",
-            payload,
+            normalized,
             idempotency_key,
-            lambda j: generate_svc.generate(j, **payload),
+            lambda j: _run_demo_generate(j, normalized, authorization),
         )
         return {"job_id": job.job_id, "name": job.name}
 
@@ -181,14 +187,16 @@ def register_routers(app: FastAPI) -> None:
 
     @app.post("/api/backtest")
     async def api_backtest(
-        payload: dict = Body(...),  # noqa: B008
+        payload: DemoBacktestRequest,
         idempotency_key: str = Header(alias="Idempotency-Key"),
     ) -> dict:
+        normalized = payload.model_dump(mode="json")
+        authorization = _authorize_demo_request(normalized, RunPurpose.BACKTEST)
         job = await _run_persistent_job(
             "backtest",
-            payload,
+            normalized,
             idempotency_key,
-            lambda j: backtest_svc.run(j, **payload),
+            lambda j: _run_demo_backtest(j, normalized, authorization),
         )
         return {"job_id": job.job_id, "name": job.name}
 
@@ -332,3 +340,78 @@ async def _run_persistent_job(name: str, payload: dict, idempotency_key: str, fa
         )
     except PersistentJobError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+def _authorize_demo_request(payload: dict, purpose: RunPurpose) -> RunAuthorization:
+    """Authorize the exact visible scenario before a durable job is registered."""
+    try:
+        return authorize_run(
+            mode=payload["run_mode"],
+            purpose=purpose,
+            research_capable=False,
+            start=payload["start"],
+            end=payload["end"],
+        )
+    except (KeyError, RunBlockedError, TypeError, ValueError) as exc:
+        detail = str(exc)
+        if not detail.startswith("[BLOCKED]"):
+            detail = f"[BLOCKED] DEMO 运行授权失败：{detail}"
+        raise HTTPException(status_code=422, detail=detail) from None
+
+
+async def _open_demo_session(
+    job: jobs.Job,
+    payload: dict,
+    authorization: RunAuthorization,
+    *,
+    actor: str,
+) -> DevDataSession:
+    """Open one manifest-verified snapshot session with a bounded warm-up window."""
+    start = date.fromisoformat(payload["start"])
+    history_start = (start - timedelta(days=365)).isoformat()
+    snapshot_id = payload["data_snapshot"]
+    await job.send_log(
+        f"DEMO 数据会话：snapshot={snapshot_id} 授权区间={history_start}~{payload['end']}"
+    )
+    return await asyncio.to_thread(
+        open_runtime_dev_session,
+        authorization,
+        start=history_start,
+        end=payload["end"],
+        actor=actor,
+        snapshot_id=snapshot_id,
+    )
+
+
+async def _run_demo_generate(
+    job: jobs.Job,
+    payload: dict,
+    authorization: RunAuthorization,
+) -> dict:
+    session = await _open_demo_session(
+        job,
+        payload,
+        authorization,
+        actor="web.demo.generate",
+    )
+    service_payload = dict(payload)
+    service_payload.pop("run_mode", None)
+    service_payload.pop("data_snapshot", None)
+    return await generate_svc.generate(job, data_session=session, **service_payload)
+
+
+async def _run_demo_backtest(
+    job: jobs.Job,
+    payload: dict,
+    authorization: RunAuthorization,
+) -> dict:
+    session = await _open_demo_session(
+        job,
+        payload,
+        authorization,
+        actor="web.demo.backtest",
+    )
+    service_payload = dict(payload)
+    service_payload.pop("run_mode", None)
+    service_payload.pop("data_snapshot", None)
+    return await backtest_svc.run(job, data_session=session, **service_payload)

@@ -426,6 +426,25 @@ function setStatus(kind, text) {
 
 async function applyReadOnlyBoundary(root, panelName) {
   if (!root) return;
+  if (!workflowState) {
+    try { await ensureWorkflow(); } catch (error) { /* Fail closed below. */ }
+  }
+  const writablePanels = new Set(workflowState?.capabilities?.writable_panels || []);
+  if (workflowState?.capabilities?.demo_mutations_enabled && writablePanels.has(panelName)) {
+    if ((panelName === "generate" || panelName === "backtest") && !root.querySelector(".demo-boundary-banner")) {
+      const banner = el("div", { className: "boundary-banner demo-boundary-banner", role: "status" },
+        el("i", { className: "ph ph-flask", ariaHidden: "true" }),
+        el("div", {},
+          el("strong", {}, "本机 DEMO 可执行"),
+          el("p", {}, "结果固定标记为 DEMO / UNVERIFIED；不会访问 Locked OOS，也不能推动策略晋级。"),
+        ),
+      );
+      const subtitle = root.querySelector(".page-sub");
+      if (subtitle) subtitle.insertAdjacentElement("afterend", banner);
+      else root.prepend(banner);
+    }
+    return;
+  }
   const controls = MUTATION_CONTROLS
     .map((id) => root.querySelector(`#${id}`))
     .filter(Boolean);
@@ -718,7 +737,7 @@ RENDERERS.workflow = async function () {
     const data = await ensureWorkflow(true);
     $("#topbar-title").textContent = data.campaign.label;
     $("#mode-badge").textContent = data.capabilities.mode;
-    $("#mode-badge").className = "mode-badge mode-readonly";
+    $("#mode-badge").className = "mode-badge mode-demo";
     root.innerHTML = `
       <h1 class="sr-only">QuantFactory 研究工作流</h1>
       <section class="workflow-pipeline" aria-label="研究阶段">
@@ -737,7 +756,7 @@ RENDERERS.workflow = async function () {
           <div class="gate-checks" id="workflow-checks"></div>
           <footer class="gate-actions">
             <button class="btn btn-primary" id="workflow-blockers-btn" type="button"><i class="ph ph-list-checks"></i>查看阻断项</button>
-            <span class="gate-estimate">当前 Web 保持只读，不会写入协议或触碰 Locked OOS</span>
+            <span class="gate-estimate">Web 仅允许 DEMO 策略生成/回测；不写入协议、不触碰 Locked OOS</span>
           </footer>
         </div>
         <aside class="evidence-pane">
@@ -1470,7 +1489,7 @@ function renderUniverseFiles(files) {
 // 暴露给回测/优化 panel 的"股票池"下拉选项（"无" / 已注册池 / 自定义 CSV）
 // 调用方读这个常量生成下拉
 const POOL_OPTIONS = [
-  { value: "__none__", label: "无（用默认 universe 候选）", default: true },
+  { value: "__none__", label: "请选择股票池或指数成分", default: true },
 ];
 // 异步初始化时填充
 let POOL_OPTIONS_DYNAMIC = null;
@@ -1528,15 +1547,249 @@ RENDERERS.strategies = async function () {
 // Panel: Generate
 // ============================================================
 
+function demoScenarioFields(prefix) {
+  return `
+    <div class="field">
+      <label>不可变 DEV 数据快照 <span class="required">*</span></label>
+      <select id="${prefix}-snapshot" required>
+        <option value="" selected>请选择数据快照</option>
+      </select>
+      <div class="dim mt-1" id="${prefix}-snapshot-hint">日期必须由本次回测场景选择，不会使用固定日期。</div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>开始日期 <span class="required">*</span></label>
+        <input id="${prefix}-start" type="date" required />
+      </div>
+      <div class="field">
+        <label>结束日期 <span class="required">*</span></label>
+        <input id="${prefix}-end" type="date" required />
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>初始资金（元） <span class="required">*</span></label>
+        <input id="${prefix}-cash" type="number" min="0.01" step="0.01" placeholder="例如 1000000" required />
+      </div>
+      <div class="field">
+        <label>历史 ST 状态缺失</label>
+        <select id="${prefix}-st">
+          <option value="block" selected>禁止交易（保守默认）</option>
+          <option value="raise">直接报错</option>
+          <option value="assume_non_st">假设非 ST（仅 DEMO 近似）</option>
+        </select>
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>信号价格</label>
+        <select id="${prefix}-signal">
+          <option value="adjusted" selected>复权信号（推荐）</option>
+          <option value="raw">未复权信号</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>公司行动</label>
+        <select id="${prefix}-corp">
+          <option value="strict" selected>严格阻断（默认）</option>
+          <option value="factor_receivable">因子应收（仅 DEMO 近似）</option>
+          <option value="factor_cash">因子现金（仅 DEMO 近似）</option>
+          <option value="none">忽略（仅排错）</option>
+        </select>
+      </div>
+    </div>
+    <details class="mb-2">
+      <summary class="muted" style="cursor: pointer;">执行成本与成交约束（Core Execution v1）</summary>
+      <div class="mt-2">
+        <div class="field-row">
+          <div class="field"><label>佣金率</label><input id="${prefix}-commission" type="number" step="0.00001" min="0" value="0.00015" /></div>
+          <div class="field"><label>单笔最低佣金</label><input id="${prefix}-commission-min" type="number" step="0.01" min="0" value="5" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>印花税</label>
+            <select id="${prefix}-stamp-mode"><option value="historical" selected>历史分段</option><option value="fixed">固定费率</option></select>
+          </div>
+          <div class="field"><label>固定印花税率</label><input id="${prefix}-stamp-rate" type="number" step="0.00001" min="0" value="0.001" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>过户费</label>
+            <select id="${prefix}-transfer-mode"><option value="historical" selected>历史分段</option><option value="fixed">固定费率</option></select>
+          </div>
+          <div class="field"><label>固定过户费率</label><input id="${prefix}-transfer-rate" type="number" step="0.000001" min="0" value="0.00001" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>滑点率</label><input id="${prefix}-slippage" type="number" step="0.0001" min="0" max="0.9999" value="0.001" /></div>
+          <div class="field"><label>冲击成本率</label><input id="${prefix}-impact" type="number" step="0.0001" min="0" value="0" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>成交量参与率上限</label><input id="${prefix}-volume-part" type="number" step="0.01" min="0" max="1" value="0.10" /></div>
+          <div class="field">
+            <label>成交量参考</label>
+            <select id="${prefix}-volume-ref"><option value="previous_day" selected>前一交易日</option><option value="open_auction">开盘竞价量</option><option value="none">不限量</option></select>
+          </div>
+        </div>
+        <div class="field"><label>最大停牌估值交易日</label><input id="${prefix}-stale" type="number" min="1" step="1" value="20" /></div>
+      </div>
+    </details>
+  `;
+}
+
+function numericField(id, label, { positive = false } = {}) {
+  const value = Number($(id)?.value);
+  if (!Number.isFinite(value) || (positive ? value <= 0 : value < 0)) {
+    throw new Error(`${label}必须是${positive ? "正" : "非负"}数`);
+  }
+  return value;
+}
+
+function demoScenarioPayload(prefix) {
+  const data_snapshot = $(`#${prefix}-snapshot`)?.value || "";
+  const start = $(`#${prefix}-start`)?.value || "";
+  const end = $(`#${prefix}-end`)?.value || "";
+  if (!data_snapshot) throw new Error("请选择不可变 DEV 数据快照");
+  if (!start || !end) throw new Error("请选择本次回测的开始和结束日期");
+  if (start > end) throw new Error("开始日期不能晚于结束日期");
+  return {
+    run_mode: "demo",
+    data_snapshot,
+    start,
+    end,
+    cash: numericField(`#${prefix}-cash`, "初始资金", { positive: true }),
+    signal_price: $(`#${prefix}-signal`).value,
+    corporate_actions: $(`#${prefix}-corp`).value,
+    unknown_st_policy: $(`#${prefix}-st`).value,
+    max_stale_mark_sessions: Math.trunc(numericField(`#${prefix}-stale`, "最大停牌估值交易日", { positive: true })),
+    costs: {
+      commission_rate: numericField(`#${prefix}-commission`, "佣金率"),
+      commission_min: numericField(`#${prefix}-commission-min`, "最低佣金"),
+      stamp_tax_mode: $(`#${prefix}-stamp-mode`).value,
+      stamp_tax_rate: numericField(`#${prefix}-stamp-rate`, "印花税率"),
+      transfer_fee_mode: $(`#${prefix}-transfer-mode`).value,
+      transfer_fee_rate: numericField(`#${prefix}-transfer-rate`, "过户费率"),
+      slippage_rate: numericField(`#${prefix}-slippage`, "滑点率"),
+      impact_rate: numericField(`#${prefix}-impact`, "冲击成本率"),
+      volume_participation: numericField(`#${prefix}-volume-part`, "成交量参与率"),
+      volume_reference: $(`#${prefix}-volume-ref`).value,
+    },
+  };
+}
+
+function addCalendarDays(isoDate, days) {
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return "";
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+async function populateSnapshotSelect(prefix) {
+  const select = $(`#${prefix}-snapshot`);
+  const hint = $(`#${prefix}-snapshot-hint`);
+  if (!select || !hint) return;
+  const workflow = await ensureWorkflow();
+  const items = workflow?.sources?.snapshots?.items || [];
+  select.innerHTML = "";
+  select.append(el("option", { value: "", textContent: "请选择数据快照" }));
+  for (const item of items) {
+    const id = item.snapshot_id || item.directory_id;
+    if (!id) continue;
+    const coverage = item.coverage;
+    const range = coverage?.start && coverage?.end ? ` · ${coverage.start} ~ ${coverage.end}` : "";
+    const status = item.projection_status === "BLOCKED_OVERSIZED"
+      ? "manifest 较大，运行时完整验证"
+      : "DEMO / UNVERIFIED";
+    select.append(el("option", {
+      value: id,
+      textContent: `${id}${range} · ${status}`,
+    }));
+  }
+  select.onchange = () => {
+    const item = items.find(entry => (entry.snapshot_id || entry.directory_id) === select.value);
+    const startInput = $(`#${prefix}-start`);
+    const endInput = $(`#${prefix}-end`);
+    if (!item) {
+      hint.textContent = "日期必须由本次回测场景选择，不会使用固定日期。";
+      return;
+    }
+    const coverage = item.coverage;
+    if (coverage?.start && coverage?.end) {
+      const warmupStart = addCalendarDays(coverage.start, 365);
+      startInput.min = warmupStart;
+      startInput.max = coverage.end;
+      endInput.min = warmupStart;
+      endInput.max = coverage.end;
+      hint.textContent = `快照覆盖 ${coverage.start} ~ ${coverage.end}；系统保留 365 天预热，回测开始最早 ${warmupStart}。`;
+    } else {
+      startInput.removeAttribute("min");
+      startInput.removeAttribute("max");
+      endInput.removeAttribute("min");
+      endInput.removeAttribute("max");
+      hint.textContent = "该快照 manifest 过大，页面未解析覆盖范围；提交后后端仍会完整校验。";
+    }
+  };
+}
+
+async function populateBackendSelect() {
+  const select = $("#gen-backend");
+  const hint = $("#gen-backend-hint");
+  if (!select) return;
+  const definitions = [
+    ["mock", "Mock（本地测试）", null],
+    ["minimax", "MiniMax M3", "MINIMAX_API_KEY"],
+    ["openai", "OpenAI", "OPENAI_API_KEY"],
+    ["anthropic", "Anthropic", "ANTHROPIC_API_KEY"],
+    ["deepseek", "DeepSeek", "DEEPSEEK_API_KEY"],
+    ["qwen", "Qwen", "QWEN_API_KEY"],
+  ];
+  let env = {};
+  try { env = (await api.get("/api/settings"))?.env || {}; } catch (error) { env = {}; }
+  select.innerHTML = "";
+  select.append(el("option", { value: "", textContent: "请选择模型" }));
+  for (const [value, label, key] of definitions) {
+    const configured = key === null || Boolean(env[key]);
+    select.append(el("option", {
+      value,
+      textContent: `${label} · ${configured ? "可用" : "未检测到 Key"}`,
+      disabled: !configured,
+    }));
+  }
+  if (hint) hint.textContent = "Key 只在服务端读取；页面只显示是否已配置，不会返回密钥。";
+}
+
+function renderDemoResultLinks(container, result, { generated = false } = {}) {
+  if (!container) return;
+  container.innerHTML = "";
+  const backtest = generated ? result?.backtest : result;
+  if (generated && result?.strategy_artifact) {
+    container.append(
+      el("div", { className: "alert success mb-2" },
+        el("strong", {}, "策略已验证并保存"),
+        el("div", { className: "mono mt-1", textContent: `artifact ${result.strategy_artifact.artifact_hash}` }),
+      ),
+    );
+  }
+  if (backtest?.report_url) {
+    container.append(
+      el("a", {
+        className: "btn btn-primary",
+        href: `${backtest.report_url}/report.html`,
+        target: "_blank",
+        rel: "noopener",
+      }, el("i", { className: "ph ph-chart-line-up" }), "打开本次回测完整报告"),
+    );
+  }
+}
+
 RENDERERS.generate = function () {
   const root = $("#panel-generate");
   root.innerHTML = `
     <h1 class="page-title">AI 工厂</h1>
-    <p class="page-sub">文本需求 → LLM 生成 → 校验 → 一键回测</p>
+    <p class="page-sub">策略决定选股、持有和调仓；页面只定义本次 DEMO 的数据、日期、资金和成交条件。</p>
     <div class="card mb-3">
       <div class="field">
-        <label>策略需求（中文）</label>
-        <textarea id="gen-request" placeholder="例：5日动量 + 20日均量过滤，避开 ST">动量策略，5 日涨幅排名前 5</textarea>
+        <label>策略需求（中文） <span class="required">*</span></label>
+        <textarea id="gen-request" placeholder="例：每 5 个交易日调仓，买入 20 日动量最强的 5 只股票，跌破 60 日均线卖出"></textarea>
       </div>
       <div class="field-row">
         <div class="field">
@@ -1549,19 +1802,15 @@ RENDERERS.generate = function () {
         </div>
         <div class="field">
           <label>LLM Backend</label>
-          <select id="gen-backend">
-            <option value="mock" selected>mock（无 key）</option>
-            <option value="openai">OpenAI</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="deepseek">DeepSeek</option>
-            <option value="qwen">Qwen</option>
-          </select>
+          <select id="gen-backend"><option value="" selected>检测配置…</option></select>
+          <div class="dim mt-1" id="gen-backend-hint"></div>
         </div>
       </div>
       <div class="field-row">
         <div class="field">
-          <label>Top N</label>
+          <label>策略允许的最大选股数</label>
           <input id="gen-topn" type="number" value="5" min="1" max="20" />
+          <div class="dim mt-1">这是生成安全上限；实际持股数由生成的策略 contract 声明。</div>
         </div>
         <div class="field">
           <label>自动回测</label>
@@ -1572,12 +1821,13 @@ RENDERERS.generate = function () {
         </div>
       </div>
       <div class="field">
-        <label>股票池</label>
+        <label>股票池 / 历史指数成分 <span class="required">*</span></label>
         <select id="gen-pool">
-          <option value="__none__" selected>无（默认 universe）</option>
+          <option value="__none__" selected>请选择</option>
         </select>
         <div class="dim mt-1" id="gen-pool-hint"></div>
       </div>
+      ${demoScenarioFields("gen")}
       <button class="btn btn-primary" id="gen-btn">生成策略</button>
     </div>
 
@@ -1589,6 +1839,7 @@ RENDERERS.generate = function () {
     <div class="card mb-3">
       <div class="card-title">回测指标</div>
       <div class="grid grid-3" id="gen-metrics"><p class="muted">尚无数据</p></div>
+      <div class="mt-2" id="gen-result-links"></div>
     </div>
 
     <div class="card">
@@ -1597,16 +1848,32 @@ RENDERERS.generate = function () {
     </div>
   `;
   $("#gen-btn").onclick = () => startGenerate();
-  populatePoolSelect("#gen-pool", "gen-pool-hint");
+  populatePoolSelect("#gen-pool", "gen-pool-hint", { allowIndex: true, allowCustom: false });
+  populateSnapshotSelect("gen");
+  populateBackendSelect();
   restoreActiveJobsForPanel("generate");
 };
 
 async function startGenerate() {
-  const user_request = $("#gen-request").value;
-  const form = $("#gen-form").value;
-  const backend = $("#gen-backend").value;
-  const top_n = parseInt($("#gen-topn").value, 10) || 5;
-  const auto_backtest = $("#gen-backtest").value === "true";
+  let payload;
+  try {
+    const user_request = $("#gen-request").value.trim();
+    const backend = $("#gen-backend").value;
+    if (!user_request) throw new Error("请先写明策略规则");
+    if (!backend) throw new Error("请选择 LLM Backend");
+    payload = {
+      ...demoScenarioPayload("gen"),
+      ..._poolPayload("#gen-pool", { requireChoice: true, demoContract: true }),
+      user_request,
+      form: $("#gen-form").value,
+      backend,
+      top_n: parseInt($("#gen-topn").value, 10) || 5,
+      auto_backtest: $("#gen-backtest").value === "true",
+    };
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
   const logEl = $("#gen-log");
   const metricsEl = $("#gen-metrics");
   // 重置流式输出
@@ -1616,11 +1883,7 @@ async function startGenerate() {
   await runJob({
     title: "开始 AI 策略生成",
     panel: "generate",
-    start: () => api.post("/api/generate", {
-      user_request, form, backend, top_n, auto_backtest,
-      start: "2024-01-02", end: "2024-12-31",
-      ..._poolPayload("#gen-pool"),
-    }),
+    start: () => api.post("/api/generate", payload),
     logEl,
     progressBarEl: null, progressEl: null, metricEl: metricsEl,
     onArtifact: (p) => {
@@ -1633,6 +1896,7 @@ async function startGenerate() {
       if (p?.code) {
         streamBox.textContent = p.code;
       }
+      renderDemoResultLinks($("#gen-result-links"), p, { generated: true });
     },
   });
 }
@@ -1645,7 +1909,7 @@ RENDERERS.backtest = function () {
   const root = $("#panel-backtest");
   root.innerHTML = `
     <h1 class="page-title">回测工作台</h1>
-    <p class="page-sub">选策略 → 选参数 → 跑回测</p>
+    <p class="page-sub">回测场景设定数据和成交环境；持股数与调仓频率属于策略参数。</p>
     <div class="card mb-3">
       <div class="field-row">
         <div class="field">
@@ -1655,50 +1919,14 @@ RENDERERS.backtest = function () {
           </select>
         </div>
         <div class="field">
-          <label>股票池</label>
+          <label>股票池 / 历史指数成分 <span class="required">*</span></label>
           <select id="bt-pool">
-            <option value="__none__" selected>无（用默认 universe 候选）</option>
+            <option value="__none__" selected>请选择</option>
           </select>
           <div class="dim mt-1" id="bt-pool-hint"></div>
         </div>
       </div>
-      <div class="field-row">
-        <div class="field">
-          <label>开始日期</label>
-          <input id="bt-start" value="2024-01-02" />
-        </div>
-        <div class="field">
-          <label>结束日期</label>
-          <input id="bt-end" value="2024-12-31" />
-        </div>
-      </div>
-      <div class="field-row">
-        <div class="field">
-          <label>初始资金</label>
-          <input id="bt-cash" type="number" value="1000000" />
-        </div>
-        <div class="field">
-          <label>滑点</label>
-          <input id="bt-slippage" type="number" step="0.0001" value="0.001" />
-        </div>
-      </div>
-      <div class="field-row">
-        <div class="field">
-          <label>信号价格</label>
-          <select id="bt-signal">
-            <option value="adjusted" selected>复权（推荐）</option>
-            <option value="raw">未复权</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>公司行动</label>
-          <select id="bt-corp">
-            <option value="factor_receivable">应收（仅 DEMO 近似）</option>
-            <option value="strict" selected>严格阻断（默认）</option>
-            <option value="none">忽略</option>
-          </select>
-        </div>
-      </div>
+      ${demoScenarioFields("bt")}
       <details class="mb-2">
         <summary class="muted" style="cursor: pointer;">策略参数（高级）</summary>
         <div class="mt-2">
@@ -1715,11 +1943,11 @@ RENDERERS.backtest = function () {
           <div class="field-row">
             <div class="field">
               <label>top_n</label>
-              <input id="bt-tn" type="number" value="3" />
+              <input id="bt-tn" type="number" value="5" min="1" />
             </div>
             <div class="field">
               <label>weight_per_stock</label>
-              <input id="bt-w" type="number" step="0.01" value="0.2" />
+              <input id="bt-w" type="number" step="0.01" min="0.01" max="1" placeholder="留空 = 策略等权" />
             </div>
           </div>
         </div>
@@ -1733,6 +1961,7 @@ RENDERERS.backtest = function () {
         <a class="btn" href="#reports"><i class="ph ph-chart-line-up"></i>查看历史结果与收益曲线</a>
       </div>
       <div class="grid grid-3" id="bt-metrics"><p class="muted">尚无数据</p></div>
+      <div class="mt-2" id="bt-result-links"></div>
     </div>
 
     <div class="card">
@@ -1741,12 +1970,13 @@ RENDERERS.backtest = function () {
     </div>
   `;
   $("#bt-btn").onclick = () => startBacktest();
-  populatePoolSelect("#bt-pool", "bt-pool-hint");
+  populatePoolSelect("#bt-pool", "bt-pool-hint", { allowIndex: true, allowCustom: false });
+  populateSnapshotSelect("bt");
   restoreActiveJobsForPanel("backtest");
 };
 
-// 把逻辑池填充到指定 <select>，下拉选项含"无" + 命名池
-async function populatePoolSelect(selectId, hintId) {
+// 把逻辑池填充到指定 <select>；DEMO 页面可显式选历史指数成分。
+async function populatePoolSelect(selectId, hintId, { allowIndex = false, allowCustom = true } = {}) {
   const sel = $(selectId);
   if (!sel) return;
   const opts = await fetchPoolOptions();
@@ -1758,9 +1988,12 @@ async function populatePoolSelect(selectId, hintId) {
     if (o.value === prev) opt.selected = true;
     sel.append(opt);
   }
-  // 上传自定义 CSV 选项
-  const customOpt = el("option", { value: "__custom__", textContent: "自定义 CSV（下方填路径）" });
-  sel.append(customOpt);
+  if (allowIndex) {
+    sel.append(el("option", { value: "index:000300.SH", textContent: "沪深 300 历史成分（000300.SH）" }));
+  }
+  if (allowCustom) {
+    sel.append(el("option", { value: "__custom__", textContent: "自定义 CSV（下方填路径）" }));
+  }
   sel.onchange = () => updatePoolHint(selectId, hintId);
   updatePoolHint(selectId, hintId);
 }
@@ -1771,11 +2004,13 @@ function updatePoolHint(selectId, hintId) {
   if (!sel || !hint) return;
   const v = sel.value;
   if (v === "__none__") {
-    hint.textContent = "未指定：使用默认 universe，策略自选股";
+    hint.textContent = "必选。这是回测场景的可投资范围，不会替策略决定持有天数或调仓频率。";
   } else if (v === "__custom__") {
     hint.textContent = "在下方输入自定义 CSV 路径";
   } else if (v.startsWith("named:")) {
     hint.textContent = `使用命名池: ${v.slice(6)}`;
+  } else if (v.startsWith("index:")) {
+    hint.textContent = `使用 ${v.slice(6)} 的历史时点成分，不用今日成分回填过去。`;
   } else {
     hint.textContent = "";
   }
@@ -1783,32 +2018,32 @@ function updatePoolHint(selectId, hintId) {
 
 async function startBacktest() {
   const strategy = $("#bt-strategy").value;
-  const params = {
-    short_window: parseInt($("#bt-sw").value, 10),
-    long_window: parseInt($("#bt-lw").value, 10),
-    top_n: parseInt($("#bt-tn").value, 10),
-    weight_per_stock: parseFloat($("#bt-w").value),
-  };
-  const poolSel = $("#bt-pool").value;
-  let pool_name = null, pool_csv = null;
-  if (poolSel.startsWith("named:")) pool_name = poolSel.slice(6);
-  else if (poolSel === "__custom__") pool_csv = "";  // 用下面的 path 输入
-  const start = $("#bt-start").value;
-  const end = $("#bt-end").value;
-  const init_cash = parseFloat($("#bt-cash").value);
-  const slippage = parseFloat($("#bt-slippage").value);
-  const signal_price = $("#bt-signal").value;
-  const corporate_actions = $("#bt-corp").value;
+  let payload;
+  try {
+    const weightText = $("#bt-w").value.trim();
+    payload = {
+      ...demoScenarioPayload("bt"),
+      ..._poolPayload("#bt-pool", { requireChoice: true, demoContract: true }),
+      strategy,
+      params: {
+        short_window: parseInt($("#bt-sw").value, 10),
+        long_window: parseInt($("#bt-lw").value, 10),
+        top_n: parseInt($("#bt-tn").value, 10),
+        weight_per_stock: weightText ? Number(weightText) : null,
+      },
+    };
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
+  const { start, end } = payload;
   const logEl = $("#bt-log");
   const metricsEl = $("#bt-metrics");
 
   await runJob({
     title: `回测 ${strategy} (${start} ~ ${end})`,
     panel: "backtest",
-    start: () => api.post("/api/backtest", {
-      strategy, params, start, end, init_cash, slippage,
-      signal_price, corporate_actions, pool_name, pool_csv,
-    }),
+    start: () => api.post("/api/backtest", payload),
     logEl, progressBarEl: null, progressEl: null, metricEl: metricsEl,
     onArtifact: () => { /* 由 runJob 的包装函数统一写日志（带 buffer） */ },
     onDone: (p) => {
@@ -1823,6 +2058,7 @@ async function startBacktest() {
         </div>`;
         metricsEl.insertAdjacentHTML("afterbegin", banner);
       }
+      renderDemoResultLinks($("#bt-result-links"), p);
     },
   });
 }
@@ -1963,10 +2199,20 @@ RENDERERS.optimize = function () {
   _previewTrainSplit();
 };
 
-function _poolPayload(selectId) {
+function _poolPayload(selectId, { requireChoice = false, demoContract = false } = {}) {
   const v = $(selectId).value;
-  if (v === "__none__") return { pool_name: null, pool_csv: null };
-  if (v.startsWith("named:")) return { pool_name: v.slice(6), pool_csv: null };
+  if (v === "__none__") {
+    if (requireChoice) throw new Error("请显式选择股票池或历史指数成分");
+    return demoContract
+      ? { pool_name: null, index_universe: null }
+      : { pool_name: null, pool_csv: null };
+  }
+  if (v.startsWith("named:")) {
+    return demoContract
+      ? { pool_name: v.slice(6), index_universe: null }
+      : { pool_name: v.slice(6), pool_csv: null };
+  }
+  if (v.startsWith("index:")) return { pool_name: null, index_universe: v.slice(6) };
   return { pool_name: null, pool_csv: "" };
 }
 

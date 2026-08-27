@@ -1,4 +1,4 @@
-"""M0 Web boundary must block all state-changing HTTP requests."""
+"""The local Web boundary permits only the confirmed DEMO mutation allowlist."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 import src.web.app as web_app_module
 from src.data_access import DataAccessDenied
 from src.web import jobs
-from src.web.app import _is_loopback_client, create_app
+from src.web.app import _is_allowed_demo_mutation, _is_loopback_client, create_app
 from src.web.services import data as data_service
 from src.web.services import settings as settings_service
 
@@ -18,8 +18,6 @@ from src.web.services import settings as settings_service
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("post", "/api/backtest"),
-        ("post", "/api/generate"),
         ("post", "/api/optimize/param"),
         ("post", "/api/data/pull"),
         ("post", "/api/anti-overfit/run"),
@@ -34,20 +32,63 @@ def test_mutating_web_endpoints_are_blocked_before_job_or_payload(
 
     async def must_not_start_job(*_args, **_kwargs):
         calls.append("job")
-        raise AssertionError("M0 Web gate must block before a job starts")
+        raise AssertionError("Web gate must block before a job starts")
 
     monkeypatch.setattr(jobs, "run_coro_as_job", must_not_start_job)
 
     with TestClient(create_app()) as client:
         response = client.request(method.upper(), path, json={})
 
+    reason = "Web 只开放本机 DEMO 策略生成、日频回测和任务取消；其他写操作仍然禁止"
     assert response.status_code == 503
     assert response.json() == {
-        "detail": "[BLOCKED] M0 阶段 Web 仅允许只读访问；禁止启动任务或修改状态",
+        "detail": f"[BLOCKED] {reason}",
         "credibility": "BLOCKED",
-        "blocked_reasons": ["M0 阶段 Web 仅允许只读访问；禁止启动任务或修改状态"],
+        "blocked_reasons": [reason],
     }
     assert calls == []
+
+
+@pytest.mark.parametrize("path", ["/api/generate", "/api/backtest"])
+def test_demo_routes_reach_strict_request_validation_without_starting_invalid_job(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    calls: list[str] = []
+
+    async def must_not_start_job(*_args, **_kwargs):
+        calls.append("job")
+        raise AssertionError("invalid request must not start a job")
+
+    monkeypatch.setattr(jobs, "run_coro_as_job", must_not_start_job)
+
+    with TestClient(create_app()) as client:
+        response = client.post(path, json={}, headers={"Idempotency-Key": "invalid-demo"})
+
+    assert response.status_code == 422
+    assert response.json()["detail"]
+    assert calls == []
+
+
+def test_demo_mutation_allowlist_is_exact() -> None:
+    assert _is_allowed_demo_mutation("POST", "/api/generate") is True
+    assert _is_allowed_demo_mutation("POST", "/api/backtest") is True
+    assert _is_allowed_demo_mutation("POST", f"/api/jobs/{'a' * 64}/cancel") is True
+    assert _is_allowed_demo_mutation("PUT", "/api/generate") is False
+    assert _is_allowed_demo_mutation("POST", "/api/generate/extra") is False
+    assert _is_allowed_demo_mutation("POST", "/api/jobs/not-a-job/cancel") is False
+
+
+def test_foreign_browser_origin_cannot_submit_demo_mutation() -> None:
+    with TestClient(create_app()) as client:
+        response = client.post(
+            "/api/backtest",
+            json={},
+            headers={"Origin": "https://example.test", "Idempotency-Key": "foreign"},
+        )
+
+    assert response.status_code == 403
+    assert response.json()["credibility"] == "BLOCKED"
 
 
 def test_read_only_web_methods_remain_available() -> None:
@@ -106,14 +147,17 @@ def test_forbidden_stock_st_job_path_is_not_registered() -> None:
 
 
 def test_settings_service_never_returns_or_persists_secret_values(
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(settings_service, "_ENV_PATH", tmp_path / "missing.env")
     for key in (
         "TUSHARE_TOKEN",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
         "QWEN_API_KEY",
+        "MINIMAX_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("TUSHARE_TOKEN", "must-not-leak")
@@ -128,6 +172,7 @@ def test_settings_service_never_returns_or_persists_secret_values(
             "ANTHROPIC_API_KEY": False,
             "DEEPSEEK_API_KEY": False,
             "QWEN_API_KEY": False,
+            "MINIMAX_API_KEY": False,
         },
         "persistence": "BLOCKED",
     }

@@ -36,7 +36,7 @@ Web 仅是本机单用户薄工作台，已确认只允许回环客户端，不�
 | Qlib | 已实现并已跟踪 | 用于本地 bin 数据存储和读取，不是当前原生执行回测引擎。 |
 | P5 反过拟合 | 旧原型，非晋级路径 | 旧 P5 综合分/CPCV 输出永久为 `EXPERIMENTAL`，不可用于策略晋级。 |
 | P4/M6 参数/代码优化 | M6 工程门禁通过 | 参数网格与不可变 `StrategyArtifact` 候选统一进入有预算、硬约束、可暂停/拒绝/显式冻结的 orchestrator；排名可复现，但没有封存批次证据时不得晋级。 |
-| 本地 Web | 只读边界 + 持久作业基础 | FastAPI/静态界面仅允许本机只读访问；HTTP 计算和写入请求统一阻断。作业注册表提供持久 idempotency identity、append-only 状态链与重启 `interrupted` 恢复；direct-exec 作业可在回收进程组后确认取消，线程作业仍保持 `cancel_requested`。 |
+| 本地 Web | DEMO 交互白名单 + 持久作业 | FastAPI/静态界面仅允许回环客户端。`generate`/`backtest` 必须提交严格 schema，绑定不可变 DEV snapshot、日期、股票池和执行成本，产物固定为 `DEMO`；数据写入、优化、晋级、Locked OOS 和导出仍统一阻断。作业注册表提供幂等身份、append-only 状态链与重启 `interrupted` 恢复。 |
 | M8 前向观察 | 可选诊断能力 | Runner 可生成下一交易日订单 proof，并在次日重放后写入不可变审计链；该能力不参与晋级或导出门禁，是否运行由 owner 决定。 |
 | M0 运行/隔离门禁 | 工程门禁通过 | 真实回测、生成、优化、P5 与 Web 计算路径均强制 `DevDataSession`；`permit` 绑定 context/window/root/resource/inode，子窗口仅可缩小。未经封存批次/独立评估器授权的 `RESEARCH` 在任何行情/LLM I/O 前 `BLOCKED`。 |
 | 审计与 vault 管理 | 工程边界已实现 | append-only hash-chain SQLite 审计及 locked vault 的 reserve/seal/status 管理已实现，且刻意不向开发进程提供 locked read API。独立 `locked_evaluator` 包已实现 owner 签名请求、封存 reservation 绑定、原子一次性消费、全文件复验、冻结 `StrategyArtifact`/显式判定策略到既有 Runner 的固定入口和 evaluator 签名回执；真实批次仍需把该固定入口与密钥部署到独立主机。 |
@@ -48,7 +48,7 @@ Web 仅是本机单用户薄工作台，已确认只允许回环客户端，不�
 | M5 AI 生成 | 工程门禁通过 | 真实 MiniMax-M3 与 mock 可区分；不可变 `StrategyArtifact` 绑定模型、代码、字段、时序、策略自定调仓/持有和参数约束；AST/受限子进程拒绝危险 I/O、网络、未来读取和超时。候选晋级仍依赖具体批次的 M0–M4 证据。 |
 | M6 自动优化 | 工程门禁通过 | 单一 orchestrator 统一参数/代码候选，绑定 sealed 数据与基准，记录所有成功/失败，用硬约束和确定性排名推荐候选；只有人工动作能冻结，且不等于研究晋级。 |
 | M7 稳健性/容量 | 开发侧工程门禁通过 | 完整家族 bootstrap/Reality Check/DSR、精确同日历 CSCV/PBO、有预算的串行扰动回放、AUM×参与率×流动性订单回放与身份绑定聚合门已通过；唯一 locked OOS 尚未运行，所以不是研究晋级。 |
-| M8 工作台/前向 | 可选工程能力 | 本机只读 Web 已有 job/hash-chain 监督面板，前向决策和次日 M2 回放可作为诊断；未运行不会阻塞导出。 |
+| M8 工作台/前向 | 可选工程能力 | 本机 Web 已有 DEMO 策略生成/回测白名单与 job/hash-chain 监督面板，前向决策和次日 M2 回放可作为诊断；未运行不会阻塞导出。 |
 | M9 产品化 | 工程基础完成，等待正式 campaign | 角色分离 Ed25519 生命周期允许 `LOCKED_OOS_PASS` 直接进入导出审批，也兼容可选 `FORWARD_OBSERVED`；导出包含确定性重放契约，导出即为项目终点。 |
 
 当前实现中的数据和研究限制包括静态股票池、点时市场状态不完整、公司行动来源尚未认证和
@@ -94,7 +94,7 @@ src/
 ├── forward_validation/       # 可选决策冻结、次日 M2 回放与 review 诊断
 ├── productization/           # M9 签名生命周期、撤销、clean replay 与不可变导出候选
 ├── research_protocol/
-└── web/                       # 本机只读 UI + 持久幂等作业状态
+└── web/                       # 本机 DEMO UI + 只读研究监督 + 持久幂等作业
 ```
 
 已跟踪 CLI 包含 `data`、`backtest`、`generate`、`optimize` 和 `anti_overfit`。目录和文件名
