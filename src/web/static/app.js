@@ -226,25 +226,33 @@ const ws = {
     if (this.conn && this.conn.readyState === WebSocket.OPEN && this.jobId === jobId) {
       return;
     }
-    if (this.conn) {
-      try { this.conn.close(); } catch (e) {}
+    const previous = this.conn;
+    if (previous) {
+      try { previous.close(); } catch (e) {}
     }
-    this.jobId = jobId;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const url = `${proto}://${location.host}/ws/${jobId}`;
-    this.conn = new WebSocket(url);
-    wsCurrent = this.conn;
+    const conn = new WebSocket(url);
+    this.conn = conn;
+    this.jobId = jobId;
+    wsCurrent = conn;
     setStatus("connecting", "连接中…");
-    this.conn.onopen = () => setStatus("connected", `已连接 ${jobId.slice(0, 6)}`);
-    this.conn.onclose = () => {
+    conn.onopen = () => {
+      if (this.conn === conn) setStatus("connected", `已连接 ${jobId.slice(0, 6)}`);
+    };
+    conn.onclose = () => {
+      if (this.conn !== conn) return;
+      this.conn = null;
       this.jobId = null;
       setStatus("disconnected", "未连接");
     };
-    this.conn.onerror = () => setStatus("error", "连接错误");
-    this.conn.onmessage = (ev) => {
+    conn.onerror = () => {
+      if (this.conn === conn) setStatus("error", "连接错误");
+    };
+    conn.onmessage = (ev) => {
       let data;
       try { data = JSON.parse(ev.data); } catch (e) { return; }
-      dispatchEvent(this.jobId, data);
+      dispatchEvent(jobId, data);
     };
   },
 
@@ -293,6 +301,14 @@ function dispatchEvent(jobId, data) {
     if (window._streamBox) {
       window._streamBox.textContent = (window._streamBox.textContent || "") + (p.text || "");
     }
+  } else if (t === "error") {
+    state.error = p.message || "任务失败";
+    const line = { ts: new Date().toTimeString().slice(0, 8), level: "error", msg: state.error };
+    state.logBuffer.push(line);
+    if (state.refs.logEl?.isConnected) {
+      state.refs.logEl.append(makeLogLine("error", line.msg));
+      state.refs.logEl.scrollTop = state.refs.logEl.scrollHeight;
+    }
   } else if (t === "done") {
     state.status = p.status || "done";
     state.result = p.result || {};
@@ -313,7 +329,7 @@ function dispatchEvent(jobId, data) {
     if (state.refs.statusEl?.isConnected) {
       state.refs.statusEl.textContent = status === "done" ? "完成" : status.toUpperCase();
     }
-    if (state.refs.onDone) state.refs.onDone(state.result);
+    if (state.refs.onDone) state.refs.onDone(state.result, { status, error: state.error });
     // 完成后 5 分钟清理
     setTimeout(() => jobStates.delete(jobId), 300000);
   }
@@ -364,7 +380,7 @@ function restoreActiveJobsForPanel(panel) {
       : "100%";
     // 已完成的任务：重跑 onDone 渲染结果
     if (state.status !== "running" && state.refs.onDone) {
-      state.refs.onDone(state.result);
+      state.refs.onDone(state.result, { status: state.status, error: state.error });
     }
   }
   // 重新订阅 WS（切到任意一个还在跑的 job；没有就跑最近完成的）
@@ -1757,14 +1773,33 @@ async function populateBackendSelect() {
   if (hint) hint.textContent = "Key 只在服务端读取；页面只显示是否已配置，不会返回密钥。";
 }
 
-function renderDemoResultLinks(container, result, { generated = false } = {}) {
+function renderDemoResultLinks(container, result, { generated = false, terminal = null } = {}) {
   if (!container) return;
   container.innerHTML = "";
+  if (terminal && terminal.status !== "done") {
+    container.append(
+      el("div", { className: "alert error mb-2", role: "alert" },
+        el("strong", {}, "任务失败，未生成回测报告"),
+        el("div", { className: "mt-1", textContent: terminal.error || "请查看下方任务日志" }),
+      ),
+    );
+    return;
+  }
+  if (generated && result?.validation_ok === false) {
+    container.append(
+      el("div", { className: "alert error mb-2", role: "alert" },
+        el("strong", {}, "策略校验失败，未进入回测"),
+        el("div", { className: "mt-1", textContent: result.validation_error || "模型返回格式不合格" }),
+      ),
+    );
+    return;
+  }
   const backtest = generated ? result?.backtest : result;
   if (generated && result?.strategy_artifact) {
     container.append(
       el("div", { className: "alert success mb-2" },
-        el("strong", {}, "策略已验证并保存"),
+        el("strong", {}, `${result.display_name || "策略"} · 已验证并保存`),
+        el("div", { className: "mt-1", textContent: `LLM 尝试 ${result.generation_attempts || 1} 次` }),
         el("div", { className: "mono mt-1", textContent: `artifact ${result.strategy_artifact.artifact_hash}` }),
       ),
     );
@@ -1778,7 +1813,32 @@ function renderDemoResultLinks(container, result, { generated = false } = {}) {
         rel: "noopener",
       }, el("i", { className: "ph ph-chart-line-up" }), "打开本次回测完整报告"),
     );
+  } else if (generated && result?.strategy_artifact && result?.auto_backtest_requested === false) {
+    container.append(
+      el("div", { className: "alert warn mt-2" }, "已按你的选择跳过自动回测，因此没有报告。"),
+    );
   }
+}
+
+const GENERATE_FORM_HELP = {
+  func: "推荐。LLM 生成 Python 因子函数，为每只股票计算排序分数；适合绝大多数选股策略。",
+  expr: "最精简。LLM 只生成 Qlib Alpha 表达式；容易审计，但不适合复杂持仓状态逻辑。",
+  class: "最灵活。LLM 生成完整策略类，可读取当前持仓和现金；验证面更大，仅在因子函数无法表达时使用。",
+};
+
+function updateGenerateFormHelp() {
+  const form = $("#gen-form")?.value || "func";
+  const hint = $("#gen-form-hint");
+  if (hint) hint.textContent = GENERATE_FORM_HELP[form] || "";
+}
+
+function setFactoryStep(activeStep, outcome = "active") {
+  $$(".factory-step").forEach((item) => {
+    const step = Number(item.dataset.factoryStep);
+    item.classList.toggle("complete", step < activeStep || (step === activeStep && outcome === "complete"));
+    item.classList.toggle("active", step === activeStep && outcome !== "complete");
+    item.classList.toggle("error", step === activeStep && outcome === "error");
+  });
 }
 
 RENDERERS.generate = function () {
@@ -1786,68 +1846,115 @@ RENDERERS.generate = function () {
   root.innerHTML = `
     <h1 class="page-title">AI 工厂</h1>
     <p class="page-sub">策略决定选股、持有和调仓；页面只定义本次 DEMO 的数据、日期、资金和成交条件。</p>
-    <div class="card mb-3">
-      <div class="field">
-        <label>策略需求（中文） <span class="required">*</span></label>
-        <textarea id="gen-request" placeholder="例：每 5 个交易日调仓，买入 20 日动量最强的 5 只股票，跌破 60 日均线卖出"></textarea>
-      </div>
-      <div class="field-row">
-        <div class="field">
-          <label>形态</label>
-          <select id="gen-form">
-            <option value="func" selected>Python 因子函数（推荐）</option>
-            <option value="expr">Alpha 表达式</option>
-            <option value="class">完整策略类</option>
-          </select>
+    <div class="factory-layout">
+      <aside class="factory-sidebar" aria-label="AI 工厂步骤">
+        <div class="factory-sidebar-kicker">AI FACTORY</div>
+        <button type="button" class="factory-step active" data-factory-step="1" data-factory-target="factory-definition">
+          <span class="factory-step-index">01</span><span><strong>策略定义</strong><small>名称与自然语言规则</small></span>
+        </button>
+        <button type="button" class="factory-step" data-factory-step="2" data-factory-target="factory-contract">
+          <span class="factory-step-index">02</span><span><strong>生成契约</strong><small>形态、模型与安全上限</small></span>
+        </button>
+        <button type="button" class="factory-step" data-factory-step="3" data-factory-target="factory-scenario">
+          <span class="factory-step-index">03</span><span><strong>回测场景</strong><small>快照、日期、资金与成本</small></span>
+        </button>
+        <button type="button" class="factory-step" data-factory-step="4" data-factory-target="factory-results">
+          <span class="factory-step-index">04</span><span><strong>结果与报告</strong><small>代码、指标、曲线与日志</small></span>
+        </button>
+        <div class="factory-sidebar-note">
+          <i class="ph ph-lock-key"></i>
+          <span>同一 DEV 快照不会被覆盖；策略显示名不替代内部哈希。</span>
         </div>
-        <div class="field">
-          <label>LLM Backend</label>
-          <select id="gen-backend"><option value="" selected>检测配置…</option></select>
-          <div class="dim mt-1" id="gen-backend-hint"></div>
-        </div>
-      </div>
-      <div class="field-row">
-        <div class="field">
-          <label>策略允许的最大选股数</label>
-          <input id="gen-topn" type="number" value="5" min="1" max="20" />
-          <div class="dim mt-1">这是生成安全上限；实际持股数由生成的策略 contract 声明。</div>
-        </div>
-        <div class="field">
-          <label>自动回测</label>
-          <select id="gen-backtest">
-            <option value="true" selected>是</option>
-            <option value="false">否</option>
-          </select>
-        </div>
-      </div>
-      <div class="field">
-        <label>股票池 / 历史指数成分 <span class="required">*</span></label>
-        <select id="gen-pool">
-          <option value="__none__" selected>请选择</option>
-        </select>
-        <div class="dim mt-1" id="gen-pool-hint"></div>
-      </div>
-      ${demoScenarioFields("gen")}
-      <button class="btn btn-primary" id="gen-btn">生成策略</button>
-    </div>
+      </aside>
 
-    <div class="card mb-3">
-      <div class="card-title">LLM 流式输出</div>
-      <div class="stream-box mono" id="gen-stream">（等待生成）<span class="stream-cursor"></span></div>
-    </div>
+      <div class="factory-stages">
+        <section class="card factory-stage" id="factory-definition">
+          <div class="factory-stage-heading"><span>STEP 01</span><h2>定义你的策略</h2></div>
+          <div class="field">
+            <label>策略名称 <span class="required">*</span></label>
+            <input id="gen-name" type="text" maxlength="80" placeholder="例：20日动量 · 五日调仓" autocomplete="off" />
+            <div class="dim mt-1">名称可以重复，仅用于页面和报告展示；内部仍用不可变 artifact hash 区分。</div>
+          </div>
+          <div class="field">
+            <label>策略需求（中文） <span class="required">*</span></label>
+            <textarea id="gen-request" placeholder="例：每 5 个交易日调仓，计算过去 20 个交易日收益率，选择最高的 3 只股票等权持有；收盘后产生信号，下一交易日开盘成交。"></textarea>
+          </div>
+        </section>
 
-    <div class="card mb-3">
-      <div class="card-title">回测指标</div>
-      <div class="grid grid-3" id="gen-metrics"><p class="muted">尚无数据</p></div>
-      <div class="mt-2" id="gen-result-links"></div>
-    </div>
+        <section class="card factory-stage" id="factory-contract">
+          <div class="factory-stage-heading"><span>STEP 02</span><h2>选择生成契约</h2></div>
+          <div class="field-row">
+            <div class="field">
+              <label>形态</label>
+              <select id="gen-form">
+                <option value="func" selected>Python 因子函数（推荐）</option>
+                <option value="expr">Alpha 表达式</option>
+                <option value="class">完整策略类</option>
+              </select>
+              <div class="dim mt-1" id="gen-form-hint"></div>
+            </div>
+            <div class="field">
+              <label>LLM Backend</label>
+              <select id="gen-backend"><option value="" selected>检测配置…</option></select>
+              <div class="dim mt-1" id="gen-backend-hint"></div>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label>策略允许的最大选股数</label>
+              <input id="gen-topn" type="number" value="5" min="1" max="20" />
+              <div class="dim mt-1">这是安全上限；实际持股数由生成策略的 contract 声明。</div>
+            </div>
+            <div class="field">
+              <label>生成后自动回测</label>
+              <select id="gen-backtest">
+                <option value="true" selected>是，生成报告</option>
+                <option value="false">否，只保存策略</option>
+              </select>
+            </div>
+          </div>
+        </section>
 
-    <div class="card">
-      <div class="card-title">任务日志</div>
-      <div class="log" id="gen-log"></div>
+        <section class="card factory-stage" id="factory-scenario">
+          <div class="factory-stage-heading"><span>STEP 03</span><h2>绑定回测场景</h2></div>
+          <div class="field">
+            <label>股票池 / 历史指数成分 <span class="required">*</span></label>
+            <select id="gen-pool"><option value="__none__" selected>请选择</option></select>
+            <div class="dim mt-1" id="gen-pool-hint"></div>
+          </div>
+          ${demoScenarioFields("gen")}
+          <button class="btn btn-primary factory-run-button" id="gen-btn"><i class="ph ph-play"></i>生成并运行</button>
+        </section>
+
+        <section class="factory-stage factory-results" id="factory-results">
+          <div class="factory-stage-heading"><span>STEP 04</span><h2>查看结果与报告</h2></div>
+          <div id="gen-result-links" class="mb-3"></div>
+          <div class="card mb-3">
+            <div class="card-title">LLM 策略代码</div>
+            <div class="stream-box mono" id="gen-stream">（等待生成）<span class="stream-cursor"></span></div>
+          </div>
+          <div class="card mb-3">
+            <div class="card-title">回测指标</div>
+            <div class="grid grid-3" id="gen-metrics"><p class="muted">尚无数据</p></div>
+          </div>
+          <div class="card">
+            <div class="card-title">任务日志</div>
+            <div class="log" id="gen-log"></div>
+          </div>
+        </section>
+      </div>
     </div>
   `;
   $("#gen-btn").onclick = () => startGenerate();
+  $("#gen-form").onchange = updateGenerateFormHelp;
+  updateGenerateFormHelp();
+  $$(".factory-step").forEach((item) => {
+    item.onclick = () => {
+      const step = Number(item.dataset.factoryStep);
+      setFactoryStep(step);
+      $(`#${item.dataset.factoryTarget}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  });
   populatePoolSelect("#gen-pool", "gen-pool-hint", { allowIndex: true, allowCustom: false });
   populateSnapshotSelect("gen");
   populateBackendSelect();
@@ -1857,13 +1964,16 @@ RENDERERS.generate = function () {
 async function startGenerate() {
   let payload;
   try {
+    const display_name = $("#gen-name").value.trim();
     const user_request = $("#gen-request").value.trim();
     const backend = $("#gen-backend").value;
+    if (!display_name) throw new Error("请先填写策略名称");
     if (!user_request) throw new Error("请先写明策略规则");
     if (!backend) throw new Error("请选择 LLM Backend");
     payload = {
       ...demoScenarioPayload("gen"),
       ..._poolPayload("#gen-pool", { requireChoice: true, demoContract: true }),
+      display_name,
       user_request,
       form: $("#gen-form").value,
       backend,
@@ -1879,6 +1989,10 @@ async function startGenerate() {
   // 重置流式输出
   const streamBox = $("#gen-stream");
   streamBox.innerHTML = ""; window._streamBox = streamBox;
+  $("#gen-result-links").innerHTML = `<div class="alert info">正在生成、校验并按所选场景回测…</div>`;
+  metricsEl.innerHTML = `<p class="muted">等待回测结果…</p>`;
+  setFactoryStep(4);
+  $("#factory-results")?.scrollIntoView({ behavior: "smooth", block: "start" });
 
   await runJob({
     title: "开始 AI 策略生成",
@@ -1892,11 +2006,17 @@ async function startGenerate() {
         streamBox.append(el("span", { className: "stream-cursor", ariaHidden: "true" }));
       }
     },
-    onDone: (p) => {
+    onDone: (p, terminal) => {
       if (p?.code) {
         streamBox.textContent = p.code;
       }
-      renderDemoResultLinks($("#gen-result-links"), p, { generated: true });
+      if (terminal?.status !== "done") {
+        metricsEl.innerHTML = `<p class="muted">任务失败，未生成回测指标。</p>`;
+      } else if (p?.auto_backtest_requested === false) {
+        metricsEl.innerHTML = `<p class="muted">已按你的选择跳过自动回测。</p>`;
+      }
+      renderDemoResultLinks($("#gen-result-links"), p, { generated: true, terminal });
+      setFactoryStep(4, terminal?.status === "done" ? "complete" : "error");
     },
   });
 }
@@ -2514,7 +2634,7 @@ RENDERERS.reports = async function () {
       },
         el("div", { className: "flex-between" },
           el("div", {},
-            el("div", { className: "mono", style: "font-size: 12px;", textContent: r.strategy || r.kind }),
+            el("div", { className: "mono", style: "font-size: 12px;", textContent: r.display_name || r.strategy || r.kind }),
             el("div", { className: "dim", style: "font-size: 10.5px; margin-top: 2px;",
               textContent: `${fmtDate(r.start_date || r.mtime_iso)}` })
           ),
@@ -2543,7 +2663,7 @@ async function viewReport(runId) {
   ]);
   const summary = summaryResult.status === "fulfilled" ? summaryResult.value : {};
   const htmlInfo = htmlResult.status === "fulfilled" ? htmlResult.value : {};
-  const strategy = summary.strategy || summary.run_config?.strategy?.name || summary.run_config?.strategy || "历史运行";
+  const strategy = summary.display_name || summary.strategy || summary.run_config?.strategy?.name || summary.run_config?.strategy || "历史运行";
   const period = summary.start_date || summary.end_date
     ? `${fmtDate(summary.start_date)} ~ ${fmtDate(summary.end_date)}`
     : runId;

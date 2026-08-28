@@ -66,6 +66,7 @@ def test_generate_contract_supports_minimax_and_requires_strategy_text() -> None
     request = DemoGenerateRequest.model_validate(
         {
             **_context(),
+            "display_name": "五日调仓动量",
             "user_request": "每 5 个交易日调仓的动量策略",
             "form": "func",
             "backend": "minimax",
@@ -75,6 +76,23 @@ def test_generate_contract_supports_minimax_and_requires_strategy_text() -> None
     )
 
     assert request.backend == "minimax"
+    assert request.display_name == "五日调仓动量"
+
+
+@pytest.mark.parametrize("display_name", [None, "", "非法\n名称", "x" * 81])
+def test_generate_contract_requires_safe_display_name(display_name: str | None) -> None:
+    payload = {
+        **_context(),
+        "display_name": display_name,
+        "user_request": "每 5 个交易日调仓的动量策略",
+        "form": "func",
+        "backend": "mock",
+        "top_n": 5,
+        "auto_backtest": True,
+    }
+
+    with pytest.raises(ValidationError):
+        DemoGenerateRequest.model_validate(payload)
 
 
 @pytest.mark.parametrize(
@@ -188,6 +206,7 @@ def test_demo_run_persists_html_and_snapshot_provenance(tmp_path, monkeypatch) -
         unknown_st_policy="block",
         max_stale_mark_sessions=20,
         data_session=session,  # type: ignore[arg-type]
+        strategy_display_name="我的第一条策略",
     )
 
     summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
@@ -197,5 +216,9 @@ def test_demo_run_persists_html_and_snapshot_provenance(tmp_path, monkeypatch) -
     assert summary["credibility"] == "DEMO"
     assert summary["research_ready"] is False
     assert summary["data_snapshot"]["manifest_hash"] == "a" * 64
+    assert summary["display_name"] == "我的第一条策略"
+    assert summary["strategy"] == "double_ma"
+    assert manifest["display_name"] == "我的第一条策略"
     assert manifest["schema_version"] == "quantfactory.web-demo-run.v1"
     assert "DEMO / UNVERIFIED" in html
+    assert "我的第一条策略" in html

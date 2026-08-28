@@ -23,6 +23,7 @@ import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -65,6 +66,13 @@ def _load_llm_environment(path: Path) -> None:
 _load_llm_environment(_ENV_PATH)
 
 
+def is_minimax_compat_endpoint(base_url: str | None, model: str | None) -> bool:
+    """Identify MiniMax settings stored in legacy OPENAI_* compatibility fields."""
+    host = (urlparse(base_url or "").hostname or "").lower()
+    normalized_model = (model or "").lower()
+    return host == "api.minimaxi.com" or normalized_model.startswith("minimax-")
+
+
 @dataclass
 class LLMResponse:
     """统一响应格式。"""
@@ -88,6 +96,7 @@ class LLMClient(ABC):
         system: str = "",
         temperature: float = 0.7,
         max_tokens: int = 2048,
+        json_mode: bool = False,
     ) -> LLMResponse:
         """发起对话，返回 LLMResponse。"""
         raise NotImplementedError
@@ -137,7 +146,15 @@ class MockClient(LLMClient):
             return "class"
         return "func"  # 兜底
 
-    def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
+    def chat(
+        self,
+        prompt,
+        system="",
+        temperature=0.7,
+        max_tokens=2048,
+        json_mode=False,
+    ) -> LLMResponse:
+        _ = json_mode
         form = self._detect_form(prompt, system)
         if form == "expr":
             code = "($close - Ref($close, 20)) / Ref($close, 20)"
@@ -222,8 +239,17 @@ class OpenAIClient(LLMClient):
         self.base_url = base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
         if not self.api_key:
             raise ValueError("OPENAI_API_KEY 未配置")
+        if is_minimax_compat_endpoint(self.base_url, self.model):
+            raise ValueError("OPENAI_* 当前指向 MiniMax；请选择 AI 工厂中的 MiniMax M3")
 
-    def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
+    def chat(
+        self,
+        prompt,
+        system="",
+        temperature=0.7,
+        max_tokens=2048,
+        json_mode=False,
+    ) -> LLMResponse:
         try:
             from openai import OpenAI
         except ImportError:
@@ -233,11 +259,16 @@ class OpenAIClient(LLMClient):
         if system:
             msgs.append({"role": "system", "content": system})
         msgs.append({"role": "user", "content": prompt})
+        request = {
+            "model": self.model,
+            "messages": msgs,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            request["response_format"] = {"type": "json_object"}
         resp = client.chat.completions.create(
-            model=self.model,
-            messages=msgs,
-            temperature=temperature,
-            max_tokens=max_tokens,
+            **request,
         )
         content = resp.choices[0].message.content
         return LLMResponse(
@@ -268,7 +299,15 @@ class AnthropicClient(LLMClient):
         if not self.api_key:
             raise ValueError("ANTHROPIC_API_KEY 未配置")
 
-    def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
+    def chat(
+        self,
+        prompt,
+        system="",
+        temperature=0.7,
+        max_tokens=2048,
+        json_mode=False,
+    ) -> LLMResponse:
+        _ = json_mode
         try:
             import anthropic
         except ImportError:
@@ -314,7 +353,15 @@ class DeepSeekClient(LLMClient):
         if not self.api_key:
             raise ValueError("DEEPSEEK_API_KEY 未配置")
 
-    def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
+    def chat(
+        self,
+        prompt,
+        system="",
+        temperature=0.7,
+        max_tokens=2048,
+        json_mode=False,
+    ) -> LLMResponse:
+        _ = json_mode
         try:
             from openai import OpenAI
         except ImportError:
@@ -366,7 +413,15 @@ class QwenClient(LLMClient):
         if not self.api_key:
             raise ValueError("QWEN_API_KEY 未配置")
 
-    def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
+    def chat(
+        self,
+        prompt,
+        system="",
+        temperature=0.7,
+        max_tokens=2048,
+        json_mode=False,
+    ) -> LLMResponse:
+        _ = json_mode
         try:
             from openai import OpenAI
         except ImportError:
@@ -413,13 +468,36 @@ class MiniMaxClient(LLMClient):
         model: str | None = None,
         base_url: str | None = None,
     ):
-        self.api_key = api_key or os.getenv("MINIMAX_API_KEY")
-        self.model = model or os.getenv("MINIMAX_MODEL", "MiniMax-M3")
-        self.base_url = base_url or os.getenv("MINIMAX_BASE_URL", "https://api.minimaxi.com/v1")
+        legacy_minimax = is_minimax_compat_endpoint(
+            os.getenv("OPENAI_BASE_URL"),
+            os.getenv("OPENAI_MODEL"),
+        )
+        legacy_key = os.getenv("OPENAI_API_KEY") if legacy_minimax else None
+        self.api_key = api_key or os.getenv("MINIMAX_API_KEY") or legacy_key
+        self.model = (
+            model
+            or os.getenv("MINIMAX_MODEL")
+            or (os.getenv("OPENAI_MODEL") if legacy_minimax else None)
+            or "MiniMax-M3"
+        )
+        self.base_url = (
+            base_url
+            or os.getenv("MINIMAX_BASE_URL")
+            or (os.getenv("OPENAI_BASE_URL") if legacy_minimax else None)
+            or "https://api.minimaxi.com/v1"
+        )
         if not self.api_key:
             raise ValueError("MINIMAX_API_KEY 未配置")
 
-    def chat(self, prompt, system="", temperature=0.7, max_tokens=2048) -> LLMResponse:
+    def chat(
+        self,
+        prompt,
+        system="",
+        temperature=0.7,
+        max_tokens=2048,
+        json_mode=False,
+    ) -> LLMResponse:
+        _ = json_mode
         try:
             from openai import OpenAI
         except ImportError:

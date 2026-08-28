@@ -124,9 +124,11 @@ async def list_all() -> dict:
         # 加上 summary 关键指标
         s = _read_summary(r["run_id"])
         if s:
+            strategy_identity = _strategy_identity(s, r["run_id"])
             r.update(
                 {
-                    "strategy": _strategy_identity(s, r["run_id"]),
+                    "strategy": strategy_identity,
+                    "display_name": s.get("display_name") or strategy_identity,
                     "total_return": s.get("total_return", 0.0),
                     "annual_return": s.get("annual_return", 0.0),
                     "sharpe": s.get("sharpe", 0.0),

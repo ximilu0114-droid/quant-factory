@@ -104,6 +104,36 @@ def test_web_gate_revalidates_session_permits() -> None:
         require_dev_data_session(forged, operation="test")
 
 
+def test_demo_generation_keeps_display_name_separate_from_artifact_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, _ = _session(tmp_path)
+    monkeypatch.setattr(generate, "REPORTS_DIR", tmp_path / "reports")
+    job = Job(job_id="named-generation", name="generate")
+
+    result = asyncio.run(
+        generate.generate(
+            job,
+            display_name="我的动量策略",
+            user_request="每 5 个交易日调仓，选择 20 日动量最高的 3 只股票",
+            form="func",
+            backend="mock",
+            top_n=3,
+            pool=["000001.SZ"],
+            start="2024-01-02",
+            end="2024-12-31",
+            auto_backtest=False,
+            data_session=session,
+        )
+    )
+
+    assert result["display_name"] == "我的动量策略"
+    assert result["validation_ok"] is True
+    assert result["strategy_artifact"]["artifact_hash"]
+    assert "我的动量策略" not in result["strategy_artifact_path"]
+
+
 @pytest.mark.parametrize("invoke", [data.pull, data.convert], ids=["pull", "convert"])
 def test_web_data_mutation_remains_fail_closed_without_write_permits(invoke) -> None:
     job = Job(job_id="job", name="test")

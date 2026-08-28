@@ -222,3 +222,31 @@ def test_generation_prompt_never_injects_environment_oos_context(monkeypatch) ->
 
     assert result.validation.ok, result.error
     assert marker not in captured["prompt"]
+
+
+def test_generation_retries_once_with_validation_feedback() -> None:
+    calls: list[dict[str, object]] = []
+    responses = iter(["not-json", _response()])
+
+    class RepairingClient:
+        backend = "openai"
+        model = "gpt-test"
+
+        def chat(self, prompt, **kwargs):
+            calls.append({"prompt": prompt, **kwargs})
+            return SimpleNamespace(content=next(responses), model=self.model)
+
+    result = generate_strategy(
+        "20日动量",
+        form="func",
+        top_n=5,
+        client=RepairingClient(),
+    )
+
+    assert result.validation.ok, result.error
+    assert result.attempts == 2
+    assert len(calls) == 2
+    assert calls[0]["json_mode"] is True
+    assert calls[1]["json_mode"] is True
+    assert "上一次响应未通过 StrategyArtifact 校验" in str(calls[1]["prompt"])
+    assert "not-json" not in str(calls[1]["prompt"])

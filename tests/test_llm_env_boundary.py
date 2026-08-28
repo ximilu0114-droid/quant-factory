@@ -8,7 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.strategy_factory.llm_client import MiniMaxClient, _load_llm_environment, create_client
+from src.strategy_factory.llm_client import (
+    MiniMaxClient,
+    OpenAIClient,
+    _load_llm_environment,
+    create_client,
+)
 
 
 def test_llm_dotenv_loader_ignores_tushare_credentials(monkeypatch, tmp_path) -> None:
@@ -44,6 +49,59 @@ def test_explicit_real_backend_never_falls_back_to_mock(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="OPENAI_API_KEY 未配置"):
         create_client("openai")
+
+
+def test_openai_json_mode_requests_provider_enforced_json(monkeypatch) -> None:
+    captured = {}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))],
+                usage=None,
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs) -> None:
+            captured["client"] = kwargs
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
+    client = OpenAIClient(
+        api_key="test-key",
+        model="gpt-test",
+        base_url="https://api.openai.com/v1",
+    )
+
+    client.chat("return JSON", system="system", json_mode=True)
+
+    assert captured["response_format"] == {"type": "json_object"}
+
+
+def test_openai_backend_rejects_minimax_compat_configuration() -> None:
+    with pytest.raises(ValueError, match="请选择.*MiniMax"):
+        OpenAIClient(
+            api_key="test-key",
+            model="MiniMax-M3",
+            base_url="https://api.minimaxi.com/v1",
+        )
+
+
+def test_minimax_backend_accepts_legacy_openai_compat_environment(monkeypatch) -> None:
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+    monkeypatch.delenv("MINIMAX_MODEL", raising=False)
+    monkeypatch.delenv("MINIMAX_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "legacy-minimax-key")
+    monkeypatch.setenv("OPENAI_MODEL", "MiniMax-M3")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.minimaxi.com/v1")
+
+    client = create_client("minimax")
+
+    assert isinstance(client, MiniMaxClient)
+    assert client.api_key == "legacy-minimax-key"
+    assert client.model == "MiniMax-M3"
+    assert client.base_url == "https://api.minimaxi.com/v1"
 
 
 def test_minimax_environment_is_isolated_and_defaults_to_cn_m3(monkeypatch, tmp_path) -> None:

@@ -49,6 +49,10 @@ class JobCancellationConfirmed(RuntimeError):
     """Raised only after cooperative work has actually stopped at a safe point."""
 
 
+class JobResultFailure(RuntimeError):
+    """Raised when a worker returns an explicit failure instead of throwing it."""
+
+
 @dataclass
 class JobEvent:
     type: EventType
@@ -355,6 +359,9 @@ async def run_coro_as_job(
         try:
             result = await coro_factory(job)
             safe_result = _safe_job_result(result or {})
+            failure_reason = _returned_failure_reason(safe_result)
+            if failure_reason:
+                raise JobResultFailure(failure_reason)
             persisted_result = _transition_unless_terminal(
                 registry,
                 job_id=job.job_id,
@@ -503,6 +510,17 @@ def _safe_job_result(value: object) -> dict[str, object]:
     if not isinstance(redacted, dict):  # pragma: no cover - normalized contract
         raise PersistentJobError("job result 脱敏后结构非法")
     return redacted
+
+
+def _returned_failure_reason(result: Mapping[str, object]) -> str:
+    """Convert explicit service failure payloads into truthful job lifecycle errors."""
+    if result.get("validation_ok") is False:
+        detail = result.get("validation_error") or result.get("error")
+        return str(detail or "任务结果未通过校验")
+    detail = result.get("error")
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    return ""
 
 
 def _redact_json(value: object) -> object:

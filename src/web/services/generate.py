@@ -17,6 +17,7 @@ async def generate(
     job: jobs.Job,
     *,
     user_request: str,
+    display_name: str = "未命名策略",
     form: StrategyForm = "func",
     backend: str = "mock",
     top_n: int = 5,
@@ -56,7 +57,7 @@ async def generate(
     )
     pool = codes
 
-    await job.send_log(f"开始 AI 生成：form={form}, backend={backend}")
+    await job.send_log(f"开始 AI 生成：strategy={display_name}, form={form}, backend={backend}")
     await job.send_progress(0, 4, label="准备 LLM")
 
     # 1. 调用与 CLI 相同的 StrategyArtifact 生成/验证服务。
@@ -79,14 +80,13 @@ async def generate(
         from src.utils.redaction import redact_secrets
 
         safe_error = redact_secrets(exc)
-        await job.send_error(f"LLM 调用失败: {safe_error}")
         return {"error": safe_error, "code": ""}
     await job.send_log(f"生成代码 {len(code)} 字符")
+    await job.send_log(f"LLM 生成尝试次数：{generated.attempts}")
 
     # 2. 校验结果由共享服务给出；Web 不得另造一套解析契约。
     await job.send_progress(2, 4, label="校验代码")
     if generated.strategy is None or not generated.validation.ok or generated.artifact is None:
-        await job.send_error(f"校验失败: {generated.error}")
         return {
             "code": code,
             "validation_ok": False,
@@ -111,6 +111,9 @@ async def generate(
         "form": form,
         "backend": backend,
         "model": generated.model,
+        "display_name": display_name,
+        "generation_attempts": generated.attempts,
+        "auto_backtest_requested": auto_backtest,
         "validation_ok": True,
         "strategy_artifact": generated.artifact.to_dict(),
         "strategy_artifact_path": str(artifact_file.relative_to(REPORTS_DIR)),
@@ -139,9 +142,12 @@ async def generate(
             max_stale_mark_sessions=max_stale_mark_sessions,
             point_in_time_universe=point_in_time_universe,
             strategy_name=f"generated_{generated.artifact.artifact_hash[:12]}",
+            strategy_display_name=display_name,
             strategy_params={"artifact_hash": generated.artifact.artifact_hash},
             strategy_artifact_hash=generated.artifact.artifact_hash,
         )
+        if bt.get("error"):
+            raise RuntimeError(f"策略已生成，但自动回测失败：{bt['error']}")
         result["backtest"] = bt
         if bt.get("report_dir"):
             await job.send_artifact(

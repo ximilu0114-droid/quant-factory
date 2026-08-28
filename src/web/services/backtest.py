@@ -114,6 +114,7 @@ async def _run_strategy_backtest(
     max_stale_mark_sessions: int = CORE_EXECUTION_CONTRACT.max_stale_mark_sessions,
     point_in_time_universe: PointInTimeIndexUniverse | None = None,
     strategy_name: str = "generated",
+    strategy_display_name: str | None = None,
     strategy_params: dict[str, Any] | None = None,
     strategy_artifact_hash: str | None = None,
 ) -> dict:
@@ -212,6 +213,7 @@ async def _run_strategy_backtest(
         data_session=session,
         point_in_time_universe=point_in_time_universe,
         strategy_artifact_hash=strategy_artifact_hash,
+        strategy_display_name=strategy_display_name,
     )
     rel = str(out_dir.relative_to(REPORTS_DIR))
     return {
@@ -219,6 +221,7 @@ async def _run_strategy_backtest(
         "report_dir": rel,
         "report_url": f"/reports/{rel}",
         "metrics": metrics_dict,
+        "display_name": strategy_display_name or strategy_name,
     }
 
 
@@ -244,6 +247,7 @@ def _save_run(
     data_session: DevDataSession,
     point_in_time_universe: PointInTimeIndexUniverse | None = None,
     strategy_artifact_hash: str | None = None,
+    strategy_display_name: str | None = None,
 ) -> Path:
     """把回测结果完整保存到 reports/backtest/<strategy>/<range>/<run_id>/。"""
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", strategy) is None:
@@ -296,6 +300,7 @@ def _save_run(
 
     summary = {
         "strategy": strategy,
+        "display_name": strategy_display_name or strategy,
         "params": params,
         "init_cash": init_cash,
         "final_value": metrics.get("end_value", 0.0),
@@ -342,6 +347,7 @@ def _save_run(
         "authorized_data": data_identity,
         "config_hash": config_hash,
         "strategy_artifact_hash": strategy_artifact_hash,
+        "display_name": strategy_display_name or strategy,
         "blocked_reasons": summary["blocked_reasons"],
     }
     (out_dir / "run_manifest.json").write_text(
@@ -357,7 +363,7 @@ def _save_run(
         trades=trades,
         holdings=holdings,
         metrics=compute_metrics(nav=daily_df["nav"], trades=trades),
-        strategy_name=strategy,
+        strategy_name=strategy_display_name or strategy,
         start_date=start,
         end_date=end,
         orders=orders,
@@ -378,6 +384,7 @@ def _save_run(
             "滑点": cost_cfg.slippage_rate,
             "成交量参与率": cost_cfg.volume_participation,
             "配置哈希": config_hash,
+            "策略内部 ID": strategy,
         },
     )
     save_report(html, out_dir / "report.html")

@@ -181,6 +181,23 @@ def test_settings_service_never_returns_or_persists_secret_values(
         asyncio.run(settings_service.set({"TUSHARE_TOKEN": "must-not-persist"}))
 
 
+def test_settings_reclassifies_minimax_openai_compat_configuration(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings_service, "_ENV_PATH", tmp_path / "missing.env")
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "legacy-minimax-secret")
+    monkeypatch.setenv("OPENAI_MODEL", "MiniMax-M3")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.minimaxi.com/v1")
+
+    result = asyncio.run(settings_service.get())
+
+    assert result["env"]["OPENAI_API_KEY"] is False
+    assert result["env"]["MINIMAX_API_KEY"] is True
+    assert "legacy-minimax-secret" not in repr(result)
+
+
 @pytest.mark.parametrize(
     ("host", "expected"),
     [

@@ -110,6 +110,15 @@ def test_production_shell_wires_workflow_projection_without_demo_campaign_copy()
     assert "MiniMax M3" in script
     assert 'id="${prefix}-start" type="date" required' in script
     assert 'demoScenarioFields("gen")' in script
+    assert 'id="gen-name"' in script
+    assert 'class="factory-sidebar"' in script
+    assert "策略定义" in script
+    assert "生成契约" in script
+    assert "回测场景" in script
+    assert "结果与报告" in script
+    assert "任务失败，未生成回测报告" in script
+    assert "if (this.conn !== conn) return" in script
+    assert "dispatchEvent(jobId, data)" in script
     assert "dashboardChartBox" in script
     assert "回测结果与证据" in index + script
     assert "累计收益曲线" in script
@@ -119,6 +128,7 @@ def test_production_shell_wires_workflow_projection_without_demo_campaign_copy()
     assert "renderReportCharts" in script
     assert "nav-history?run_id=" in script
     assert ".report-chart-grid" in style
+    assert ".factory-layout" in style
     assert "grid-template-columns: minmax(0, 1fr)" in style
     assert "#dash-recent" in style
 

@@ -62,6 +62,7 @@ class GenerationResult:
     user_request: str
     error: str = ""
     artifact: StrategyArtifact | None = None
+    attempts: int = 1
 
 
 def _load_prompt(form: StrategyForm, user_request: str, selection_limit: int = 5) -> str:
@@ -94,6 +95,25 @@ def _strip_code_block(text: str) -> str:
     return text.strip()
 
 
+def _repair_prompt(prompt: str, error: str) -> str:
+    """Request one complete replacement without echoing the rejected provider response."""
+    return (
+        f"{prompt}\n\n"
+        "上一次响应未通过 StrategyArtifact 校验。"
+        f"校验错误：{error}\n"
+        "请重新生成完整结果。只返回一个符合上述字段和约束的 JSON 对象；"
+        "不要解释，不要使用 Markdown，也不要只返回 code 字段。"
+    )
+
+
+def _validate_artifact_code(form: StrategyForm, code: str) -> ValidationResult:
+    if form == "expr":
+        return validate_expr(code)
+    if form == "func":
+        return validate_factor_func(code)
+    return validate_full_strategy(code)
+
+
 # ============= 主入口 =============
 
 
@@ -119,74 +139,72 @@ def generate_strategy(
         if hasattr(client, "set_form"):
             client.set_form(form)
 
-    prompt = _load_prompt(form, user_request, top_n)
-    logger.info(f"📝 提示词 ({form}): {len(prompt)} 字符")
+    base_prompt = _load_prompt(form, user_request, top_n)
+    active_prompt = base_prompt
+    logger.info(f"📝 提示词 ({form}): {len(base_prompt)} 字符")
 
-    # 调 LLM
-    logger.info(f"🤖 调用 LLM ({client.backend}) ...")
-    call_error: str | None = None
-    try:
-        resp = client.chat(
-            prompt,
-            system=f"只返回严格 StrategyArtifact JSON，不要解释。form={form}",
-            temperature=0.7,
-            max_tokens=2048,
-        )
-    except Exception as e:  # noqa: BLE001 - LLM backend exceptions are not uniform.
-        call_error = redact_secrets(e)
-        resp = None
-    if call_error is not None:
-        # Log outside the provider exception handler.  A failing logging sink
-        # must not print the active exception traceback containing credentials.
-        logger.error(f"LLM 调用失败: {call_error}")
-        return GenerationResult(
-            form=form,
-            code="",
-            strategy=None,
-            validation=ValidationResult(ok=False, error=call_error),
-            backend=client.backend,
-            model=getattr(client, "model", ""),
-            user_request=user_request,
-            error=call_error,
-        )
-    assert resp is not None
+    artifact: StrategyArtifact | None = None
+    validation = ValidationResult(ok=False, error="StrategyArtifact 尚未生成")
+    resp = None
+    attempts = 0
+    code = ""
+    for attempt in (1, 2):
+        attempts = attempt
+        logger.info(f"🤖 调用 LLM ({client.backend})，第 {attempt}/2 次 ...")
+        call_error: str | None = None
+        try:
+            resp = client.chat(
+                active_prompt,
+                system=f"只返回严格 StrategyArtifact JSON，不要解释。form={form}",
+                temperature=0.7,
+                max_tokens=2048,
+                json_mode=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - provider exceptions are not uniform.
+            call_error = redact_secrets(exc)
+            resp = None
+        if call_error is not None:
+            # Log outside the provider exception handler. A failing logging sink must
+            # never receive the active exception chain containing credentials.
+            logger.error(f"LLM 调用失败: {call_error}")
+            return GenerationResult(
+                form=form,
+                code="",
+                strategy=None,
+                validation=ValidationResult(ok=False, error=call_error),
+                backend=client.backend,
+                model=getattr(client, "model", ""),
+                user_request=user_request,
+                error=call_error,
+                attempts=attempts,
+            )
+        assert resp is not None
 
-    try:
-        artifact = build_strategy_artifact(
-            resp.content,
-            expected_form=form,
-            backend=client.backend,
-            model=resp.model,
-            prompt=prompt,
-            selection_limit=top_n,
-        )
-    except StrategyArtifactError as exc:
-        safe_error = redact_secrets(exc)
-        logger.warning(f"❌ StrategyArtifact 拒绝: {safe_error}")
-        return GenerationResult(
-            form=form,
-            code="",
-            strategy=None,
-            validation=ValidationResult(ok=False, error=safe_error),
-            backend=client.backend,
-            model=resp.model,
-            user_request=user_request,
-            error=safe_error,
-        )
+        try:
+            artifact = build_strategy_artifact(
+                resp.content,
+                expected_form=form,
+                backend=client.backend,
+                model=resp.model,
+                prompt=active_prompt,
+                selection_limit=top_n,
+            )
+            code = artifact.code
+            validation = _validate_artifact_code(form, code)
+            if validation.ok:
+                break
+            safe_error = redact_secrets(validation.error or "; ".join(validation.issues))
+        except StrategyArtifactError as exc:
+            artifact = None
+            code = ""
+            safe_error = redact_secrets(exc)
+            validation = ValidationResult(ok=False, error=safe_error)
 
-    code = artifact.code
-    logger.info(f"📄 生成代码 ({len(code)} 字符): {code[:200]}{'...' if len(code) > 200 else ''}")
-
-    # 校验
-    if form == "expr":
-        validation = validate_expr(code)
-    elif form == "func":
-        validation = validate_factor_func(code)
-    else:  # class
-        validation = validate_full_strategy(code)
-
-    if not validation.ok:
-        logger.warning(f"❌ 校验失败: {validation.error or validation.issues}")
+        logger.warning(f"❌ 第 {attempt}/2 次 StrategyArtifact 拒绝: {safe_error}")
+        if attempt == 1:
+            active_prompt = _repair_prompt(base_prompt, safe_error)
+            logger.info("↻ 使用校验反馈重试一次，不复用被拒绝的模型响应")
+            continue
         return GenerationResult(
             form=form,
             code=code,
@@ -195,8 +213,13 @@ def generate_strategy(
             backend=client.backend,
             model=resp.model,
             user_request=user_request,
-            error=validation.error or "; ".join(validation.issues),
+            error=f"两次生成均未通过校验：{safe_error}",
+            artifact=artifact,
+            attempts=attempts,
         )
+
+    assert resp is not None and artifact is not None and validation.ok
+    logger.info(f"📄 生成代码 ({len(code)} 字符): {code[:200]}{'...' if len(code) > 200 else ''}")
 
     # 适配成 Strategy
     try:
@@ -239,6 +262,7 @@ def generate_strategy(
             user_request=user_request,
             error=safe_error,
             artifact=artifact,
+            attempts=attempts,
         )
 
     logger.info("✅ 策略生成成功")
@@ -251,6 +275,7 @@ def generate_strategy(
         model=resp.model,
         user_request=user_request,
         artifact=artifact,
+        attempts=attempts,
     )
 
 

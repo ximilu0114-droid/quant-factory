@@ -8,6 +8,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from src.data_access import DataAccessDenied
+from src.strategy_factory.llm_client import is_minimax_compat_endpoint
 
 _ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
 
@@ -23,7 +24,23 @@ def _env_status() -> dict:
         "MINIMAX_API_KEY",
     ]
     file_values = dotenv_values(_ENV_PATH) if _ENV_PATH.is_file() else {}
-    return {key: bool(os.getenv(key) or file_values.get(key)) for key in keys}
+
+    def value(key: str) -> str | None:
+        configured = os.getenv(key) or file_values.get(key)
+        return str(configured) if configured else None
+
+    status = {key: bool(value(key)) for key in keys}
+    legacy_minimax = bool(
+        value("OPENAI_API_KEY")
+        and is_minimax_compat_endpoint(
+            value("OPENAI_BASE_URL"),
+            value("OPENAI_MODEL"),
+        )
+    )
+    if legacy_minimax:
+        status["OPENAI_API_KEY"] = False
+        status["MINIMAX_API_KEY"] = True
+    return status
 
 
 async def get() -> dict:

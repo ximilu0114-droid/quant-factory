@@ -124,6 +124,11 @@ class DemoBacktestRequest(DemoRunContext):
 
 
 class DemoGenerateRequest(DemoRunContext):
+    display_name: str = Field(
+        min_length=1,
+        max_length=80,
+        pattern=r"^[^\x00-\x1f\x7f]+$",
+    )
     user_request: str = Field(min_length=1, max_length=4000)
     form: Literal["expr", "func", "class"] = "func"
     backend: Literal["mock", "openai", "anthropic", "deepseek", "qwen", "minimax"]

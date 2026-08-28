@@ -177,6 +177,37 @@ def test_job_errors_are_redacted_before_persistence(monkeypatch: pytest.MonkeyPa
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"error": "回测结果为空"},
+        {"validation_ok": False, "validation_error": "模型响应格式错误"},
+    ],
+)
+def test_explicit_failure_result_cannot_be_persisted_as_done(result: dict) -> None:
+    async def work(_job: jobs.Job):
+        return result
+
+    async def scenario() -> None:
+        job = await jobs.run_coro_as_job(
+            "generate",
+            work,
+            idempotency_key=f"failure-result-{len(str(result))}",
+            request_hash=jobs.canonical_job_request_hash("generate", result),
+        )
+        assert job._task is not None
+        await job._task
+
+        assert job.status == "error"
+        assert job.error in {"回测结果为空", "模型响应格式错误"}
+        assert job.result == {}
+        persisted = jobs._registry().get(job.job_id)
+        assert persisted is not None
+        assert persisted.status is PersistentJobStatus.ERROR
+
+    asyncio.run(scenario())
+
+
 def test_job_results_and_history_are_redacted_and_hash_chained(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
