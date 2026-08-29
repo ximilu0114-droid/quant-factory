@@ -130,15 +130,19 @@ Web 部署范围已确认为 `local_only`：只允许本机回环客户端，不
   用 append-only 状态链处理重启与取消；通用 direct-exec 进程适配器只有在回收底层进程组后
   才确认 `cancelled`，尚未迁移的线程业务仍只记 `cancel_requested`。
   前向账本在信号日冻结数据/信号/目标/理论订单，下一 SSE 交易日再绑定 M2 回放和人工
-  review。Web 监督台展示脱敏 job 结果与逐事件 hash-chain；仅策略生成、日频回测和任务取消
-  位于本机 DEMO 白名单。前向观察不再是阶段门禁，也不阻塞 M9 导出。
-- Web 仅本机回环；DEMO 生成/回测按请求绑定 sealed DEV session。数据写入、优化、晋级、
-  Locked OOS 和导出继续阻断；无注入 session 的 data status 返回 `503`。
+  review。Web 监督台展示脱敏 job 结果与逐事件 hash-chain；策略生成、日频回测、
+  预声明不可变 artifact 家族的有界 M6、仅用验证期收益的 M7 开发重放和任务取消
+  位于本机 DEMO 白名单。
+  前向观察不再是阶段门禁，也不阻塞 M9 导出。
+- Web 仅本机回环；DEMO 生成/回测/M6/M7 按请求绑定 sealed DEV session。M6 Web
+  封存候选曲线与 HTML 对比报告；M7 复验完整家族、成本、股票池哈希和验证日历。
+  两者都只能给出 `EXPERIMENTAL` 开发证据，不会自动冻结。数据写入、冻结/晋级、Locked OOS
+  和导出继续阻断；无注入 session 的 data status 返回 `503`。
 - M0 工程门禁已通过：尚无封存的正式研究批次；批次未填分区、数值、基准、
   股票池且尚未部署外部 evaluator/credential，因此当前没有 `RESEARCH` 授权，
   但这不是平台工程阶段未完成。
-- 旧 P4 独立参数/代码优化入口和 Web 写路径仍是兼容原型，不能自行宣称研究晋级；
-  正式优化能力只认 M6 orchestrator，Web 继续留到最后收口。
+- 旧 P4 独立参数/代码优化入口仍是兼容原型并在 Web 阻断。正式优化能力只认
+  M6 orchestrator；新 Web 入口只是其严格契约薄层，不能自行宣称研究晋级。
 - 实际回测核心是自研 `DailyBacktestRunner`，Qlib 主要承担存储和数据访问；旧文档中“Qlib 原生回测”的表述与实现不一致。
 - `README.md`、`docs/ARCHITECTURE.md` 已完成本轮事实校准；后续每次门禁变化仍须同步更新。
 
@@ -689,6 +693,13 @@ DSR；任一已登记候选没有可评分收益时，完整家族结论显式�
 可以冻结信号日决策并在下一交易日绑定 M2 回放；`cli.forward`、持久 job registry、进程终止
 适配器和只读 Web 监督面仍可用于诊断。它们不再进入候选的强制晋级链。
 
+**延后待办（owner 2026-08-28）**：现有 Web 生成、回测和报告流程打磨完成且 owner
+再次确认后，再增加本机“每日模拟盘”页面。页面在收盘数据完整到达后通过现有 Tushare
+数据层发布截至信号日的不可变 DEV 快照，运行用户选择的不可变策略，并显示下一 SSE
+交易日的 `BUY / SELL / HOLD / NO_REBALANCE`、目标权重和理论订单，同时明确标注次日
+成交价未知。下一交易日数据封存后使用同一 M2 内核回放成交、拒单和成本。该功能不接券商、
+不下单、不读取真实账户，也不得成为研究晋级或导出的前置条件；在 owner 明确要求开始前不实施。
+
 **使用规则**：
 
 - `LOCKED_OOS_PASS` 可以直接进入导出审批，不需要 `FORWARD_OBSERVED`。
@@ -834,7 +845,8 @@ M0–M7 的平台工程链和一次真实 sealed CSI300 端到端重放已完成
    train/valid/locked 分区、数值阈值、基准规则和外部 evaluator/credential；当前不伪造
    locked-OOS 或将开发重放冒充正式研究。
 3. legacy 共享缓存继续永久限于 `DEMO`，生产 pull/convert 只能走不可变 snapshot 通道。
-4. 最后再完成本机单用户 Web UI；它只调用现有应用服务，不复制数据、回测或晋级逻辑。
+4. 本机单用户 Web UI 已收口到 M7 开发证据；后续只在 owner 确认时实现不下单的
+   “明日理论订单”页面，且继续复用现有数据、Runner 和证据服务。
 
 ## 11. 不再使用的旧验收标准
 

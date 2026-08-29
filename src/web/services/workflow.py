@@ -14,6 +14,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.evaluation.evidence import (
+    read_verified_evidence_artifact,
+    verify_evidence_bundle,
+)
 from src.experiments import ExperimentRegistry, ExperimentStatus
 from src.research_protocol import (
     compute_content_hash,
@@ -30,13 +34,15 @@ from src.utils.paths import (
     REPORTS_DIR,
 )
 from src.web import jobs
+from src.web.runtime_config import data_audit_ledger_name, data_audit_snapshot_ids
 from src.web.services import dashboard as dashboard_svc
 from src.web.services import reports as reports_svc
 from src.web.services import strategies as strategies_svc
 from src.web.services._paths import UnsafeWebPath, resolve_descendant
 
 _RESEARCH_MUTATION_BLOCKED_REASON = (
-    "仅开放本机 DEMO 生成/回测；正式研究、数据写入、优化、" "Locked OOS 和导出仍然失败关闭"
+    "仅开放本机 DEMO 生成、回测、M6 优化及可恢复的本地管理；"
+    "正式研究晋级、Locked OOS 和导出仍然失败关闭"
 )
 _M7_ROOT = Path("anti_overfit") / "m7_snapshot_replay"
 _MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -45,7 +51,18 @@ _MAX_JSON_BYTES = 16 * 1024 * 1024
 async def summary() -> dict[str, Any]:
     """Return one truthful projection for the workflow home."""
     protocol = _protocol_projection(default_protocol_path())
-    snapshots = _snapshot_projection(DEV_SNAPSHOTS_DIR)
+    ledger_error = ""
+    try:
+        compatible_snapshot_ids = data_audit_snapshot_ids()
+    except Exception as exc:  # noqa: BLE001 - projection must fail closed
+        compatible_snapshot_ids = frozenset()
+        ledger_error = f"当前 Web data audit ledger 校验失败: {exc}"
+    snapshots = _snapshot_projection(
+        DEV_SNAPSHOTS_DIR,
+        runtime_snapshot_ids=compatible_snapshot_ids,
+        ledger_name=data_audit_ledger_name(),
+        ledger_error=ledger_error,
+    )
     dashboard = await dashboard_svc.summary()
     reports = await reports_svc.list_all()
     strategies = await strategies_svc.list_all()
@@ -70,13 +87,25 @@ async def summary() -> dict[str, Any]:
         "capabilities": {
             "deployment": "LOCAL_LOOPBACK_ONLY",
             "mode": "DEMO_INTERACTIVE",
-            "allowed_http_methods": ["GET", "HEAD", "OPTIONS", "POST"],
+            "allowed_http_methods": ["GET", "HEAD", "OPTIONS", "POST", "DELETE"],
             "mutations_enabled": True,
             "demo_mutations_enabled": True,
-            "writable_panels": ["generate", "backtest", "workbench"],
+            "writable_panels": [
+                "generate",
+                "backtest",
+                "optimize",
+                "anti-overfit",
+                "universe",
+                "reports",
+                "workbench",
+            ],
             "allowed_mutations": [
                 "POST /api/generate",
                 "POST /api/backtest",
+                "POST /api/optimize/artifact-family",
+                "POST /api/anti-overfit/m7",
+                "POST /api/universe/upload",
+                "DELETE /api/reports/{run_id}",
                 "POST /api/jobs/{job_id}/cancel",
             ],
             "research_mutations_enabled": False,
@@ -168,7 +197,13 @@ def _protocol_projection(path: Path) -> dict[str, Any]:
         }
 
 
-def _snapshot_projection(root: Path) -> dict[str, Any]:
+def _snapshot_projection(
+    root: Path,
+    *,
+    runtime_snapshot_ids: frozenset[str] = frozenset(),
+    ledger_name: str = "",
+    ledger_error: str = "",
+) -> dict[str, Any]:
     manifests: list[dict[str, Any]] = []
     if root.exists() and not root.is_symlink():
         for directory in root.iterdir():
@@ -177,7 +212,7 @@ def _snapshot_projection(root: Path) -> dict[str, Any]:
             manifest_path = directory / "manifest.json"
             item: dict[str, Any] = {
                 "directory_id": directory.name,
-                "snapshot_id": "",
+                "snapshot_id": directory.name,
                 "manifest_hash": "",
                 "created_at": "",
                 "max_event_date": "",
@@ -186,6 +221,8 @@ def _snapshot_projection(root: Path) -> dict[str, Any]:
                 "manifest_size_bytes": None,
                 "discovered_at": "",
                 "projection_status": "BLOCKED",
+                "runtime_compatible": directory.name in runtime_snapshot_ids,
+                "selectable": directory.name in runtime_snapshot_ids,
                 "blockers": [],
             }
             try:
@@ -250,9 +287,11 @@ def _snapshot_projection(root: Path) -> dict[str, Any]:
     projected.sort(key=lambda item: item["created_at"], reverse=True)
     blocked_count = len(manifests) - len(projected)
     blockers = [
-        "Web 未注入经审计的 DevDataSession，不能声明当前批次数据已获研究认证",
+        "列表仅证明 manifest 发现与审计账本兼容；每次计算提交后仍会完整打开并验证 DevDataSession",
         "现有 DEV snapshot 不等于正式 campaign-bound 数据封存",
     ]
+    if ledger_error:
+        blockers.insert(0, ledger_error)
     if blocked_count:
         blockers.append(
             f"{blocked_count} 个已发现 manifest 未在 Web 有界解析范围内完成解析；不得静默计为已验证"
@@ -263,6 +302,8 @@ def _snapshot_projection(root: Path) -> dict[str, Any]:
         "projected_count": len(projected),
         "blocked_count": blocked_count,
         "fully_verified_count": 0,
+        "runtime_compatible_count": sum(bool(item["runtime_compatible"]) for item in manifests),
+        "runtime_ledger": ledger_name,
         "latest": projected[0] if projected else None,
         "newest_discovered": manifests[0] if manifests else None,
         "items": manifests,
@@ -281,12 +322,28 @@ def _is_sha256(value: object) -> bool:
 
 
 def _m7_projection(root: Path) -> dict[str, Any]:
-    candidates: list[tuple[Path, dict[str, Any]]] = []
+    candidates: list[tuple[Path, dict[str, Any], str, str]] = []
+    invalid_evidence: list[str] = []
     if root.exists() and not root.is_symlink():
+        for directory in root.iterdir():
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            result_path = directory / "m7_result.json"
+            if not result_path.is_file() or result_path.is_symlink():
+                continue
+            try:
+                bundle = verify_evidence_bundle(directory)
+                payload = json.loads(read_verified_evidence_artifact(bundle, "m7_result.json"))
+            except Exception as exc:  # noqa: BLE001 - projection must fail closed
+                invalid_evidence.append(f"{directory.name}: {type(exc).__name__}")
+                continue
+            if isinstance(payload, dict):
+                candidates.append((result_path, payload, "VERIFIED", bundle.manifest_hash))
+        # Keep old development files visible but label them as legacy/unverified.
         for path in root.glob("*.json"):
             payload = _read_json(path)
             if payload:
-                candidates.append((path, payload))
+                candidates.append((path, payload, "LEGACY_UNVERIFIED", ""))
     candidates.sort(key=lambda item: item[0].stat().st_mtime, reverse=True)
     if not candidates:
         return {
@@ -294,9 +351,17 @@ def _m7_projection(root: Path) -> dict[str, Any]:
             "status": "NOT_RUN",
             "research_ready": False,
             "credibility": "BLOCKED",
-            "blockers": ["没有可验证的 M7 开发门禁报告"],
+            "invalid_evidence_count": len(invalid_evidence),
+            "blockers": [
+                "没有可验证的 M7 开发门禁报告",
+                *(
+                    [f"{len(invalid_evidence)} 个 M7 evidence bundle 完整性校验失败"]
+                    if invalid_evidence
+                    else []
+                ),
+            ],
         }
-    path, payload = candidates[0]
+    path, payload, integrity, evidence_manifest_hash = candidates[0]
     gate = payload.get("m7_gate") if isinstance(payload.get("m7_gate"), dict) else {}
     return {
         "available": True,
@@ -307,6 +372,10 @@ def _m7_projection(root: Path) -> dict[str, Any]:
         "candidate_id": str(gate.get("candidate_id") or ""),
         "report_hash": str(gate.get("report_hash") or ""),
         "replay_hash": str(payload.get("replay_hash") or ""),
+        "integrity": integrity,
+        "evidence_manifest_hash": evidence_manifest_hash,
+        "invalid_evidence_count": len(invalid_evidence),
+        "inventory_warnings": invalid_evidence,
         "snapshot_id": str((payload.get("data_session") or {}).get("snapshot_id") or ""),
         "modified_at": datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(),
         "blockers": [str(item) for item in gate.get("blockers", [])],

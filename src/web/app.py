@@ -1,6 +1,6 @@
 """QuantFactory Web 后端。
 
-单一 FastAPI 本机应用。只开放经 owner 确认的 DEMO 生成/回测，
+单一 FastAPI 本机应用。只开放经 owner 确认的 DEMO 生成/回测/M6 优化，
 其他会启动计算或修改研究状态的请求均在应用边界阻断。
 
 前端是单 HTML + Vanilla JS（见 ``src/web/static/``），所有数据通过
@@ -53,12 +53,16 @@ _DEMO_MUTATION_ROUTES = frozenset(
     {
         ("POST", "/api/generate"),
         ("POST", "/api/backtest"),
+        ("POST", "/api/optimize/artifact-family"),
+        ("POST", "/api/anti-overfit/m7"),
+        ("POST", "/api/universe/upload"),
     }
 )
 _JOB_CANCEL_PATH_RE = re.compile(r"^/api/jobs/[0-9a-f]{64}/cancel$")
+_REPORT_TRASH_PATH_RE = re.compile(r"^/api/reports/.+$")
 _LOCAL_WEB_ORIGINS = frozenset({"http://127.0.0.1:8000", "http://localhost:8000"})
 _WEB_MUTATION_BLOCKED_REASON = (
-    "Web 只开放本机 DEMO 策略生成、日频回测和任务取消；其他写操作仍然禁止"
+    "Web 只开放本机 DEMO 计算、股票池注册、可恢复报告回收和任务取消；" "其他写操作仍然禁止"
 )
 _REMOTE_CLIENT_BLOCKED_REASON = "Web 仅允许本机回环访问"
 
@@ -80,7 +84,9 @@ def _is_allowed_demo_mutation(method: str, path: str) -> bool:
     normalized_method = str(method).upper()
     if (normalized_method, path) in _DEMO_MUTATION_ROUTES:
         return True
-    return normalized_method == "POST" and _JOB_CANCEL_PATH_RE.fullmatch(path) is not None
+    if normalized_method == "POST":
+        return _JOB_CANCEL_PATH_RE.fullmatch(path) is not None
+    return normalized_method == "DELETE" and _REPORT_TRASH_PATH_RE.fullmatch(path) is not None
 
 
 # ============= 生命周期 =============

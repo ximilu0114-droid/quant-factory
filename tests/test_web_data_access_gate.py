@@ -78,9 +78,39 @@ def _session(tmp_path: Path) -> tuple[DevDataSession, Path]:
             initial_code="def factor(df):\n    return df['close']",
             pool=["000001.SZ"],
         ),
+        lambda job: optimize.artifact_family(
+            job,
+            artifacts=[],
+            train_end="2024-06-28",
+            validation_start="2024-07-01",
+            benchmark_index="000300.SH",
+            objective_metric="sharpe",
+            objective_direction="maximize",
+            constraints=[],
+            relations=[],
+            seed=7,
+            budget={
+                "max_candidates": 2,
+                "max_failures": 2,
+                "max_wallclock_seconds": 60,
+                "max_family_size": 2,
+                "early_stop_patience": None,
+            },
+            start="2024-01-02",
+            end="2024-12-31",
+            cash=1_000_000,
+        ),
         lambda job: anti_overfit.run(job, pool=["000001.SZ"]),
     ],
-    ids=["backtest", "strategy-backtest", "generate", "param-opt", "code-opt", "p5"],
+    ids=[
+        "backtest",
+        "strategy-backtest",
+        "generate",
+        "param-opt",
+        "code-opt",
+        "m6-artifact-family",
+        "p5",
+    ],
 )
 def test_compute_services_refuse_missing_session_before_work(invoke) -> None:
     job = Job(job_id="job", name="test")
@@ -144,11 +174,49 @@ def test_web_data_mutation_remains_fail_closed_without_write_permits(invoke) -> 
     assert job.queue.empty()
 
 
-def test_web_universe_mutations_refuse_before_user_paths_are_resolved() -> None:
-    with pytest.raises(DataAccessDenied, match="universe.upload"):
-        asyncio.run(universe.upload_csv(b"ts_code\n000001.SZ\n", "../../escape.csv"))
-    with pytest.raises(DataAccessDenied, match="universe.set_active"):
-        asyncio.run(universe.set_active({"path": "/tmp/secret.csv"}))
+def test_web_universe_upload_rejects_user_paths_before_filesystem_access() -> None:
+    with pytest.raises(universe.UniverseUploadError, match="无路径"):
+        asyncio.run(
+            universe.upload_csv(
+                b"ts_code\n000001.SZ\n",
+                "../../escape.csv",
+                pool_name="safe_name",
+            )
+        )
+
+
+def test_web_universe_upload_is_create_only_and_registers_per_run_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.data_layer.universe as universe_data
+
+    root = tmp_path / "universe"
+    root.mkdir()
+    (root / "pools.json").write_text('{"pools": {}}\n', encoding="utf-8")
+    monkeypatch.setattr(universe, "UNIVERSE_DIR", root)
+    monkeypatch.setattr(universe_data, "UNIVERSE_DIR", root)
+
+    result = asyncio.run(
+        universe.upload_csv(
+            b"ts_code,name\n000001.SZ,Ping An\n600000.SH,SPDB\n",
+            "owner.csv",
+            pool_name="owner_pool",
+            description="owner selected",
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["selection_policy"] == "PER_RUN_EXPLICIT"
+    assert universe_data.get_pool("owner_pool") == ["000001.SZ", "600000.SH"]
+    with pytest.raises(universe.UniverseUploadError, match="不会覆盖"):
+        asyncio.run(
+            universe.upload_csv(
+                b"ts_code\n000001.SZ\n",
+                "owner.csv",
+                pool_name="owner_pool",
+            )
+        )
 
 
 def test_web_universe_listing_skips_symlinked_csv(

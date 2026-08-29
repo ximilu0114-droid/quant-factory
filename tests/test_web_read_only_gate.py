@@ -20,12 +20,13 @@ from src.web.services import settings as settings_service
     [
         ("post", "/api/optimize/param"),
         ("post", "/api/data/pull"),
+        ("post", "/api/data/convert"),
+        ("post", "/api/optimize/code-iter"),
         ("post", "/api/anti-overfit/run"),
         ("put", "/api/settings"),
-        ("delete", "/api/reports/any-run"),
     ],
 )
-def test_mutating_web_endpoints_are_blocked_before_job_or_payload(
+def test_retired_mutation_routes_are_not_registered(
     monkeypatch: pytest.MonkeyPatch, method: str, path: str
 ) -> None:
     calls: list[str] = []
@@ -36,20 +37,25 @@ def test_mutating_web_endpoints_are_blocked_before_job_or_payload(
 
     monkeypatch.setattr(jobs, "run_coro_as_job", must_not_start_job)
 
-    with TestClient(create_app()) as client:
-        response = client.request(method.upper(), path, json={})
-
-    reason = "Web 只开放本机 DEMO 策略生成、日频回测和任务取消；其他写操作仍然禁止"
-    assert response.status_code == 503
-    assert response.json() == {
-        "detail": f"[BLOCKED] {reason}",
-        "credibility": "BLOCKED",
-        "blocked_reasons": [reason],
+    app = create_app()
+    registered = {
+        (registered_method, getattr(route, "path", ""))
+        for route in app.routes
+        for registered_method in (getattr(route, "methods", None) or set())
     }
+    assert (method.upper(), path) not in registered
     assert calls == []
 
 
-@pytest.mark.parametrize("path", ["/api/generate", "/api/backtest"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/generate",
+        "/api/backtest",
+        "/api/optimize/artifact-family",
+        "/api/anti-overfit/m7",
+    ],
+)
 def test_demo_routes_reach_strict_request_validation_without_starting_invalid_job(
     monkeypatch: pytest.MonkeyPatch,
     path: str,
@@ -73,10 +79,16 @@ def test_demo_routes_reach_strict_request_validation_without_starting_invalid_jo
 def test_demo_mutation_allowlist_is_exact() -> None:
     assert _is_allowed_demo_mutation("POST", "/api/generate") is True
     assert _is_allowed_demo_mutation("POST", "/api/backtest") is True
+    assert _is_allowed_demo_mutation("POST", "/api/optimize/artifact-family") is True
+    assert _is_allowed_demo_mutation("POST", "/api/anti-overfit/m7") is True
+    assert _is_allowed_demo_mutation("POST", "/api/universe/upload") is True
+    assert _is_allowed_demo_mutation("DELETE", "/api/reports/backtest/run") is True
     assert _is_allowed_demo_mutation("POST", f"/api/jobs/{'a' * 64}/cancel") is True
     assert _is_allowed_demo_mutation("PUT", "/api/generate") is False
     assert _is_allowed_demo_mutation("POST", "/api/generate/extra") is False
+    assert _is_allowed_demo_mutation("POST", "/api/optimize/param") is False
     assert _is_allowed_demo_mutation("POST", "/api/jobs/not-a-job/cancel") is False
+    assert _is_allowed_demo_mutation("DELETE", "/api/settings") is False
 
 
 def test_foreign_browser_origin_cannot_submit_demo_mutation() -> None:

@@ -81,6 +81,7 @@ def _context(monkeypatch, tmp_path: Path) -> BacktestContext:
     context.corporate_actions = "none"
     context.unknown_st_policy = "assume_non_st"
     context.max_stale_mark_sessions = 20
+    context.init_cash = 1_000_000.0
     return context
 
 
@@ -380,6 +381,7 @@ def test_slice_metrics_use_the_manifest_bound_benchmark(monkeypatch, tmp_path: P
     from src.optimization import m6
 
     context = _context(monkeypatch, tmp_path)
+    context.init_cash = 250_000.0
     benchmark = _benchmark(context)
     daily = pd.DataFrame(
         {"nav": [1_000_000.0, 1_020_000.0, 1_010_000.0]},
@@ -392,24 +394,41 @@ def test_slice_metrics_use_the_manifest_bound_benchmark(monkeypatch, tmp_path: P
         n_days=3,
     )
 
+    runner_kwargs = {}
+
     class FakeRunner:
-        def __init__(self, **_kwargs) -> None:
-            pass
+        def __init__(self, **kwargs) -> None:
+            runner_kwargs.update(kwargs)
 
         def run(self):
             return backtest_result
 
     monkeypatch.setattr(m6, "DailyBacktestRunner", FakeRunner)
+    traces: list[dict[str, object]] = []
     metrics = m6._run_strategy_slice(
         ParameterStrategy(2, 10),
         context,
         start="2024-01-02",
         end="2024-01-04",
         benchmark=benchmark,
+        trace_sink=lambda trace: traces.append(dict(trace)),
     )
 
     assert math.isfinite(metrics["beta"])
     assert math.isfinite(metrics["information_ratio"])
+    assert runner_kwargs["init_cash"] == 250_000.0
+    assert traces == [
+        {
+            "schema_version": "quantfactory.m6-curve-trace.v1",
+            "start": "2024-01-02",
+            "end": "2024-01-04",
+            "dates": ["2024-01-02", "2024-01-03", "2024-01-04"],
+            "portfolio_nav": [1.0, 1.02, 1.01],
+            "benchmark_nav": [1.0, 1.01, 1.005],
+            "n_trades": 0,
+            "n_days": 3,
+        }
+    ]
 
 
 def test_legacy_result_cannot_use_freeze_api(tmp_path: Path) -> None:

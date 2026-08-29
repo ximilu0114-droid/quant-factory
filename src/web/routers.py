@@ -15,9 +15,9 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import (
-    Body,
     FastAPI,
     File,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -36,11 +36,14 @@ from src.utils.paths import (
     REPORTS_DIR,
 )
 from src.web import jobs
-from src.web.contracts import DemoBacktestRequest, DemoGenerateRequest
-from src.web.job_registry import PersistentJobError
-from src.web.services import (
-    anti_overfit as anti_overfit_svc,
+from src.web.contracts import (
+    DemoArtifactOptimizeRequest,
+    DemoBacktestRequest,
+    DemoGenerateRequest,
+    DemoM7ArtifactRequest,
 )
+from src.web.job_registry import PersistentJobError
+from src.web.runtime_config import data_audit_ledger_path
 from src.web.services import (
     backtest as backtest_svc,
 )
@@ -53,6 +56,7 @@ from src.web.services import (
 from src.web.services import (
     generate as generate_svc,
 )
+from src.web.services import m7 as m7_svc
 from src.web.services import (
     optimize as optimize_svc,
 )
@@ -106,33 +110,6 @@ def register_routers(app: FastAPI) -> None:
         except DataAccessDenied as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
 
-    @app.post("/api/data/pull")
-    async def api_data_pull(
-        payload: dict = Body(default={}),  # noqa: B008
-        idempotency_key: str = Header(alias="Idempotency-Key"),
-    ) -> dict:
-        """触发 Tushare 拉数。返回 job_id，前端订阅 /ws/{job_id}。"""
-        job = await _run_persistent_job(
-            "data.pull",
-            payload,
-            idempotency_key,
-            lambda j: data_svc.pull(j, **payload),
-        )
-        return {"job_id": job.job_id, "name": job.name}
-
-    @app.post("/api/data/convert")
-    async def api_data_convert(
-        payload: dict = Body(default={}),  # noqa: B008
-        idempotency_key: str = Header(alias="Idempotency-Key"),
-    ) -> dict:
-        job = await _run_persistent_job(
-            "data.convert",
-            payload,
-            idempotency_key,
-            lambda j: data_svc.convert(j, **payload),
-        )
-        return {"job_id": job.job_id, "name": job.name}
-
     # ============= 股票池 =============
 
     @app.get("/api/universe")
@@ -144,14 +121,22 @@ def register_routers(app: FastAPI) -> None:
         return await universe_svc.get_one(name)
 
     @app.post("/api/universe/upload")
-    async def api_universe_upload(file: UploadFile = File(...)) -> dict:  # noqa: B008
+    async def api_universe_upload(
+        pool_name: str = Form(...),
+        description: str = Form(default=""),
+        file: UploadFile = File(...),  # noqa: B008
+    ) -> dict:
         """上传自定义股票池 CSV。"""
         contents = await file.read()
-        return await universe_svc.upload_csv(contents, file.filename or "stock_pool.csv")
-
-    @app.put("/api/universe")
-    async def api_universe_set(payload: dict = Body(...)) -> dict:  # noqa: B008
-        return await universe_svc.set_active(payload)
+        try:
+            return await universe_svc.upload_csv(
+                contents,
+                file.filename or "stock_pool.csv",
+                pool_name=pool_name,
+                description=description,
+            )
+        except universe_svc.UniverseUploadError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
 
     # ============= 策略库 =============
 
@@ -202,44 +187,50 @@ def register_routers(app: FastAPI) -> None:
 
     # ============= 优化 =============
 
-    @app.post("/api/optimize/param")
-    async def api_optimize_param(
-        payload: dict = Body(...),  # noqa: B008
+    @app.get("/api/optimize/artifacts")
+    async def api_optimize_artifacts() -> dict:
+        return await optimize_svc.list_artifacts()
+
+    @app.post("/api/optimize/artifact-family")
+    async def api_optimize_artifact_family(
+        payload: DemoArtifactOptimizeRequest,
         idempotency_key: str = Header(alias="Idempotency-Key"),
     ) -> dict:
+        normalized = payload.model_dump(mode="json")
+        authorization = _authorize_demo_request(normalized, RunPurpose.OPTIMIZE)
         job = await _run_persistent_job(
-            "optimize.param",
-            payload,
+            "optimize.artifact_family",
+            normalized,
             idempotency_key,
-            lambda j: optimize_svc.param(j, **payload),
+            lambda j: _run_demo_artifact_optimize(j, normalized, authorization),
         )
         return {"job_id": job.job_id, "name": job.name}
 
-    @app.post("/api/optimize/code-iter")
-    async def api_optimize_code_iter(
-        payload: dict = Body(...),  # noqa: B008
+    # ============= M7 反过拟合 =============
+
+    @app.get("/api/anti-overfit/m7/handoff/{run_id}")
+    async def api_m7_handoff(run_id: str) -> dict:
+        try:
+            return await m7_svc.inspect_handoff(run_id)
+        except m7_svc.M7HandoffError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/anti-overfit/m7")
+    async def api_m7_run(
+        payload: DemoM7ArtifactRequest,
         idempotency_key: str = Header(alias="Idempotency-Key"),
     ) -> dict:
+        normalized = payload.model_dump(mode="json")
+        try:
+            handoff = await asyncio.to_thread(m7_svc.load_m6_handoff, payload.m6_run_id)
+        except m7_svc.M7HandoffError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        authorization = _authorize_demo_request(handoff.scenario, RunPurpose.ANTI_OVERFIT)
         job = await _run_persistent_job(
-            "optimize.code_iter",
-            payload,
+            "anti_overfit.m7_artifact_family",
+            normalized,
             idempotency_key,
-            lambda j: optimize_svc.code_iter(j, **payload),
-        )
-        return {"job_id": job.job_id, "name": job.name}
-
-    # ============= P5 反过拟合 =============
-
-    @app.post("/api/anti-overfit/run")
-    async def api_anti_overfit_run(
-        payload: dict = Body(...),  # noqa: B008
-        idempotency_key: str = Header(alias="Idempotency-Key"),
-    ) -> dict:
-        job = await _run_persistent_job(
-            "anti_overfit.run",
-            payload,
-            idempotency_key,
-            lambda j: anti_overfit_svc.run(j, **payload),
+            lambda j: _run_demo_m7(j, normalized, handoff, authorization),
         )
         return {"job_id": job.job_id, "name": job.name}
 
@@ -294,17 +285,16 @@ def register_routers(app: FastAPI) -> None:
 
     @app.delete("/api/reports/{run_id:path}")
     async def api_reports_delete(run_id: str) -> dict:
-        return await reports_svc.delete(run_id)
+        result = await reports_svc.delete(run_id)
+        if not result.get("ok"):
+            raise HTTPException(status_code=422, detail=result.get("error", "报告无法回收"))
+        return result
 
     # ============= 设置 =============
 
     @app.get("/api/settings")
     async def api_settings_get() -> dict:
         return await settings_svc.get()
-
-    @app.put("/api/settings")
-    async def api_settings_set(payload: dict = Body(...)) -> dict:  # noqa: B008
-        return await settings_svc.set(payload)
 
     # ============= Jobs 状态查询 =============
 
@@ -370,8 +360,10 @@ async def _open_demo_session(
     start = date.fromisoformat(payload["start"])
     history_start = (start - timedelta(days=365)).isoformat()
     snapshot_id = payload["data_snapshot"]
+    audit_path = data_audit_ledger_path()
     await job.send_log(
-        f"DEMO 数据会话：snapshot={snapshot_id} 授权区间={history_start}~{payload['end']}"
+        f"DEMO 数据会话：snapshot={snapshot_id} 授权区间={history_start}~{payload['end']} "
+        f"audit={audit_path.name}"
     )
     return await asyncio.to_thread(
         open_runtime_dev_session,
@@ -380,6 +372,7 @@ async def _open_demo_session(
         end=payload["end"],
         actor=actor,
         snapshot_id=snapshot_id,
+        audit_path=audit_path,
     )
 
 
@@ -415,3 +408,48 @@ async def _run_demo_backtest(
     service_payload.pop("run_mode", None)
     service_payload.pop("data_snapshot", None)
     return await backtest_svc.run(job, data_session=session, **service_payload)
+
+
+async def _run_demo_artifact_optimize(
+    job: jobs.Job,
+    payload: dict,
+    authorization: RunAuthorization,
+) -> dict:
+    session = await _open_demo_session(
+        job,
+        payload,
+        authorization,
+        actor="web.demo.optimize.artifact_family",
+    )
+    service_payload = dict(payload)
+    service_payload.pop("run_mode", None)
+    service_payload.pop("data_snapshot", None)
+    return await optimize_svc.artifact_family(
+        job,
+        data_session=session,
+        authorization=authorization,
+        **service_payload,
+    )
+
+
+async def _run_demo_m7(
+    job: jobs.Job,
+    payload: dict,
+    handoff: m7_svc.M6Handoff,
+    authorization: RunAuthorization,
+) -> dict:
+    session = await _open_demo_session(
+        job,
+        handoff.scenario,
+        authorization,
+        actor="web.demo.anti_overfit.m7_artifact_family",
+    )
+    settings = dict(payload)
+    settings.pop("m6_run_id", None)
+    return await m7_svc.run(
+        job,
+        handoff=handoff,
+        settings=settings,
+        data_session=session,
+        authorization=authorization,
+    )

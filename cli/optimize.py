@@ -299,6 +299,7 @@ def _build_context(
             CORE_EXECUTION_CONTRACT.unknown_st_policy,
         ),
         max_stale_mark_sessions=getattr(args, "max_stale_mark_sessions", 20),
+        init_cash=getattr(args, "cash", 1_000_000.0),
     )
 
 
@@ -771,6 +772,7 @@ def cmd_orchestrate(args) -> None:
         "corporate_actions": args.corporate_actions,
         "unknown_st_policy": args.unknown_st_policy,
         "max_stale_mark_sessions": args.max_stale_mark_sessions,
+        "init_cash": args.cash,
     }
     run_contract = OptimizationRunContract(
         train_window=DateWindow(args.start, args.train_end),
@@ -1028,6 +1030,7 @@ def main():
         choices=["block", "raise"],
     )
     p_m6.add_argument("--max-stale-mark-sessions", required=True, type=int)
+    p_m6.add_argument("--cash", required=True, type=float, help="每个候选共用的初始资金")
     p_m6.add_argument("--grid-json", default=None, help="可选显式参数网格 JSON")
     p_m6.add_argument(
         "--artifact",

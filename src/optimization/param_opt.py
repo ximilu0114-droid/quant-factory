@@ -141,10 +141,14 @@ class BacktestContext:
     corporate_actions: str = "strict"
     unknown_st_policy: str = "block"
     max_stale_mark_sessions: int = 20
+    init_cash: float = 1_000_000.0
 
     def __post_init__(self) -> None:
         if not self.pool:
             raise ValueError("pool 不能为空")
+        if not math.isfinite(float(self.init_cash)) or float(self.init_cash) <= 0:
+            raise ValueError("init_cash 必须是有限正数")
+        self.init_cash = float(self.init_cash)
         if pd.Timestamp(self.start) > pd.Timestamp(self.end):
             raise ValueError("start 不能晚于 end")
         history_start = (pd.Timestamp(self.start) - pd.Timedelta(days=self.warmup_days)).strftime(

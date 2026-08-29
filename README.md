@@ -7,7 +7,7 @@
 
 <p>
   <img alt="Python 3.11" src="https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white">
-  <img alt="Tests 1107 passed" src="https://img.shields.io/badge/tests-1107%20passed-00C896?logo=pytest&logoColor=white">
+  <img alt="Tests 1149 passed" src="https://img.shields.io/badge/tests-1149%20passed-00C896?logo=pytest&logoColor=white">
   <img alt="Local only" src="https://img.shields.io/badge/runtime-local--only-5B8FF9?logo=fastapi&logoColor=white">
   <img alt="Engineering gates M0 to M7 passed" src="https://img.shields.io/badge/engineering-M0--M7%20passed-00A6A6">
   <img alt="Research status demo unverified" src="https://img.shields.io/badge/research-DEMO%20%2F%20UNVERIFIED-F0A202">
@@ -32,7 +32,7 @@
 
 > [!IMPORTANT]
 > QuantFactory 当前是**单用户、本机运行的研究平台**。它不连接券商、不发送真实订单，
-> Web UI 仅开放绑定封存 DEV 快照的 DEMO 策略生成与日频回测。现有快照和结果均为
+> Web UI 开放绑定封存 DEV 快照的 DEMO 生成、回测、M6 候选比较和 M7 开发验证。现有快照和结果均为
 > `DEMO / UNVERIFIED`，不能解读为收益承诺或实盘可用证明。
 
 ## Quickstart
@@ -48,9 +48,22 @@ conda run -n quant_factory python -B -m cli.web serve \
   --host 127.0.0.1 --port 8000 --open
 ```
 
-已有快照时，打开「AI 工厂」或「日频回测」，显式选择快照、股票池/历史指数成分、
-日期、资金和执行参数即可运行。策略文本、快照和完整成本参数会进入幂等任务哈希；
-结果保存真实 HTML 收益报告。数据写入、优化、研究晋级、Locked OOS 和导出仍在 Web 边界阻断。
+快照若由另一个本机审计账本发布，启动时必须显式绑定原账本；平台不会猜测或
+伪造发布凭证：
+
+```bash
+conda run -n quant_factory python -B -m cli.web serve \
+  --data-audit-ledger logs/<original-data-audit>.sqlite3
+```
+
+已有快照时，打开「AI 工厂」、「日频回测」或「M6 优化」，显式选择快照、
+股票池/历史指数成分、日期、资金和执行参数即可运行。策略文本、快照和完整成本参数
+会进入幂等任务哈希；回测保存真实 HTML 收益报告。M6 只评估预声明的不可变候选，
+产物固定为 `EXPERIMENTAL`，包含收益曲线/HTML 对比报告，并可把完整家族交给 M7。
+旧版 M6 运行如缺少 `candidate_traces.json` 或封存报告，须用当前版本重跑；
+M7 选择器会将这些历史运行标记为不兼容并禁止选择。
+股票池可在 Web 中上传，但每次运行仍必须显式选择。数据写入、候选冻结/研究晋级、
+Locked OOS 和导出仍在 Web 边界阻断。
 
 ### 2. 发布数据并跑第一次回测
 
@@ -134,11 +147,11 @@ flowchart LR
 | 阶段 | 状态 | 当前结论 |
 |---|---|---|
 | M0–M4 | Engineering gate passed | 协议、数据、仿真、指标、实验隔离和 locked 数据边界已失败关闭。 |
-| M5–M7 | Engineering gate passed | AI 生成、受约束优化、反过拟合、容量和唯一 locked OOS 链路已实现。 |
-| M8 | Optional capability | 本机 DEMO 生成/回测、只读监督面与不下单前向观察账本可用；不作为导出前置条件。 |
+| M5–M7 | Engineering gate passed | AI 生成、受约束优化、反过拟合与容量链路已实现；唯一 locked OOS 评估器已实现，但尚未对真实候选执行。 |
+| M8 | Optional capability | 本机 DEMO 生成/回测、M6 HTML 比较、M7 开发验证、只读监督面与不下单前向观察账本可用；不作为导出前置条件。 |
 | M9 | Foundation complete | 可重放导出、签名审批和撤销已实现；等待一个真实 research campaign 通过上游门禁。 |
 
-当前仓库已通过 **1,107 项回归测试**。这代表工程门禁完成度，不代表已经产生研究级策略。
+当前仓库已通过 **1,149 项回归测试**。这代表工程门禁完成度，不代表已经产生研究级策略。
 正式结论必须绑定已封存协议、被接受的数据能力、唯一 locked OOS 和角色分离签名。
 
 ## Research Workflow

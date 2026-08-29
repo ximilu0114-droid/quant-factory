@@ -24,6 +24,7 @@ FORWARD_DIR: Path = DATA_DIR / "forward"
 FORWARD_LEDGER_PATH: Path = FORWARD_DIR / "observations.sqlite3"
 WEB_STATE_DIR: Path = DATA_DIR / "web"
 WEB_JOB_REGISTRY_PATH: Path = WEB_STATE_DIR / "jobs.sqlite3"
+WEB_REPORT_TRASH_DIR: Path = WEB_STATE_DIR / "report-trash"
 PRODUCTIZATION_DIR: Path = DATA_DIR / "productization"
 CANDIDATE_LIFECYCLE_PATH: Path = PRODUCTIZATION_DIR / "candidate-lifecycle.sqlite3"
 EXPORT_CANDIDATES_DIR: Path = PRODUCTIZATION_DIR / "export-candidates"
@@ -54,6 +55,7 @@ def ensure_dirs() -> None:
         EXPERIMENTS_DIR,
         FORWARD_DIR,
         WEB_STATE_DIR,
+        WEB_REPORT_TRASH_DIR,
         PRODUCTIZATION_DIR,
         EXPORT_CANDIDATES_DIR,
         CLEAN_REPLAYS_DIR,

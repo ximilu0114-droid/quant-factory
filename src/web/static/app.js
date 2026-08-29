@@ -39,7 +39,7 @@ const colorClass = (v) => sign(v);
 const PANELS = ["workflow", "protocol", "dashboard", "workbench", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "locked-oos", "reports", "settings"];
 const PANEL_TITLES = {
   workflow: "研究工作流",
-  protocol: "研究协议",
+  protocol: "研究协议（只读证据）",
   dashboard: "历史总览",
   workbench: "监督工作台",
   data: "数据",
@@ -49,13 +49,13 @@ const PANEL_TITLES = {
   backtest: "日频回测",
   optimize: "M6 优化",
   "anti-overfit": "反过拟合",
-  "locked-oos": "Locked OOS",
+  "locked-oos": "Locked OOS（准入状态）",
   reports: "回测结果与证据",
-  settings: "运行环境",
+  settings: "运行环境（只读）",
 };
 
 const TOOL_PANELS = new Set(["protocol", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "locked-oos"]);
-const MUTATION_CONTROLS = ["data-pull-btn", "data-convert-btn", "gen-btn", "bt-btn", "opt-param-btn", "ci-btn", "ao-run-btn"];
+const MUTATION_CONTROLS = ["universe-upload-btn", "gen-btn", "bt-btn", "opt-run-btn", "m7-run-btn"];
 
 let currentPanel = "workflow";
 let wsCurrent = null;
@@ -412,11 +412,6 @@ function resolveRefsForJob(state) {
 
 // panel+name → { logEl: "#id", progressBarEl: "#id", ... }
 const JOB_REF_SELECTORS = {
-  data: {
-    "data.pull": { logEl: "#data-pull-log", progressBarEl: "#data-pull-bar", statusEl: "#data-pull-status" },
-    "data.pull_st": { logEl: "#data-pull-log", progressBarEl: "#data-pull-bar", statusEl: "#data-pull-status" },
-    "data.convert": { logEl: "#data-convert-log", progressBarEl: "#data-convert-bar", statusEl: "#data-convert-status" },
-  },
   backtest: {
     backtest: { logEl: "#bt-log", metricEl: "#bt-metrics" },
   },
@@ -424,12 +419,10 @@ const JOB_REF_SELECTORS = {
     generate: { logEl: "#gen-log", metricEl: "#gen-metrics" },
   },
   optimize: {
-    "optimize.param": { logEl: "#opt-param-log", progressBarEl: "#opt-param-bar" },
-    "optimize.code_iter": { logEl: "#ci-log" },
+    "optimize.artifact_family": { logEl: "#opt-m6-log", progressBarEl: "#opt-m6-bar" },
   },
   "anti-overfit": {
-    "anti-overfit.run": { logEl: "#ao-log", progressBarEl: "#ao-bar", metricEl: "#ao-summary" },
-    "anti_overfit.run": { logEl: "#ao-log", progressBarEl: "#ao-bar", metricEl: "#ao-summary" },
+    "anti_overfit.m7_artifact_family": { logEl: "#m7-log", progressBarEl: "#m7-bar", metricEl: "#m7-result" },
   },
 };
 
@@ -447,12 +440,12 @@ async function applyReadOnlyBoundary(root, panelName) {
   }
   const writablePanels = new Set(workflowState?.capabilities?.writable_panels || []);
   if (workflowState?.capabilities?.demo_mutations_enabled && writablePanels.has(panelName)) {
-    if ((panelName === "generate" || panelName === "backtest") && !root.querySelector(".demo-boundary-banner")) {
+    if ((panelName === "generate" || panelName === "backtest" || panelName === "optimize") && !root.querySelector(".demo-boundary-banner")) {
       const banner = el("div", { className: "boundary-banner demo-boundary-banner", role: "status" },
         el("i", { className: "ph ph-flask", ariaHidden: "true" }),
         el("div", {},
           el("strong", {}, "本机 DEMO 可执行"),
-          el("p", {}, "结果固定标记为 DEMO / UNVERIFIED；不会访问 Locked OOS，也不能推动策略晋级。"),
+          el("p", {}, "结果固定标记为 DEMO / EXPERIMENTAL；不会访问 Locked OOS，也不能自动推动策略晋级。"),
         ),
       );
       const subtitle = root.querySelector(".page-sub");
@@ -467,12 +460,12 @@ async function applyReadOnlyBoundary(root, panelName) {
   controls.push(...root.querySelectorAll("[data-mutation]"));
 
   const panelReasons = {
-    data: "数据拉取、转换和 snapshot 发布属于写操作；当前 M0 Web 未注入 DevDataSession。",
+    data: "数据拉取、转换和 snapshot 发布是受审计的 CLI 流程；Web 只投影已发布快照。",
     generate: "生成必须绑定封存协议、显式 DEV data session 与后端；当前 Web 不具备这些授权。",
     backtest: "正式回测必须绑定封存协议、数据会话、成本与区间；当前仅开放历史证据查看。",
-    optimize: "M6 优化与人工冻结不得绕过预冻结隔离；当前 Web 只读。",
-    "anti-overfit": "此页旧 P5 路径仅属 EXPERIMENTAL，不能替代严格 M7 门禁；执行入口保持关闭。",
-    settings: "运行设置会改变研究行为；M0 Web 仅展示当前环境，不允许编辑。",
+    optimize: "Web 只允许有界 M6 运行内推荐；人工冻结、晋级和 Locked OOS 仍保持关闭。",
+    "anti-overfit": "M7 只接受经证据封存的 M6 家族；人工冻结、晋级和 Locked OOS 仍保持关闭。",
+    settings: "运行设置会改变研究行为；Web 只展示已加载环境，不持久化密钥或修改配置。",
   };
   const reason = panelReasons[panelName] || workflowState?.capabilities?.blocked_reason
     || "M0 阶段 Web 仅允许只读访问；禁止启动任务或修改状态。";
@@ -580,6 +573,14 @@ const api = {
     const r = await fetch(path, {
       method: "DELETE",
       headers: { "Idempotency-Key": newIdempotencyKey() },
+    });
+    return parseApiResponse(r, path);
+  },
+  async upload(path, formData) {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "Idempotency-Key": newIdempotencyKey() },
+      body: formData,
     });
     return parseApiResponse(r, path);
   },
@@ -1224,76 +1225,20 @@ RENDERERS.data = function () {
       <div id="data-access-projection"><p class="muted">正在核验 snapshot manifests 与 DevDataSession…</p></div>
     </div>
 
-    <div class="card mb-3">
-      <div class="card-title">Tushare 拉数</div>
-      <div class="field-row">
-        <div class="field">
-          <label>表</label>
-          <select id="data-tables">
-            <option value="daily,adj_factor,daily_basic,trade_cal" selected>全量（推荐）</option>
-            <option value="daily">仅 daily</option>
-            <option value="adj_factor">仅 adj_factor</option>
-            <option value="daily_basic">仅 daily_basic</option>
-            <option value="trade_cal">仅 trade_cal</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>股票池（默认当前）</label>
-          <input id="data-pool" placeholder="留空使用默认股票池" />
-        </div>
-      </div>
-      <div class="field-row">
-        <div class="field">
-          <label>开始日期</label>
-          <input id="data-start" value="2023-01-03" />
-        </div>
-        <div class="field">
-          <label>结束日期</label>
-          <input id="data-end" value="2025-12-31" />
-        </div>
-      </div>
-      <div class="flex flex-gap">
-        <button class="btn btn-primary" id="data-pull-btn">开始拉数</button>
-        <button class="btn" id="data-check-btn">检查数据完整性</button>
-      </div>
-      <div class="progress mt-2"><div class="progress-bar" id="data-pull-bar"></div></div>
-      <div class="dim mt-1" id="data-pull-status"></div>
-      <div class="log mt-2" id="data-pull-log"></div>
-    </div>
-
     <div class="card">
-      <div class="card-title">Qlib 转换</div>
-      <div class="field-row">
-        <div class="field">
-          <label>清空旧 bin</label>
-          <select id="data-convert-clean">
-            <option value="false" selected>否（增量）</option>
-            <option value="true">是</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>允许 daily 日历回退</label>
-          <select id="data-convert-fallback">
-            <option value="false" selected>否</option>
-            <option value="true">是（缺 trade_cal 时使用）</option>
-          </select>
-        </div>
+      <div class="card-title">数据准备边界</div>
+      <div class="alert info">
+        Tushare 拉取、Qlib 转换和不可变 snapshot 发布会改变研究数据，必须通过带审计账本的命令行流程完成；此页不再显示无法执行的按钮。
       </div>
-      <div class="flex flex-gap">
-        <button class="btn btn-primary" id="data-convert-btn">开始转换</button>
+      <p class="dim mt-2">准备完成后，用 <span class="mono">python -m cli.web serve --data-audit-ledger &lt;ledger.sqlite3&gt;</span> 启动后端。生成、回测和 M6 页面只会允许选择该账本实际发布过的 snapshot。</p>
+      <div class="flex flex-gap mt-2">
+        <button class="btn" id="data-check-btn">查看数据完整性</button>
+        <a class="btn" href="/docs" target="_blank">打开 API 文档</a>
       </div>
-      <div class="progress mt-2"><div class="progress-bar" id="data-convert-bar"></div></div>
-      <div class="dim mt-1" id="data-convert-status"></div>
-      <div class="log mt-2" id="data-convert-log"></div>
     </div>
   `;
 
-  $("#data-pull-btn").onclick = () => startDataPull();
   $("#data-check-btn").onclick = () => navigatePanel("dashboard");
-  $("#data-convert-btn").onclick = () => startDataConvert();
-
-  // panel 重渲时，恢复当前 panel 还在跑的任务
-  restoreActiveJobsForPanel("data");
   renderDataAccessProjection();
 };
 
@@ -1344,37 +1289,6 @@ async function renderDataAccessProjection() {
   }
 }
 
-async function startDataPull() {
-  const tables = $("#data-tables").value.split(",").filter(Boolean);
-  const start = $("#data-start").value;
-  const end = $("#data-end").value;
-  const pool_csv = $("#data-pool").value.trim();
-  const logEl = $("#data-pull-log");
-  const barEl = $("#data-pull-bar");
-  const statusEl = $("#data-pull-status");
-  statusEl.textContent = "准备中…";
-  await runJob({
-    title: `开始拉数 (${tables.join(", ")})`,
-    panel: "data",
-    start: () => api.post("/api/data/pull", { tables, start, end, pool_csv }),
-    logEl, progressBarEl: barEl, progressEl: null, statusEl,
-  });
-}
-
-async function startDataConvert() {
-  const clean = $("#data-convert-clean").value === "true";
-  const allow_calendar_fallback = $("#data-convert-fallback").value === "true";
-  const logEl = $("#data-convert-log");
-  const barEl = $("#data-convert-bar");
-  const statusEl = $("#data-convert-status");
-  await runJob({
-    title: "Qlib 转换",
-    panel: "data",
-    start: () => api.post("/api/data/convert", { clean, allow_calendar_fallback }),
-    logEl, progressBarEl: barEl, progressEl: null, statusEl,
-  });
-}
-
 // ============================================================
 // Panel: Universe
 // ============================================================
@@ -1383,7 +1297,28 @@ RENDERERS.universe = async function () {
   const root = $("#panel-universe");
   root.innerHTML = `
     <h1 class="page-title">股票池</h1>
-    <p class="page-sub">多逻辑池管理。"无股票池" 选项让策略自选股</p>
+    <p class="page-sub">上传并注册本机股票池；每次生成、回测或优化时显式选择，不存在隐式全局切换</p>
+    <div class="card mb-3">
+      <div class="card-title">上传自定义股票池</div>
+      <div class="field-row">
+        <div class="field">
+          <label>逻辑池名称 <span class="required">*</span></label>
+          <input id="universe-upload-name" placeholder="例如 my_a_share_pool" />
+          <div class="dim mt-1">小写字母开头，只能使用小写字母、数字和下划线；上传不会覆盖同名池。</div>
+        </div>
+        <div class="field">
+          <label>说明</label>
+          <input id="universe-upload-description" maxlength="160" placeholder="例如：我人工筛选的 2026 成长股池" />
+        </div>
+      </div>
+      <div class="field">
+        <label>CSV 文件 <span class="required">*</span></label>
+        <input id="universe-upload-file" type="file" accept=".csv,text/csv" />
+        <div class="dim mt-1">必须包含唯一的 <span class="mono">ts_code</span> 列值，例如 <span class="mono">600000.SH</span>；仅接受 A 股代码。</div>
+      </div>
+      <button class="btn btn-primary mt-2" id="universe-upload-btn" data-mutation>校验并注册</button>
+      <div id="universe-upload-result" class="mt-2"></div>
+    </div>
     <div class="card mb-3">
       <div class="card-title">逻辑池（pools.json 注册）</div>
       <div id="universe-pools"></div>
@@ -1397,6 +1332,7 @@ RENDERERS.universe = async function () {
       <div id="universe-files"></div>
     </div>
   `;
+  $("#universe-upload-btn").onclick = () => uploadUniversePool();
   try {
     const data = await api.get("/api/universe");
     renderUniversePools(data.pools || []);
@@ -1406,6 +1342,31 @@ RENDERERS.universe = async function () {
     root.innerHTML = `<div class="alert error">加载失败: ${e.message}</div>`;
   }
 };
+
+async function uploadUniversePool() {
+  const resultBox = $("#universe-upload-result");
+  const poolName = $("#universe-upload-name").value.trim();
+  const description = $("#universe-upload-description").value.trim();
+  const file = $("#universe-upload-file").files?.[0];
+  if (!poolName || !file) {
+    resultBox.innerHTML = `<div class="alert error">请填写逻辑池名称并选择 CSV 文件。</div>`;
+    return;
+  }
+  const body = new FormData();
+  body.append("pool_name", poolName);
+  body.append("description", description);
+  body.append("file", file, file.name);
+  resultBox.innerHTML = `<div class="alert info">正在校验并注册…</div>`;
+  try {
+    const result = await api.upload("/api/universe/upload", body);
+    POOL_OPTIONS_DYNAMIC = null;
+    await RENDERERS.universe();
+    const freshBox = $("#universe-upload-result");
+    if (freshBox) freshBox.innerHTML = `<div class="alert ok">${esc(result.message)}（${esc(result.n_stocks)} 只）</div>`;
+  } catch (error) {
+    resultBox.innerHTML = `<div class="alert error">注册失败：${esc(error.message)}</div>`;
+  }
+}
 
 function renderUniversePools(pools) {
   const box = $("#universe-pools");
@@ -1712,12 +1673,14 @@ async function populateSnapshotSelect(prefix) {
     if (!id) continue;
     const coverage = item.coverage;
     const range = coverage?.start && coverage?.end ? ` · ${coverage.start} ~ ${coverage.end}` : "";
-    const status = item.projection_status === "BLOCKED_OVERSIZED"
-      ? "manifest 较大，运行时完整验证"
-      : "DEMO / UNVERIFIED";
+    const compatible = Boolean(item.runtime_compatible);
+    const status = compatible
+      ? (item.projection_status === "BLOCKED_OVERSIZED" ? "账本匹配 · 提交时完整验证" : "账本匹配")
+      : "与当前账本不匹配（不可运行）";
     select.append(el("option", {
       value: id,
       textContent: `${id}${range} · ${status}`,
+      disabled: !compatible,
     }));
   }
   select.onchange = () => {
@@ -1741,7 +1704,9 @@ async function populateSnapshotSelect(prefix) {
       startInput.removeAttribute("max");
       endInput.removeAttribute("min");
       endInput.removeAttribute("max");
-      hint.textContent = "该快照 manifest 过大，页面未解析覆盖范围；提交后后端仍会完整校验。";
+      hint.textContent = item.runtime_compatible
+        ? "该快照与当前审计账本匹配；manifest 较大，提交后后端仍会逐项完整校验。"
+        : "该快照不属于当前后端绑定的审计账本，不能运行。";
     }
   };
 }
@@ -2187,138 +2152,6 @@ async function startBacktest() {
 // Panel: Optimize
 // ============================================================
 
-RENDERERS.optimize = function () {
-  const root = $("#panel-optimize");
-  root.innerHTML = `
-    <h1 class="page-title">双重优化</h1>
-    <p class="page-sub">参数寻优 + AI 代码迭代</p>
-    <div class="grid grid-2 mb-3">
-      <div class="card">
-        <div class="card-title">参数寻优</div>
-        <div class="field-row">
-          <div class="field">
-            <label>策略</label>
-            <select id="opt-strategy"><option value="double_ma" selected>double_ma</option></select>
-          </div>
-          <div class="field">
-            <label>模式</label>
-            <select id="opt-mode">
-              <option value="tpe" selected>TPE 贝叶斯</option>
-              <option value="grid">网格</option>
-            </select>
-          </div>
-        </div>
-        <div class="field-row">
-          <div class="field">
-            <label>股票池</label>
-            <select id="opt-pool">
-              <option value="__none__" selected>无（默认 universe）</option>
-            </select>
-            <div class="dim mt-1" id="opt-pool-hint"></div>
-          </div>
-          <div class="field">
-            <label>目标</label>
-            <select id="opt-objective">
-              <option value="sharpe" selected>sharpe</option>
-              <option value="calmar">calmar</option>
-              <option value="annual_return">annual_return</option>
-            </select>
-          </div>
-        </div>
-        <div class="field-row">
-          <div class="field">
-            <label>Trial 数</label>
-            <input id="opt-trials" type="number" value="20" min="1" max="500" />
-          </div>
-          <div class="field">
-            <label>train 比例 (默认 0.7)</label>
-            <input id="opt-train-ratio" type="number" step="0.05" min="0.05" max="0.95" value="0.7" />
-          </div>
-        </div>
-        <div class="field-row">
-          <div class="field">
-            <label>train_end <span class="dim">(留空 = 按 train 比例推导)</span></label>
-            <input id="opt-train-end" placeholder="例 2024-09-30；留空则按 train 比例 + start/end 自动切 (PLAN §10 P2)" />
-          </div>
-          <div class="field">
-            <label>valid_end</label>
-            <input id="opt-valid-end" placeholder="2024-12-31" />
-          </div>
-        </div>
-        <div id="opt-train-split-preview" class="dim mt-1" style="font-size:12px;"></div>
-        <button class="btn btn-primary" id="opt-param-btn">开始寻优</button>
-        <div class="progress mt-2"><div class="progress-bar" id="opt-param-bar"></div></div>
-        <div class="log mt-2" id="opt-param-log"></div>
-        <div id="opt-param-results" class="mt-3"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">AI 代码迭代</div>
-        <div class="field-row">
-          <div class="field">
-            <label>形态</label>
-            <select id="ci-form">
-              <option value="func" selected>func</option>
-              <option value="expr">expr</option>
-              <option value="class">class</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Backend</label>
-            <select id="ci-backend">
-              <option value="mock" selected>mock</option>
-              <option value="openai">openai</option>
-            </select>
-          </div>
-        </div>
-        <div class="field">
-          <label>股票池</label>
-          <select id="ci-pool">
-            <option value="__none__" selected>无（默认 universe）</option>
-          </select>
-          <div class="dim mt-1" id="ci-pool-hint"></div>
-        </div>
-        <div class="field">
-          <label>初始代码（粘贴或留空用默认）</label>
-          <textarea id="ci-code" placeholder="def factor_func(df): ..."></textarea>
-        </div>
-        <div class="field">
-          <label>需求描述</label>
-          <input id="ci-request" value="5 日动量策略" />
-        </div>
-        <div class="field-row">
-          <div class="field">
-            <label>轮数</label>
-            <input id="ci-rounds" type="number" value="3" min="1" max="10" />
-          </div>
-          <div class="field">
-            <label>采纳标准</label>
-            <select id="ci-criterion">
-              <option value="sharpe" selected>sharpe</option>
-              <option value="calmar">calmar</option>
-              <option value="annual_return">annual_return</option>
-            </select>
-          </div>
-        </div>
-        <button class="btn btn-primary" id="ci-btn">开始迭代</button>
-        <div class="log mt-2" id="ci-log"></div>
-        <div id="ci-results" class="mt-3"></div>
-      </div>
-    </div>
-  `;
-  $("#opt-param-btn").onclick = () => startOptParam();
-  $("#ci-btn").onclick = () => startCodeIter();
-  populatePoolSelect("#opt-pool", "opt-pool-hint");
-  populatePoolSelect("#ci-pool", "ci-pool-hint");
-  restoreActiveJobsForPanel("optimize");
-  // PLAN §10 P2：start/end/train_ratio 变化时刷新 train/valid 切分预览
-  ["bt-start", "bt-end", "opt-train-ratio"].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.addEventListener("input", _previewTrainSplit);
-  });
-  _previewTrainSplit();
-};
-
 function _poolPayload(selectId, { requireChoice = false, demoContract = false } = {}) {
   const v = $(selectId).value;
   if (v === "__none__") {
@@ -2336,268 +2169,547 @@ function _poolPayload(selectId, { requireChoice = false, demoContract = false } 
   return { pool_name: null, pool_csv: "" };
 }
 
-// PLAN §10 P2：纯前端预览，按 start/end + train_ratio 推导 train_end，
-// 与后端 make_default_train_end 行为一致（取整 + 夹紧到 [start+1, end-1]）。
-function _previewTrainSplit() {
-  // 优化面板没有自己的 start/end 输入，共享 backtest 面板的 bt-start / bt-end
-  const start = (document.getElementById("bt-start") || {}).value || "";
-  const end = (document.getElementById("bt-end") || {}).value || "";
-  const ratio = parseFloat((document.getElementById("opt-train-ratio") || {}).value) || 0.7;
-  const out = document.getElementById("opt-train-split-preview");
-  if (!start || !end || !out) return;
-  const s = new Date(start);
-  const e = new Date(end);
-  if (!(s < e)) {
-    out.textContent = "⚠ start 必须早于 end";
+let OPTIMIZATION_ARTIFACTS = [];
+
+function parseExplicitArray(selector, label) {
+  const raw = $(selector)?.value.trim() || "";
+  if (!raw) throw new Error(`${label}不能留空；没有就显式填 []`);
+  let value;
+  try { value = JSON.parse(raw); } catch (error) {
+    throw new Error(`${label}不是合法 JSON：${error.message}`);
+  }
+  if (!Array.isArray(value)) throw new Error(`${label}顶层必须是 JSON 数组`);
+  return value;
+}
+
+function requiredInteger(selector, label) {
+  const raw = $(selector)?.value.trim() || "";
+  const value = Number(raw);
+  if (!raw || !Number.isInteger(value) || value <= 0) {
+    throw new Error(`${label}必须是正整数`);
+  }
+  return value;
+}
+
+function renderOptimizationArtifactList() {
+  const box = $("#opt-artifact-list");
+  if (!box) return;
+  if (!OPTIMIZATION_ARTIFACTS.length) {
+    box.innerHTML = `<div class="alert warn">还没有可用的已验证 artifact。请先去 <a href="#generate">AI 工厂</a> 生成策略。</div>`;
     return;
   }
-  const totalDays = Math.floor((e - s) / 86400000);
-  let cutDays = Math.floor(totalDays * ratio);
-  cutDays = Math.max(1, Math.min(totalDays - 1, cutDays));
-  const cutDate = new Date(s.getTime() + cutDays * 86400000);
-  const validStart = new Date(cutDate.getTime() + 86400000);
-  out.textContent = `[PLAN §10 P2] 推导：train ${start} ~ ${cutDate.toISOString().slice(0, 10)}  |  valid ${validStart.toISOString().slice(0, 10)} ~ ${end}  (ratio=${ratio})`;
-}
-
-async function startOptParam() {
-  const strategy = $("#opt-strategy").value;
-  const mode = $("#opt-mode").value;
-  const trials = parseInt($("#opt-trials").value, 10) || 20;
-  const objective = $("#opt-objective").value;
-  const train_end = $("#opt-train-end").value.trim();
-  const valid_end = $("#opt-valid-end").value.trim();
-  const train_ratio = parseFloat($("#opt-train-ratio").value) || 0.7;
-  const logEl = $("#opt-param-log");
-  const barEl = $("#opt-param-bar");
-  const resultsEl = $("#opt-param-results");
-  resultsEl.innerHTML = "";
-  barEl.classList.add("indeterminate");
-  await runJob({
-    title: `参数寻优 (${strategy}, ${mode})`,
-    panel: "optimize",
-    start: () => api.post("/api/optimize/param", {
-      strategy, mode, trials, objective, train_end, valid_end, train_ratio,
-      ..._poolPayload("#opt-pool"),
-    }),
-    logEl, progressBarEl: barEl, progressEl: null, metricEl: null,
+  box.innerHTML = OPTIMIZATION_ARTIFACTS.map((item) => {
+    const contract = item.contract || {};
+    const parameterized = Object.keys(item.parameter_constraints || {}).length > 0;
+    const params = parameterized
+      ? `<div class="field mt-2">
+          <label>这个 class artifact 的参数候选 JSON <span class="required">*</span></label>
+          <textarea class="opt-artifact-params" data-artifact="${item.artifact_hash}" placeholder='[{"lookback": 10}, {"lookback": 20}]'></textarea>
+          <div class="dim mt-1">允许边界：<span class="mono">${esc(JSON.stringify(item.parameter_constraints))}</span></div>
+        </div>`
+      : `<div class="dim mt-1">固定代码候选；这个 ${esc(item.form)} artifact 不接受额外参数组。</div>`;
+    return `<div class="card mb-2">
+      <label style="display:flex;gap:12px;align-items:flex-start;cursor:pointer;">
+        <input class="opt-artifact-check" type="checkbox" value="${item.artifact_hash}" style="margin-top:4px;" />
+        <span style="min-width:0;flex:1;">
+          <span class="flex-between">
+            <strong>${esc(item.display_name)}</strong>
+            <span>${tag(`${item.form} · ${item.model}`, "mut").outerHTML}</span>
+          </span>
+          <span class="mono dim" style="display:block;overflow-wrap:anywhere;">${item.artifact_hash}</span>
+          <span class="dim" style="display:block;margin-top:6px;">
+            回看 ${contract.max_signal_lookback_sessions ?? "—"} 交易日 ·
+            每 ${contract.rebalance_every_sessions ?? "—"} 交易日调仓 ·
+            选 ${contract.selection_count ?? "—"} 只
+          </span>
+        </span>
+      </label>${params}
+    </div>`;
+  }).join("");
+  $$(".opt-artifact-check").forEach((checkbox) => {
+    checkbox.addEventListener("change", updateOptimizationCandidateCount);
   });
-  barEl.classList.remove("indeterminate");
-}
-
-async function startCodeIter() {
-  const form = $("#ci-form").value;
-  const backend = $("#ci-backend").value;
-  const initial_code = $("#ci-code").value.trim();
-  const user_request = $("#ci-request").value.trim() || "改进策略";
-  const rounds = parseInt($("#ci-rounds").value, 10) || 3;
-  const accept_criterion = $("#ci-criterion").value;
-  const logEl = $("#ci-log");
-  await runJob({
-    title: `AI 代码迭代 (${form}, ${backend}, ${rounds} 轮)`,
-    panel: "optimize",
-    start: () => api.post("/api/optimize/code-iter", {
-      form, backend, initial_code, user_request, rounds, accept_criterion,
-      start: "2024-06-01", end: "2024-12-31",
-      ..._poolPayload("#ci-pool"),
-    }),
-    logEl, progressBarEl: null, progressEl: null, metricEl: null,
+  $$(".opt-artifact-params").forEach((textarea) => {
+    textarea.addEventListener("input", updateOptimizationCandidateCount);
   });
+  updateOptimizationCandidateCount();
 }
 
-// ============================================================
-// Panel: Anti-Overfit (P5)
-// ============================================================
+function updateOptimizationCandidateCount() {
+  let count = 0;
+  for (const checkbox of $$(".opt-artifact-check:checked")) {
+    const item = OPTIMIZATION_ARTIFACTS.find((entry) => entry.artifact_hash === checkbox.value);
+    if (!item) continue;
+    const parameterized = Object.keys(item.parameter_constraints || {}).length > 0;
+    if (!parameterized) {
+      count += 1;
+      continue;
+    }
+    const textarea = $(`.opt-artifact-params[data-artifact="${checkbox.value}"]`);
+    try {
+      const values = JSON.parse(textarea?.value || "");
+      count += Array.isArray(values) ? values.length : 0;
+    } catch (error) { /* Count remains zero until valid JSON is supplied. */ }
+  }
+  const hint = $("#opt-candidate-count");
+  if (hint) {
+    hint.textContent = `当前预声明 ${count} 个候选；至少需要 2 个才能比较。`;
+    hint.className = `mt-1 ${count >= 2 ? "pos" : "warn"}`;
+  }
+}
 
-RENDERERS["anti-overfit"] = function () {
-  const root = $("#panel-anti-overfit");
+async function loadOptimizationArtifacts() {
+  const box = $("#opt-artifact-list");
+  if (box) box.innerHTML = `<p class="muted">正在核验本机 StrategyArtifact…</p>`;
+  try {
+    const data = await api.get("/api/optimize/artifacts");
+    OPTIMIZATION_ARTIFACTS = data.artifacts || [];
+    renderOptimizationArtifactList();
+  } catch (error) {
+    if (box) box.innerHTML = `<div class="alert error">候选加载失败：${esc(error.message)}</div>`;
+  }
+}
+
+function selectedOptimizationArtifacts() {
+  const selections = [];
+  for (const checkbox of $$(".opt-artifact-check:checked")) {
+    const item = OPTIMIZATION_ARTIFACTS.find((entry) => entry.artifact_hash === checkbox.value);
+    if (!item) throw new Error(`候选 artifact 已不在当前库中：${checkbox.value}`);
+    const selection = { artifact_hash: item.artifact_hash };
+    if (Object.keys(item.parameter_constraints || {}).length) {
+      selection.parameter_sets = parseExplicitArray(
+        `.opt-artifact-params[data-artifact="${item.artifact_hash}"]`,
+        `${item.display_name} 的参数候选`,
+      );
+      if (!selection.parameter_sets.length) throw new Error(`${item.display_name} 至少需要一组参数`);
+    }
+    selections.push(selection);
+  }
+  if (!selections.length) throw new Error("请勾选要比较的 artifact");
+  return selections;
+}
+
+function renderM6Result(result, terminal = { status: "done", error: "" }) {
+  const box = $("#opt-results");
+  if (!box) return;
+  if (terminal.status !== "done") {
+    const detail = terminal.error || "任务未完成；请查看下方任务日志。";
+    box.innerHTML = `
+      <div class="alert error" role="alert">
+        <strong>M6 未产生优化结果</strong>
+        <p class="mt-1">${esc(detail)}</p>
+      </div>`;
+    return;
+  }
+  const catalog = result?.candidate_catalog || {};
+  const recommended = result?.recommended_candidate_id;
+  const recommendedInfo = recommended ? catalog[recommended] : null;
+  const rows = (result?.outcomes || []).map((outcome) => {
+    const info = catalog[outcome.candidate_id] || {};
+    const params = Object.keys(info.parameters || {}).length ? JSON.stringify(info.parameters) : "固定代码";
+    const statusClass = outcome.status === "success" ? "pos" : "neg";
+    return `<tr>
+      <td><strong>${esc(info.display_name || outcome.candidate_id.slice(0, 12))}</strong><br><span class="mono dim">${esc(outcome.candidate_id.slice(0, 12))}</span></td>
+      <td class="mono">${esc(params)}</td>
+      <td class="${statusClass}">${esc(outcome.status)}</td>
+      <td>${outcome.objective_value == null ? "—" : fmtNum(outcome.objective_value)}</td>
+      <td class="dim">${esc((outcome.failed_constraints || []).join(", ") || outcome.reason_code || "—")}</td>
+    </tr>`;
+  }).join("");
+  const recommendation = recommendedInfo
+    ? `${recommendedInfo.display_name} · ${recommended.slice(0, 12)}`
+    : "没有候选通过你设置的硬约束";
+  box.innerHTML = `
+    <div class="boundary-banner mb-2" role="status">
+      <i class="ph ph-flask"></i><div><strong>EXPERIMENTAL 运行内推荐</strong>
+      <p>不会访问 Locked OOS，不会自动冻结或晋级。</p></div>
+    </div>
+    <div class="card mb-2"><div class="card-title">本次结果</div>
+      <div><strong>${esc(recommendation)}</strong></div>
+      <div class="dim mt-1">status=${esc(result.status)} · stopped=${esc(result.stopped_reason)} · family=${esc((result.family_id || "").slice(0, 12))}</div>
+      <div class="flex flex-gap mt-2">
+        ${result.report_url ? `<a class="btn btn-primary" target="_blank" rel="noopener" href="${esc(result.report_url)}"><i class="ph ph-chart-line-up"></i>打开收益曲线与完整对比报告</a>` : ""}
+        ${result.report_dir ? `<a class="btn" target="_blank" rel="noopener" href="/reports/${esc(result.report_dir)}/optimization_result.json">打开不可变结果 JSON</a>` : ""}
+        ${recommended && result.run_id ? `<button class="btn" id="m6-to-m7-btn"><i class="ph ph-shield-check"></i>送入 M7 反过拟合验证</button>` : ""}
+      </div>
+    </div>
+    <div style="overflow:auto;"><table class="tbl"><thead><tr>
+      <th>候选</th><th>参数</th><th>状态</th><th>目标值</th><th>未通过原因</th>
+    </tr></thead><tbody>${rows}</tbody></table></div>`;
+  const handoffButton = $("#m6-to-m7-btn", box);
+  if (handoffButton) handoffButton.onclick = () => handoffM6ToM7(result.run_id);
+}
+
+RENDERERS.optimize = function () {
+  const root = $("#panel-optimize");
   root.innerHTML = `
-    <h1 class="page-title">反过拟合 (P5)</h1>
-    <p class="page-sub">6 道防线：时间切分 / Walk-forward / CPCV / Holm / 容量 / 参数高原</p>
+    <h1 class="page-title">M6 有界优化</h1>
+    <p class="page-sub">先冻结候选，再用同一 DEV snapshot、股票池、成本和资金比较训练/验证集。</p>
+    <div class="alert warn mb-3">
+      <strong>这里不是“边看分数边让 AI 改代码”。</strong>
+      那会污染验证集。func/expr 内的回看期、选股数和调仓频率是策略契约；
+      要比较它们，请先在 AI 工厂生成另一个已验证候选。
+    </div>
+    <div class="card mb-3">
+      <div class="flex-between mb-2"><div><div class="card-title">1. 选择预声明候选</div>
+        <div class="dim">可选多个固定 artifact，或为带参数的 class artifact 显式填写参数组。</div></div>
+        <a class="btn" href="#generate"><i class="ph ph-sparkle"></i>去 AI 工厂增加候选</a>
+      </div>
+      <div id="opt-artifact-list"><p class="muted">加载中…</p></div>
+      <div id="opt-candidate-count" class="warn mt-1">当前预声明 0 个候选。</div>
+    </div>
     <div class="grid grid-2 mb-3">
       <div class="card">
-        <div class="card-title">运行反过拟合评估</div>
-        <div class="field-row">
-          <div class="field">
-            <label>策略</label>
-            <select id="ao-strategy"><option value="double_ma" selected>double_ma</option></select>
-          </div>
-          <div class="field">
-            <label>模式</label>
-            <select id="ao-mode">
-              <option value="quick">quick（P5.1+P5.2）</option>
-              <option value="default" selected>default（P5.1/2/3/4）</option>
-              <option value="full">full（全部 6 道）</option>
-            </select>
-          </div>
+        <div class="card-title">2. 统一回测场景</div>
+        <div class="field">
+          <label>股票池 / 历史指数成分 <span class="required">*</span></label>
+          <select id="opt-pool"><option value="__none__" selected>请选择</option></select>
+          <div class="dim mt-1" id="opt-pool-hint"></div>
         </div>
-        <div class="field-row">
-          <div class="field">
-            <label>股票池</label>
-            <select id="ao-pool">
-              <option value="__none__" selected>无（默认 universe）</option>
-            </select>
-            <div class="dim mt-1" id="ao-pool-hint"></div>
-          </div>
-          <div class="field">
-            <label>区间</label>
-            <input id="ao-range" type="text" value="2024-01-02 ~ 2024-12-31" />
-          </div>
-        </div>
-        <div class="dim mt-1">P5.5 / P5.6 需要额外数据（P5.5 容量 + P5.6 参数平原），默认跳过</div>
-        <button class="btn btn-primary mt-2" id="ao-run-btn">运行</button>
-        <div class="progress mt-2"><div class="progress-bar" id="ao-bar"></div></div>
-        <div class="log mt-2" id="ao-log"></div>
+        ${demoScenarioFields("opt")}
       </div>
-
       <div class="card">
-        <div class="card-title">综合过拟合风险</div>
-        <div id="ao-summary">
-          <div class="dim">运行后在此查看结果</div>
+        <div class="card-title">3. 训练/验证与选择契约</div>
+        <div class="field-row">
+          <div class="field"><label>训练集最后日 <span class="required">*</span></label><input id="opt-train-end-v2" type="date" required /></div>
+          <div class="field"><label>验证集开始日 <span class="required">*</span></label><input id="opt-validation-start" type="date" required /></div>
+        </div>
+        <div class="field">
+          <label>基准指数 <span class="required">*</span></label>
+          <input id="opt-benchmark" placeholder="例如 000300.SH" required />
+          <div class="dim mt-1">基准只用于计算 IR / beta / alpha 和比较，不会替策略决定持仓。</div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>验证集目标 <span class="required">*</span></label>
+            <select id="opt-objective-v2"><option value="">请选择</option><option value="sharpe">夏普</option><option value="calmar">卡玛</option><option value="annual_return">年化收益</option><option value="max_drawdown">最大回撤</option><option value="information_ratio">信息比率</option><option value="turnover">换手率</option></select>
+          </div>
+          <div class="field"><label>方向 <span class="required">*</span></label>
+            <select id="opt-direction"><option value="">请选择</option><option value="maximize">越大越好</option><option value="minimize">越小越好</option></select>
+          </div>
+        </div>
+        <div class="field"><label>硬约束 JSON <span class="required">*</span></label>
+          <textarea id="opt-constraints" placeholder='例如 [{"metric":"max_drawdown","operator":">=","threshold":-0.20}]；明确不设就填 []'></textarea>
+        </div>
+        <div class="field"><label>参数关系 JSON <span class="required">*</span></label>
+          <textarea id="opt-relations" placeholder='class 参数例如 [{"left":"short_window","operator":"<","right":"long_window"}]；没有就填 []'></textarea>
         </div>
       </div>
     </div>
-
-    <div class="card">
-      <div class="card-title">历史报告</div>
-      <div id="ao-list" class="dim">加载中...</div>
+    <div class="card mb-3">
+      <div class="card-title">4. 显式计算预算</div>
+      <div class="dim mb-2">平台不会替你猜候选数、失败容忍或停止时间。</div>
+      <div class="field-row">
+        <div class="field"><label>随机种子 <span class="required">*</span></label><input id="opt-seed" type="number" step="1" placeholder="请显式填写" /></div>
+        <div class="field"><label>最多评估候选 <span class="required">*</span></label><input id="opt-max-candidates" type="number" min="1" max="100" step="1" placeholder="不得超过家族上限" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>最大失败数 <span class="required">*</span></label><input id="opt-max-failures" type="number" min="1" max="100" step="1" /></div>
+        <div class="field"><label>最大家族大小 <span class="required">*</span></label><input id="opt-max-family" type="number" min="1" max="100" step="1" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>最长运行秒数 <span class="required">*</span></label><input id="opt-wallclock" type="number" min="0.01" max="86400" step="0.01" /></div>
+        <div class="field"><label>无改善提前停止（可空）</label><input id="opt-patience" type="number" min="1" max="100" step="1" /></div>
+      </div>
+      <button class="btn btn-primary" id="opt-run-btn" data-mutation><i class="ph ph-play"></i>封存家族并开始 M6</button>
+      <div class="progress mt-2"><div class="progress-bar" id="opt-m6-bar"></div></div>
     </div>
-  `;
-
-  // 拉股票池选项
-  (async () => {
-    const opts = await fetchPoolOptions();
-    const sel = $("#ao-pool");
-    if (sel) {
-      sel.innerHTML = opts.map(o => `<option value="${o.value}">${o.label}</option>`).join("");
-    }
-  })();
-
-  // 解析区间
-  function parseRange() {
-    const raw = $("#ao-range").value.trim();
-    const m = raw.split(/[~～]/).map(s => s.trim());
-    if (m.length !== 2) return { start: "2024-01-02", end: "2024-12-31" };
-    return { start: m[0], end: m[1] };
-  }
-
-  $("#ao-run-btn").onclick = async () => {
-    const strategy = $("#ao-strategy").value;
-    const mode = $("#ao-mode").value;
-    const quick = mode === "quick";
-    const full = mode === "full";
-    const { start, end } = parseRange();
-    const payload = {
-      strategy, quick, full, start, end,
-      n_windows: 3,
-      n_cpcv_blocks: 5, n_cpcv_k: 2,
-      n_plateau_samples: 20,
-      ..._poolPayload("#ao-pool"),
-    };
-    const logEl = $("#ao-log");
-    const progressBarEl = $("#ao-bar");
-    await runJob({
-      title: `P5 反过拟合 (${strategy}, ${mode})`,
-      panel: "anti-overfit",
-      start: () => api.post("/api/anti-overfit/run", payload),
-      logEl, progressBarEl, progressEl: null, metricEl: null,
-      onDone: (result) => {
-        renderAntiOverfitSummary(result);
-        loadAntiOverfitList();
-      },
-    });
-  };
-
-  loadAntiOverfitList();
+    <div class="card mb-3"><div class="card-title">优化结果</div><div id="opt-results"><p class="muted">运行后在此显示所有候选的验证集结果。</p></div></div>
+    <div class="card"><div class="card-title">任务日志</div><div class="log" id="opt-m6-log"></div></div>`;
+  $("#opt-run-btn").onclick = () => startArtifactOptimization();
+  populatePoolSelect("#opt-pool", "opt-pool-hint", { allowIndex: true, allowCustom: false });
+  populateSnapshotSelect("opt");
+  loadOptimizationArtifacts();
+  restoreActiveJobsForPanel("optimize");
 };
 
-function renderAntiOverfitSummary(result) {
-  const box = $("#ao-summary");
-  if (!box) return;
-  if (!result) {
-    box.innerHTML = `<div class="dim">无结果</div>`;
+async function startArtifactOptimization() {
+  const logEl = $("#opt-m6-log");
+  const barEl = $("#opt-m6-bar");
+  let payload;
+  try {
+    const scenario = demoScenarioPayload("opt");
+    const train_end = $("#opt-train-end-v2").value;
+    const validation_start = $("#opt-validation-start").value;
+    if (!train_end || !validation_start) throw new Error("请显式选择训练集结束和验证集开始日");
+    if (!(scenario.start <= train_end && train_end < validation_start && validation_start <= scenario.end)) {
+      throw new Error("日期必须满足：场景开始 ≤ 训练结束 < 验证开始 ≤ 场景结束");
+    }
+    const benchmark_index = $("#opt-benchmark").value.trim().toUpperCase();
+    if (!/^\d{6}\.(SH|SZ)$/.test(benchmark_index)) throw new Error("基准指数格式应如 000300.SH");
+    const objective_metric = $("#opt-objective-v2").value;
+    const objective_direction = $("#opt-direction").value;
+    if (!objective_metric || !objective_direction) throw new Error("请选择验证集目标和优化方向");
+    const seedRaw = $("#opt-seed").value.trim();
+    const seed = Number(seedRaw);
+    if (!seedRaw || !Number.isInteger(seed)) throw new Error("随机种子必须是显式整数");
+    const wallclock = Number($("#opt-wallclock").value);
+    if (!Number.isFinite(wallclock) || wallclock <= 0) throw new Error("最长运行秒数必须是正数");
+    const patienceRaw = $("#opt-patience").value.trim();
+    payload = {
+      ...scenario,
+      ..._poolPayload("#opt-pool", { requireChoice: true, demoContract: true }),
+      artifacts: selectedOptimizationArtifacts(),
+      train_end,
+      validation_start,
+      benchmark_index,
+      objective_metric,
+      objective_direction,
+      constraints: parseExplicitArray("#opt-constraints", "硬约束"),
+      relations: parseExplicitArray("#opt-relations", "参数关系"),
+      seed,
+      budget: {
+        max_candidates: requiredInteger("#opt-max-candidates", "最多评估候选"),
+        max_failures: requiredInteger("#opt-max-failures", "最大失败数"),
+        max_wallclock_seconds: wallclock,
+        max_family_size: requiredInteger("#opt-max-family", "最大家族大小"),
+        early_stop_patience: patienceRaw ? requiredInteger("#opt-patience", "提前停止耐心值") : null,
+      },
+    };
+  } catch (error) {
+    logEl.innerHTML = "";
+    logEl.append(makeLogLine("error", error.message));
     return;
   }
-  const score = result.risk_score;
-  const level = result.risk_level;
-  const color = level === "low" ? "pos" : level === "medium" ? "warn" : "neg";
-  const notes = (result.risk_notes || []).map(n => `<li>${esc(n)}</li>`).join("");
-  const fmt = (v, unit = "") => (v == null || !isFinite(v)) ? "—" : `${Number(v).toFixed(3)}${unit}`;
-  const pct = v => v == null ? "—" : `${(v * 100).toFixed(1)}%`;
-
-  // PLAN §10 P1：P5 输出当前为 EXPERIMENTAL，禁止晋级。
-  // 用顶部醒目 banner 阻断 "low risk ⇒ 可实盘" 的误读。
-  const credibility = result.credibility || "EXPERIMENTAL";
-  const promotionAllowed = result.promotion_allowed === true;
-  const bannerStyle = promotionAllowed
-    ? "background:#1a3d1a;border:1px solid #2a5a2a;color:#7fd07f;padding:10px 14px;border-radius:6px;margin-bottom:12px;font-weight:600;"
-    : "background:#3d1a1a;border:1px solid #7a2a2a;color:#ff9b9b;padding:10px 14px;border-radius:6px;margin-bottom:12px;font-weight:600;";
-  const bannerText = promotionAllowed
-    ? `✅ credibility=${esc(credibility)}，允许晋级`
-    : `⚠ EXPERIMENTAL — 当前 P5 输出禁止晋级 (credibility=${esc(credibility)}, promotion_allowed=false)。详见 PLAN §10 P1。`;
-
-  box.innerHTML = `
-    <div style="${bannerStyle}">${bannerText}</div>
-    <div class="kv-grid">
-      <div class="kv"><div class="kv-label">综合风险分</div>
-        <div class="kv-value ${color}" style="font-size: 32px;">${fmt(score)}</div>
-        <div class="kv-sub">${level === "low" ? "⚠ 低分（仍属 EXPERIMENTAL）" : level === "medium" ? "🟡 中等" : "❌ 高风险"}</div>
-      </div>
-      <div class="kv"><div class="kv-label">P5.1 test 夏普</div><div class="kv-value">${fmt(result.p51_test_sharpe)}</div></div>
-      <div class="kv"><div class="kv-label">P5.2 WF 稳健性</div><div class="kv-value">${fmt(result.p52_robustness)}</div></div>
-      <div class="kv"><div class="kv-label">P5.3 CPCV mean</div><div class="kv-value">${fmt(result.p53_cpcv_mean)}</div></div>
-      <div class="kv"><div class="kv-label">P5.3 CI 下界</div><div class="kv-value">${fmt(result.p53_cpcv_ci_low)}</div></div>
-      <div class="kv"><div class="kv-label">P5.4 Holm p_adj</div><div class="kv-value">${fmt(result.p54_holm_p_adjusted)}</div></div>
-      <div class="kv"><div class="kv-label">P5.5 推荐 AUM</div>
-        <div class="kv-value">${result.p55_recommended_aum == null ? "—" : (result.p55_recommended_aum / 1e6).toFixed(1) + "M"}</div>
-        <div class="kv-sub">${esc(result.p55_risk_level || "—")}</div>
-      </div>
-      <div class="kv"><div class="kv-label">P5.6 plateau</div>
-        <div class="kv-value">${pct(result.p56_plateau_ratio)}</div>
-        <div class="kv-sub">${esc(result.p56_rating || "—")}</div>
-      </div>
-    </div>
-    ${notes ? `<div class="mt-3"><div class="dim">提示</div><ul class="ao-notes">${notes}</ul></div>` : ""}
-  `;
+  await runJob({
+    title: `M6 有界优化 (${payload.artifacts.length} 个 artifact)` ,
+    panel: "optimize",
+    start: () => api.post("/api/optimize/artifact-family", payload),
+    logEl,
+    progressBarEl: barEl,
+    progressEl: null,
+    metricEl: null,
+    onDone: (result, terminal) => renderM6Result(result, terminal),
+  });
 }
 
-async function loadAntiOverfitList() {
-  const box = $("#ao-list");
-  if (!box) return;
-  try {
-    const r = await api.get("/api/anti-overfit/list");
-    const groups = r.groups || [];
-    if (groups.length === 0) {
-      box.innerHTML = `<div class="dim">尚无报告</div>`;
-      return;
-    }
-    box.innerHTML = groups.map(g => `
-      <div class="mb-2">
-        <div class="card-title-sm">${esc(g.strategy)}</div>
-        <div class="file-list">
-          ${g.files.map(f => `<div class="file-item">
-            <span>${esc(f.name)}</span>
-            <a href="#" data-strategy="${esc(g.strategy)}" data-runid="${esc(f.name)}" class="ao-load-link">查看</a>
-          </div>`).join("")}
-        </div>
-      </div>
-    `).join("");
-    $$(".ao-load-link", box).forEach(a => {
-      a.onclick = async (e) => {
-        e.preventDefault();
-        const strategy = a.dataset.strategy;
-        const runId = a.dataset.runid;
-        try {
-          const r = await api.get(`/api/anti-overfit/${strategy}/${runId}`);
-          renderAntiOverfitSummary(r);
-        } catch (err) {
-          console.error("加载失败:", err);
-          box.innerHTML += `<div class="alert error mt-2">加载失败: ${err.message}</div>`;
-        }
-      };
-    });
-  } catch (err) {
-    box.innerHTML = `<div class="dim">加载失败: ${esc(err.message)}</div>`;
+// ============================================================
+// Panel: Anti-Overfit (canonical M7)
+// ============================================================
+
+let M7_HANDOFF = null;
+
+function handoffM6ToM7(runId) {
+  sessionStorage.setItem("qf.m7.handoff", runId);
+  navigatePanel("anti-overfit");
+}
+
+function requiredM7Number(id, label, { integer = false } = {}) {
+  const raw = $(`#${id}`)?.value.trim() || "";
+  const value = Number(raw);
+  if (!raw || !Number.isFinite(value) || (integer && !Number.isInteger(value))) {
+    throw new Error(`${label}必须显式填写${integer ? "整数" : "有限数"}`);
   }
+  return value;
+}
+
+function requiredM7Array(id, label) {
+  const value = parseExplicitArray(`#${id}`, label);
+  if (value.length === 0 || value.some(item => typeof item !== "number" || !Number.isFinite(item))) {
+    throw new Error(`${label}必须是非空有限数 JSON 数组`);
+  }
+  return value;
+}
+
+RENDERERS["anti-overfit"] = async function () {
+  const root = $("#panel-anti-overfit");
+  root.innerHTML = `
+    <h1 class="page-title">M7 反过拟合验证</h1>
+    <p class="page-sub">从不可变 M6 候选家族重放家族统计、PBO、成本扰动与容量面；不会访问 Locked OOS</p>
+    <div class="alert warn mb-3"><strong>M7 是开发门禁，不是晋级。</strong> 所有会改变结论的统计阈值必须由你显式填写，平台不会猜默认值。</div>
+    <div class="card mb-3">
+      <div class="card-title">1. 选择 M6 推荐结果</div>
+      <div class="field-row"><div class="field">
+        <label>已封存 M6 运行 <span class="required">*</span></label>
+        <select id="m7-m6-run"><option value="">加载中…</option></select>
+      </div><div class="field" style="justify-content:flex-end;"><button class="btn" id="m7-load-handoff">核验并载入</button></div></div>
+      <div id="m7-handoff-summary" class="mt-2"><p class="muted">请选择一条带完整曲线证据的新 M6 运行。</p></div>
+    </div>
+    <div class="card mb-3">
+      <div class="card-title">2. 容量与成本扰动策略（全部必填）</div>
+      <div class="field-row">
+        <div class="field"><label>容量资金网格 JSON</label><input id="m7-capacity-aums" placeholder="首点必须等于 M6 初始资金，例如 [1000000,5000000]" /></div>
+        <div class="field"><label>成交量参与率 JSON</label><input id="m7-participation" placeholder="例如 [0.05,0.10]" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>最低成交数量填充率</label><input id="m7-min-fill" type="number" step="any" placeholder="0~1" /></div>
+        <div class="field"><label>最大容量收益退化</label><input id="m7-capacity-degradation" type="number" step="any" placeholder="非负小数" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>成本压力倍数</label><input id="m7-cost-multiplier" type="number" step="any" placeholder="必须 > 1；仅放大佣金、最低佣金与滑点" /></div>
+        <div class="field"><label>最大成本扰动收益退化</label><input id="m7-perturb-degradation" type="number" step="any" placeholder="非负小数" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>最大异常改善</label><input id="m7-max-improvement" type="number" step="any" placeholder="非负小数" /></div>
+        <div class="field"><label>最大总回放次数（资源门限）</label><input id="m7-max-replays" type="number" step="1" placeholder="必须覆盖候选+扰动+容量回放" /></div>
+      </div>
+    </div>
+    <div class="card mb-3">
+      <div class="card-title">3. 家族统计、PBO 与通过阈值（全部必填）</div>
+      <div class="field-row">
+        <div class="field"><label>Stationary bootstrap 重采样数</label><input id="m7-resamples" type="number" step="1" /></div>
+        <div class="field"><label>期望 block 长度（交易日）</label><input id="m7-block-length" type="number" step="any" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>置信水平</label><input id="m7-confidence" type="number" step="any" placeholder="0~1（不含端点）" /></div>
+        <div class="field"><label>年化交易日</label><input id="m7-days-year" type="number" step="1" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>随机种子</label><input id="m7-seed" type="number" step="1" /></div>
+        <div class="field"><label>PBO 分块数</label><input id="m7-pbo-blocks" type="number" step="2" placeholder="偶数且 ≥ 4" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>PBO 选择指标</label><select id="m7-pbo-metric"><option value="">请选择</option><option value="mean">mean active return</option><option value="sharpe">active Sharpe</option></select></div>
+        <div class="field"><label>PBO 最大组合数（资源门限）</label><input id="m7-pbo-combinations" type="number" step="1" /></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>家族 Reality Check 最大 p-value</label><input id="m7-max-pvalue" type="number" step="any" placeholder="0~1" /></div>
+        <div class="field"><label>最大 PBO 概率</label><input id="m7-max-pbo" type="number" step="any" placeholder="0~1" /></div>
+      </div>
+      <div class="field"><label>最低 Deflated Sharpe 概率</label><input id="m7-min-dsr" type="number" step="any" placeholder="0~1" /></div>
+      <button class="btn btn-primary mt-2" id="m7-run-btn" data-mutation disabled>运行规范 M7</button>
+      <div class="progress mt-2"><div class="progress-bar" id="m7-bar"></div></div>
+      <div class="log mt-2" id="m7-log"></div>
+    </div>
+    <div class="card"><div class="card-title">M7 结果</div><div id="m7-result"><p class="muted">运行后显示四类证据与工程门禁状态。</p></div></div>
+  `;
+  $("#m7-load-handoff").onclick = () => loadM7Handoff($("#m7-m6-run").value);
+  $("#m7-run-btn").onclick = () => startM7();
+  await populateM7RunSelect();
+  restoreActiveJobsForPanel("anti-overfit");
+};
+
+async function populateM7RunSelect() {
+  const select = $("#m7-m6-run");
+  if (!select) return;
+  try {
+    const reports = await api.get("/api/reports");
+    const runs = (reports.runs || []).filter(item => item.kind === "m6");
+    select.innerHTML = `<option value="">请选择 M6 运行</option>` + runs.map(item =>
+      `<option value="${esc(item.name)}" ${item.m7_evidence_complete ? "" : "disabled"}>${esc(item.display_name || item.name)} · ${esc(fmtDateTime(item.mtime_iso))}${item.m7_evidence_complete ? "" : " · 旧版证据，需重跑 M6"}</option>`
+    ).join("");
+    const compatibleRuns = runs.filter(item => item.m7_evidence_complete);
+    const pending = sessionStorage.getItem("qf.m7.handoff");
+    if (pending && compatibleRuns.some(item => item.name === pending)) {
+      select.value = pending;
+      await loadM7Handoff(pending);
+    } else if (!compatibleRuns.length) {
+      sessionStorage.removeItem("qf.m7.handoff");
+      $("#m7-handoff-summary").innerHTML = `<div class="alert warn">当前只有旧版 M6 运行。请回到“M6 有界优化”用当前版本重跑一次，生成完整曲线证据后再交接。</div>`;
+    }
+  } catch (error) {
+    select.innerHTML = `<option value="">M6 列表加载失败</option>`;
+    $("#m7-handoff-summary").innerHTML = `<div class="alert error">${esc(error.message)}</div>`;
+  }
+}
+
+async function loadM7Handoff(runId) {
+  const box = $("#m7-handoff-summary");
+  const button = $("#m7-run-btn");
+  M7_HANDOFF = null;
+  button.disabled = true;
+  if (!runId) {
+    box.innerHTML = `<div class="alert warn">请先选择 M6 运行。</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="alert info">正在校验 M6 evidence manifest、候选身份和曲线证据…</div>`;
+  try {
+    const handoff = await api.get(`/api/anti-overfit/m7/handoff/${encodeURIComponent(runId)}`);
+    M7_HANDOFF = handoff;
+    sessionStorage.setItem("qf.m7.handoff", runId);
+    const selected = handoff.candidate_catalog?.[handoff.recommended_candidate_id] || {};
+    box.innerHTML = `
+      <div class="grid grid-3">
+        <div class="metric-card"><div class="metric-label">M6 推荐候选</div><div class="metric-value">${esc(selected.display_name || handoff.recommended_candidate_id.slice(0, 12))}</div></div>
+        <div class="metric-card"><div class="metric-label">完整候选家族</div><div class="metric-value">${esc(handoff.candidate_count)}</div></div>
+        <div class="metric-card"><div class="metric-label">验证期主动收益日</div><div class="metric-value">${esc(handoff.active_return_observations)}</div></div>
+      </div>
+      <div class="dim mt-2 mono">${esc(handoff.scenario.start)} ~ ${esc(handoff.scenario.end)} · snapshot=${esc(handoff.scenario.data_snapshot)} · baseline AUM=${esc(handoff.baseline_aum)}</div>
+      <div class="dim mt-1">仅使用 M6 验证期，不把训练收益混入 M7；Locked OOS=NOT INJECTED，下方阈值不会自动填写。</div>`;
+    button.disabled = false;
+  } catch (error) {
+    box.innerHTML = `<div class="alert error">该 M6 运行不能交接：${esc(error.message)}</div>`;
+  }
+}
+
+async function startM7() {
+  const logEl = $("#m7-log");
+  if (!M7_HANDOFF) {
+    logEl.innerHTML = ""; logEl.append(makeLogLine("error", "请先核验并载入 M6 运行")); return;
+  }
+  let payload;
+  try {
+    const pboMetric = $("#m7-pbo-metric").value;
+    if (!pboMetric) throw new Error("请选择 PBO 选择指标");
+    payload = {
+      m6_run_id: M7_HANDOFF.m6_run_id,
+      capacity_aums: requiredM7Array("m7-capacity-aums", "容量资金网格"),
+      participation_rates: requiredM7Array("m7-participation", "成交量参与率"),
+      minimum_fill_ratio: requiredM7Number("m7-min-fill", "最低成交数量填充率"),
+      maximum_capacity_return_degradation: requiredM7Number("m7-capacity-degradation", "最大容量收益退化"),
+      cost_stress_multiplier: requiredM7Number("m7-cost-multiplier", "成本压力倍数"),
+      maximum_perturbation_return_degradation: requiredM7Number("m7-perturb-degradation", "最大成本扰动收益退化"),
+      maximum_allowed_improvement: requiredM7Number("m7-max-improvement", "最大异常改善"),
+      n_resamples: requiredM7Number("m7-resamples", "重采样数", { integer: true }),
+      expected_block_length: requiredM7Number("m7-block-length", "期望 block 长度"),
+      confidence_level: requiredM7Number("m7-confidence", "置信水平"),
+      trading_days_per_year: requiredM7Number("m7-days-year", "年化交易日", { integer: true }),
+      seed: requiredM7Number("m7-seed", "随机种子", { integer: true }),
+      pbo_blocks: requiredM7Number("m7-pbo-blocks", "PBO 分块数", { integer: true }),
+      pbo_selection_metric: pboMetric,
+      pbo_max_combinations: requiredM7Number("m7-pbo-combinations", "PBO 最大组合数", { integer: true }),
+      maximum_family_reality_check_p_value: requiredM7Number("m7-max-pvalue", "Reality Check 最大 p-value"),
+      maximum_pbo_probability: requiredM7Number("m7-max-pbo", "最大 PBO 概率"),
+      minimum_deflated_sharpe_probability: requiredM7Number("m7-min-dsr", "最低 Deflated Sharpe 概率"),
+      max_total_replays: requiredM7Number("m7-max-replays", "最大总回放次数", { integer: true }),
+    };
+    if (payload.capacity_aums[0] !== Number(M7_HANDOFF.baseline_aum)) {
+      throw new Error(`容量资金网格首点必须精确等于 M6 初始资金 ${M7_HANDOFF.baseline_aum}`);
+    }
+    const requiredReplays = M7_HANDOFF.candidate_count + 2
+      + payload.capacity_aums.length * payload.participation_rates.length;
+    if (payload.max_total_replays < requiredReplays) {
+      throw new Error(`最大总回放次数至少为 ${requiredReplays}`);
+    }
+    if (payload.pbo_blocks > M7_HANDOFF.active_return_observations) {
+      throw new Error(`PBO 分块数不得超过 ${M7_HANDOFF.active_return_observations} 个主动收益观测`);
+    }
+  } catch (error) {
+    logEl.innerHTML = ""; logEl.append(makeLogLine("error", error.message)); return;
+  }
+  await runJob({
+    title: `M7 artifact family (${M7_HANDOFF.candidate_count} 个候选)`,
+    panel: "anti-overfit",
+    start: () => api.post("/api/anti-overfit/m7", payload),
+    logEl,
+    progressBarEl: $("#m7-bar"),
+    progressEl: null,
+    metricEl: $("#m7-result"),
+    onDone: (result, terminal) => renderM7Result(result, terminal),
+  });
+}
+
+function renderM7Result(result, terminal = { status: "done", error: "" }) {
+  const box = $("#m7-result");
+  if (!box) return;
+  if (terminal.status !== "done") {
+    box.innerHTML = `<div class="alert error">M7 未完成：${esc(terminal.error || "查看任务日志")}</div>`;
+    return;
+  }
+  const gate = result?.m7_gate || {};
+  const observed = gate.observed || {};
+  const thresholds = gate.thresholds || {};
+  const statusClass = gate.status === "ENGINEERING_VALID" ? "pos" : gate.status === "BLOCKED" ? "neg" : "warn";
+  box.innerHTML = `
+    <div class="boundary-banner mb-2"><i class="ph ph-shield-warning"></i><div><strong>EXPERIMENTAL · ${esc(gate.status || "INDETERMINATE")}</strong><p>research_ready=false；没有访问 Locked OOS，也不会自动冻结或晋级。</p></div></div>
+    <div class="grid grid-3">
+      <div class="metric-card"><div class="metric-label">M7 工程门禁</div><div class="metric-value ${statusClass}">${esc(gate.status || "—")}</div></div>
+      <div class="metric-card"><div class="metric-label">Reality Check p</div><div class="metric-value">${fmtNum(observed.family_reality_check_p_value, 4)}</div><div class="metric-sub">上限 ${fmtNum(thresholds.maximum_family_reality_check_p_value, 4)}</div></div>
+      <div class="metric-card"><div class="metric-label">PBO</div><div class="metric-value">${fmtNum(observed.pbo_probability, 4)}</div><div class="metric-sub">上限 ${fmtNum(thresholds.maximum_pbo_probability, 4)}</div></div>
+      <div class="metric-card"><div class="metric-label">Deflated Sharpe 概率</div><div class="metric-value">${fmtNum(observed.deflated_sharpe_probability, 4)}</div><div class="metric-sub">下限 ${fmtNum(thresholds.minimum_deflated_sharpe_probability, 4)}</div></div>
+      <div class="metric-card"><div class="metric-label">成本扰动</div><div class="metric-value">${esc(result?.perturbation?.status || "—")}</div></div>
+      <div class="metric-card"><div class="metric-label">实际 runner 回放</div><div class="metric-value">${esc(result?.replay_count ?? "—")}</div></div>
+    </div>
+    <div class="flex flex-gap mt-2"><a class="btn" target="_blank" rel="noopener" href="${esc(result.result_url || "#")}">打开不可变 M7 JSON</a></div>`;
 }
 
 // ============================================================
@@ -2676,20 +2788,35 @@ async function viewReport(runId) {
           <h2>${esc(strategy)}</h2>
           <p class="dim mono">${esc(period)}</p>
         </div>
-        ${htmlInfo.url ? `<a class="btn" href="${esc(htmlInfo.url)}" target="_blank"><i class="ph ph-arrow-square-out"></i>新页打开完整报告</a>` : ""}
+        <div class="flex flex-gap">
+          ${htmlInfo.url ? `<a class="btn" href="${esc(htmlInfo.url)}" target="_blank"><i class="ph ph-arrow-square-out"></i>新页打开完整报告</a>` : ""}
+          <button class="btn" id="report-trash-btn" data-mutation><i class="ph ph-trash"></i>移到回收站</button>
+        </div>
       </div>
       <div class="grid grid-3" id="report-metrics"></div>
     </section>
-    <section class="report-chart-grid">
+    ${summary.report_kind ? "" : `<section class="report-chart-grid">
       <div class="card report-chart-card"><div class="card-title">累计收益曲线</div><div id="report-equity-chart" class="report-chart"></div></div>
       <div class="card report-chart-card"><div class="card-title">回撤曲线</div><div id="report-drawdown-chart" class="report-chart"></div></div>
       <div class="card report-chart-card"><div class="card-title">每日收益分布</div><div id="report-return-chart" class="report-chart"></div></div>
       <div class="card report-chart-card"><div class="card-title">月度收益</div><div id="report-monthly-chart" class="report-chart"></div></div>
-    </section>
+    </section>`}
     <section class="card report-document" id="report-document"></section>
   `;
-  renderMetricsInto($("#report-metrics"), summary);
-  await renderReportCharts(runId);
+  $("#report-trash-btn").onclick = () => trashReport(runId);
+  if (summary.report_kind === "m7") {
+    const gate = summary.m7_gate || {};
+    const observed = gate.observed || {};
+    const metricsBox = $("#report-metrics");
+    metricsBox.innerHTML = `
+      <div class="metric-card"><div class="metric-label">M7 工程门禁</div><div class="metric-value">${esc(gate.status || "—")}</div></div>
+      <div class="metric-card"><div class="metric-label">Reality Check p</div><div class="metric-value">${fmtNum(observed.family_reality_check_p_value, 4)}</div></div>
+      <div class="metric-card"><div class="metric-label">PBO</div><div class="metric-value">${fmtNum(observed.pbo_probability, 4)}</div></div>
+      <div class="metric-card"><div class="metric-label">Deflated Sharpe 概率</div><div class="metric-value">${fmtNum(observed.deflated_sharpe_probability, 4)}</div></div>`;
+  } else {
+    renderMetricsInto($("#report-metrics"), summary);
+  }
+  if (!summary.report_kind) await renderReportCharts(runId);
 
   const documentBox = $("#report-document");
   if (htmlInfo.url) {
@@ -2703,6 +2830,18 @@ async function viewReport(runId) {
       className: "mono report-json",
       textContent: JSON.stringify(summary, null, 2),
     }));
+  }
+}
+
+async function trashReport(runId) {
+  if (!window.confirm("把这份报告移到本机可恢复回收站？它会从报告列表消失，但不会永久删除。")) return;
+  try {
+    const result = await api.del(`/api/reports/${encodeURIComponent(runId)}`);
+    currentReportIframe = null;
+    await RENDERERS.reports();
+    window.alert(`报告已移到回收站。回收标识：${result.trash_id}`);
+  } catch (error) {
+    window.alert(`报告回收失败：${error.message}`);
   }
 }
 
@@ -2781,8 +2920,8 @@ async function renderReportCharts(runId) {
 RENDERERS.settings = async function () {
   const root = $("#panel-settings");
   root.innerHTML = `
-    <h1 class="page-title">设置</h1>
-    <p class="page-sub">API keys、路径、运行时配置</p>
+    <h1 class="page-title">运行环境（只读）</h1>
+    <p class="page-sub">查看后端已加载的 API key 状态、路径和运行时配置；密钥请在 <code>.env</code> 中管理并重启后端。</p>
     <div class="card mb-3">
       <div class="card-title">环境变量</div>
       <p class="muted mb-2">以下环境变量从 .env 或系统读取。API key 仅在内存中标识，不会上传。</p>
@@ -2811,13 +2950,6 @@ RENDERERS.settings = async function () {
     }
     const setBox = $("#runtime-settings");
     setBox.innerHTML = `<pre class="mono" style="background: var(--bg-base); padding: 12px; border-radius: 4px;">${JSON.stringify(s.settings, null, 2) || "{}"}</pre>`;
-    setBox.append(el("button", {
-      className: "btn mt-2 blocked-action",
-      id: "settings-edit-btn",
-      disabled: true,
-      ariaDisabled: "true",
-      title: "运行设置会改变研究行为；M0 Web 仅展示当前环境，不允许编辑。",
-    }, "当前为只读"));
   } catch (e) {
     root.innerHTML = `<div class="alert error">加载失败: ${e.message}</div>`;
   }

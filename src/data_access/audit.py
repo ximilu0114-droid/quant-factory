@@ -122,6 +122,34 @@ class AuditLedger:
             ).fetchone()
             return row is not None
 
+    def published_snapshot_ids(self) -> frozenset[str]:
+        """Return snapshot IDs committed by this authenticated ledger.
+
+        ``__init__`` has already verified the complete hash chain.  This query
+        rechecks the protected tail, then reads only successful snapshot commit
+        events so a Web runtime can fail closed before offering a snapshot.
+        """
+        with self._transaction() as connection:
+            self._verify_append_head(connection)
+            rows = connection.execute("""
+                SELECT details_json
+                FROM data_access_audit_events
+                WHERE action = 'dev.snapshot.publish.commit'
+                  AND decision = 'allow'
+                ORDER BY sequence
+                """).fetchall()
+            snapshot_ids: set[str] = set()
+            for row in rows:
+                try:
+                    details = json.loads(row["details_json"])
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise AuditIntegrityError("snapshot publish audit details 无法解析") from exc
+                snapshot_id = details.get("snapshot_id") if isinstance(details, dict) else None
+                if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+                    raise AuditIntegrityError("snapshot publish audit 缺少 snapshot_id")
+                snapshot_ids.add(snapshot_id)
+            return frozenset(snapshot_ids)
+
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(

@@ -41,6 +41,7 @@ from src.strategy_factory.artifact import StrategyArtifact, validate_strategy_pa
 from src.strategy_factory.validator import get_strategy_class_name
 
 StrategyFactory = Callable[[], Strategy]
+CurveTraceSink = Callable[[str, str, Mapping[str, object]], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,11 +248,12 @@ def _run_strategy_slice(
     start: str,
     end: str,
     benchmark: SealedBenchmarkSeries,
+    trace_sink: Callable[[Mapping[str, object]], None] | None = None,
 ) -> dict[str, float]:
     runner = DailyBacktestRunner(
         exchange=context.exchange,
         strategy=strategy,
-        init_cash=1_000_000.0,
+        init_cash=context.init_cash,
         cost_cfg=context.cost_cfg,
         start_date=start,
         end_date=end,
@@ -286,11 +288,41 @@ def _run_strategy_slice(
         trades=result.trades,
         benchmark=selected_benchmark,
     )
-    return {
+    metrics = {
         **{name: float(value) for name, value in report.to_dict().items()},
         "n_trades": float(result.n_trades),
         "n_days": float(result.n_days),
     }
+    if trace_sink is not None:
+        portfolio = result.daily["nav"].astype(float)
+        portfolio_base = float(portfolio.iloc[0])
+        benchmark_base = float(selected_benchmark.iloc[0])
+        if (
+            not math.isfinite(portfolio_base)
+            or not math.isfinite(benchmark_base)
+            or portfolio_base == 0
+            or benchmark_base == 0
+        ):
+            raise RuntimeError("候选或基准曲线无法归一化")
+        normalized_portfolio = portfolio / portfolio_base
+        normalized_benchmark = selected_benchmark.astype(float) / benchmark_base
+        if not all(math.isfinite(float(value)) for value in normalized_portfolio):
+            raise RuntimeError("候选净值曲线含非有限值")
+        if not all(math.isfinite(float(value)) for value in normalized_benchmark):
+            raise RuntimeError("基准净值曲线含非有限值")
+        trace_sink(
+            {
+                "schema_version": "quantfactory.m6-curve-trace.v1",
+                "start": start,
+                "end": end,
+                "dates": [item.strftime("%Y-%m-%d") for item in result_dates],
+                "portfolio_nav": [float(value) for value in normalized_portfolio],
+                "benchmark_nav": [float(value) for value in normalized_benchmark],
+                "n_trades": result.n_trades,
+                "n_days": result.n_days,
+            }
+        )
+    return metrics
 
 
 def run_strategy_family_optimization(
@@ -306,6 +338,7 @@ def run_strategy_family_optimization(
     experiment_registry: ExperimentRegistry,
     experiment_context: Mapping[str, Any] | object | None = None,
     control: ControlCallback | None = None,
+    trace_sink: CurveTraceSink | None = None,
 ) -> OptimizationResult:
     """Run parameter and AI-code candidates through one selection implementation."""
     if not isinstance(context, BacktestContext):
@@ -327,6 +360,13 @@ def run_strategy_family_optimization(
     expected_cost = asdict(context.cost_cfg)
     if run_contract.cost_config != expected_cost:
         raise OptimizationContractError("run_contract.cost_config 与回测上下文不一致")
+    execution_policy = run_contract.strategy_family.get("execution_policy")
+    if isinstance(execution_policy, Mapping) and "init_cash" in execution_policy:
+        bound_cash = execution_policy["init_cash"]
+        if isinstance(bound_cash, bool) or not isinstance(bound_cash, (int, float)):
+            raise OptimizationContractError("execution_policy.init_cash 必须是数值")
+        if not math.isclose(float(bound_cash), context.init_cash, rel_tol=0.0, abs_tol=0.0):
+            raise OptimizationContractError("run_contract.init_cash 与回测上下文不一致")
     if run_contract.train_window.start.isoformat() < context.start:
         raise OptimizationContractError("train window 早于回测上下文")
     if run_contract.validation_window.end.isoformat() > context.end:
@@ -340,19 +380,25 @@ def run_strategy_family_optimization(
 
     def evaluate(request) -> CandidateEvaluation:
         factory = factories[request.candidate.candidate_id]
-        train = _run_strategy_slice(
-            factory(),
-            context,
-            start=request.contract.train_window.start.isoformat(),
-            end=request.contract.train_window.end.isoformat(),
-            benchmark=benchmark,
-        )
+        candidate_id = request.candidate.candidate_id
+        train_kwargs: dict[str, object] = {
+            "start": request.contract.train_window.start.isoformat(),
+            "end": request.contract.train_window.end.isoformat(),
+            "benchmark": benchmark,
+        }
+        validation_kwargs: dict[str, object] = {
+            "start": request.contract.validation_window.start.isoformat(),
+            "end": request.contract.validation_window.end.isoformat(),
+            "benchmark": benchmark,
+        }
+        if trace_sink is not None:
+            train_kwargs["trace_sink"] = lambda trace: trace_sink(candidate_id, "train", trace)
+            validation_kwargs["trace_sink"] = lambda trace: trace_sink(
+                candidate_id, "validation", trace
+            )
+        train = _run_strategy_slice(factory(), context, **train_kwargs)  # type: ignore[arg-type]
         validation = _run_strategy_slice(
-            factory(),
-            context,
-            start=request.contract.validation_window.start.isoformat(),
-            end=request.contract.validation_window.end.isoformat(),
-            benchmark=benchmark,
+            factory(), context, **validation_kwargs  # type: ignore[arg-type]
         )
         return CandidateEvaluation(train_metrics=train, validation_metrics=validation)
 

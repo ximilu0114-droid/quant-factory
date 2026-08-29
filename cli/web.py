@@ -28,6 +28,12 @@ def cmd_serve(args):
     preflight(args, RunPurpose.WEB, research_capable=False)
     if args.host not in {"127.0.0.1", "localhost", "::1"}:
         raise SystemExit("[BLOCKED] Web 原型只允许绑定本机回环地址")
+    from src.web.runtime_config import configure_data_audit_ledger
+
+    try:
+        data_audit_ledger = configure_data_audit_ledger(getattr(args, "data_audit_ledger", None))
+    except ValueError as exc:
+        raise SystemExit(f"[BLOCKED] {exc}") from None
     import uvicorn
 
     from src.web.app import app
@@ -49,6 +55,7 @@ def cmd_serve(args):
 
     print(f"🚀 QuantFactory Web 启动中... http://{host}:{port}")
     print(f"   数据: {Path('data').resolve()}")
+    print(f"   数据审计: {data_audit_ledger}")
     print(f"   报告: {Path('reports').resolve()}")
     print(f"   uvicorn 日志: {log_file}")
     print("   按 Ctrl+C 退出\n")
@@ -108,6 +115,11 @@ def main():
     p_serve.add_argument("--host", default="127.0.0.1", help="绑定地址（默认仅本地）")
     p_serve.add_argument("--port", type=int, default=8000)
     p_serve.add_argument("--open", action="store_true", help="自动打开浏览器")
+    p_serve.add_argument(
+        "--data-audit-ledger",
+        default=None,
+        help="显式选择所用 DEV snapshot 的原始 append-only 审计账本",
+    )
     p_serve.add_argument(
         "--log-level", default="warning", choices=["critical", "error", "warning", "info", "debug"]
     )

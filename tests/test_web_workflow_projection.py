@@ -6,6 +6,7 @@ import json
 
 from fastapi.testclient import TestClient
 
+from src.evaluation.evidence import seal_evidence_bundle
 from src.experiments import ExperimentRegistry
 from src.research_protocol.paths import default_protocol_path
 from src.web.app import create_app
@@ -44,6 +45,10 @@ def test_workflow_endpoint_exposes_demo_only_without_promoting_current_campaign(
     assert payload["capabilities"]["writable_panels"] == [
         "generate",
         "backtest",
+        "optimize",
+        "anti-overfit",
+        "universe",
+        "reports",
         "workbench",
     ]
     assert payload["campaign"]["sealed"] is False
@@ -170,7 +175,11 @@ def test_snapshot_projection_never_silently_drops_oversized_manifest(tmp_path, m
     (oversized / "manifest.json").write_text(json.dumps(oversized_payload), encoding="utf-8")
     monkeypatch.setattr(workflow, "_MAX_JSON_BYTES", 300)
 
-    projection = workflow._snapshot_projection(root)
+    projection = workflow._snapshot_projection(
+        root,
+        runtime_snapshot_ids=frozenset({"oversized"}),
+        ledger_name="selected.sqlite3",
+    )
 
     assert projection["count"] == projection["discovered_count"] == 2
     assert projection["projected_count"] == 1
@@ -178,7 +187,54 @@ def test_snapshot_projection_never_silently_drops_oversized_manifest(tmp_path, m
     assert len(projection["items"]) == 2
     blocked = next(item for item in projection["items"] if item["directory_id"] == "oversized")
     assert blocked["projection_status"] == "BLOCKED_OVERSIZED"
-    assert blocked["snapshot_id"] == ""
+    assert blocked["snapshot_id"] == "oversized"
+    assert blocked["runtime_compatible"] is True
+    assert blocked["selectable"] is True
+    assert projection["runtime_compatible_count"] == 1
+    assert projection["runtime_ledger"] == "selected.sqlite3"
+
+
+def test_m7_projection_accepts_only_verified_new_bundle(tmp_path) -> None:
+    root = tmp_path / "m7"
+    run = root / "run-1"
+    run.mkdir(parents=True)
+    result = {
+        "credibility": "EXPERIMENTAL",
+        "run_id": "authorization-1",
+        "replay_hash": "a" * 64,
+        "data_session": {"snapshot_id": "sealed-dev"},
+        "m7_gate": {
+            "status": "BLOCKED",
+            "research_ready": False,
+            "candidate_id": "b" * 64,
+            "report_hash": "c" * 64,
+            "blockers": ["locked_oos_not_evaluated"],
+        },
+    }
+    result_path = run / "m7_result.json"
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+    evidence = seal_evidence_bundle(
+        run,
+        run_id="authorization-1",
+        credibility="EXPERIMENTAL",
+        run_config={"operation": "m7"},
+        data_snapshot={"snapshot_id": "sealed-dev"},
+        strategy={"candidate_id": "b" * 64},
+        environment={"python": "test"},
+        metrics={},
+        blockers=("locked_oos_not_evaluated",),
+    )
+
+    projection = workflow._m7_projection(root)
+
+    assert projection["available"] is True
+    assert projection["integrity"] == "VERIFIED"
+    assert projection["evidence_manifest_hash"] == evidence.manifest_hash
+
+    result_path.write_text("{}", encoding="utf-8")
+    rejected = workflow._m7_projection(root)
+    assert rejected["available"] is False
+    assert rejected["invalid_evidence_count"] == 1
 
 
 def test_m6_projection_verifies_aggregates_and_redacts_private_payloads(tmp_path) -> None:

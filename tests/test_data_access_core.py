@@ -231,6 +231,34 @@ def test_audit_records_allow_and_deny_in_one_verifiable_chain(tmp_path: Path):
     ]
 
 
+def test_audit_exposes_only_successfully_published_snapshot_ids(tmp_path: Path) -> None:
+    ledger = AuditLedger(tmp_path / "audit.sqlite3")
+    context = _context()
+    ledger.append(
+        context=context,
+        action="dev.snapshot.publish.commit",
+        decision=AuditDecision.ALLOW,
+        reason="published",
+        details={"snapshot_id": "snapshot-allowed"},
+    )
+    ledger.append(
+        context=context,
+        action="dev.snapshot.publish.commit",
+        decision=AuditDecision.DENY,
+        reason="blocked",
+        details={"snapshot_id": "snapshot-denied"},
+    )
+    ledger.append(
+        context=context,
+        action="dev.read",
+        decision=AuditDecision.ALLOW,
+        reason="read",
+        details={"snapshot_id": "snapshot-read-only"},
+    )
+
+    assert ledger.published_snapshot_ids() == frozenset({"snapshot-allowed"})
+
+
 def test_audit_append_checks_authenticated_tail_without_full_history_rescan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
