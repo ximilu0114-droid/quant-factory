@@ -136,8 +136,10 @@ Web 部署范围已确认为 `local_only`：只允许本机回环客户端，不
   前向观察不再是阶段门禁，也不阻塞 M9 导出。
 - Web 仅本机回环；DEMO 生成/回测/M6/M7 按请求绑定 sealed DEV session。M6 Web
   封存候选曲线与 HTML 对比报告；M7 复验完整家族、成本、股票池哈希和验证日历。
-  两者都只能给出 `EXPERIMENTAL` 开发证据，不会自动冻结。数据写入、冻结/晋级、Locked OOS
-  和导出继续阻断；无注入 session 的 data status 返回 `503`。
+  两者都只能给出 `EXPERIMENTAL` 开发证据，不会自动冻结。Web 已开放计划后原子发布数据、
+  协议封存/修订、人工冻结、五角色签名晋级、路径无关的 Locked 请求/回执交接、导出审批和
+  API Key 只写设置；每项仍按证据失败关闭。Locked 原始数据和审批私钥不进入 Web。无注入
+  session 的 data status 返回 `503`。
 - M0 工程门禁已通过：尚无封存的正式研究批次；批次未填分区、数值、基准、
   股票池且尚未部署外部 evaluator/credential，因此当前没有 `RESEARCH` 授权，
   但这不是平台工程阶段未完成。

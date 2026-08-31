@@ -473,6 +473,176 @@ class FrozenOptimizationCandidate:
         }
 
 
+def optimization_result_from_dict(payload: Mapping[str, object]) -> OptimizationResult:
+    """Rebuild and authenticate one canonical M6 result mapping."""
+    required = {
+        "schema_version",
+        "family_id",
+        "status",
+        "recommended_candidate_id",
+        "ranked_candidate_ids",
+        "outcomes",
+        "stopped_reason",
+        "result_hash",
+        "data_snapshot",
+        "run_contract",
+    }
+    optional = {"frozen", "promotion_allowed"}
+    if (
+        not isinstance(payload, Mapping)
+        or not required <= set(payload)
+        or set(payload) - required > optional
+    ):
+        raise OptimizationContractError("optimization result 字段集非法")
+    if payload.get("schema_version") != "quantfactory.bounded-optimization-result.v1":
+        raise OptimizationContractError("optimization result schema_version 非法")
+    if (
+        payload.get("frozen", False) is not False
+        or payload.get("promotion_allowed", False) is not False
+    ):
+        raise OptimizationContractError("M6 result 不得自称 frozen/promotion_allowed")
+    try:
+        status = OptimizationRunStatus(payload["status"])
+    except (TypeError, ValueError) as exc:
+        raise OptimizationContractError("optimization result status 非法") from exc
+    ranked_raw = payload["ranked_candidate_ids"]
+    if not isinstance(ranked_raw, list) or any(not is_sha256(item) for item in ranked_raw):
+        raise OptimizationContractError("ranked_candidate_ids 必须是 SHA-256 列表")
+    ranked = tuple(ranked_raw)
+    if len(ranked) != len(set(ranked)):
+        raise OptimizationContractError("ranked_candidate_ids 不得重复")
+    recommended = payload["recommended_candidate_id"]
+    if recommended is not None and not is_sha256(recommended):
+        raise OptimizationContractError("recommended_candidate_id 必须是 SHA-256 或 null")
+    if status is OptimizationRunStatus.CANDIDATE_RECOMMENDED:
+        if not ranked or recommended != ranked[0]:
+            raise OptimizationContractError("推荐候选必须是排名第一的合格候选")
+    elif recommended is not None or ranked:
+        raise OptimizationContractError("无推荐状态不得携带推荐或排名")
+
+    outcomes_raw = payload["outcomes"]
+    if not isinstance(outcomes_raw, list):
+        raise OptimizationContractError("outcomes 必须是列表")
+    outcomes: list[CandidateOutcome] = []
+    for raw in outcomes_raw:
+        fields = {
+            "candidate_id",
+            "attempt_number",
+            "status",
+            "train_metrics",
+            "validation_metrics",
+            "objective_value",
+            "failed_constraints",
+            "reason_code",
+        }
+        if not isinstance(raw, Mapping) or set(raw) != fields:
+            raise OptimizationContractError("candidate outcome 字段集非法")
+        candidate_id = raw["candidate_id"]
+        attempt = raw["attempt_number"]
+        outcome_status = raw["status"]
+        if not is_sha256(candidate_id):
+            raise OptimizationContractError("outcome candidate_id 必须是 SHA-256")
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+            raise OptimizationContractError("outcome attempt_number 必须是非负整数")
+        if not isinstance(outcome_status, str) or not outcome_status:
+            raise OptimizationContractError("outcome status 不得为空")
+        train = raw["train_metrics"]
+        validation = raw["validation_metrics"]
+        if not isinstance(train, Mapping) or not isinstance(validation, Mapping):
+            raise OptimizationContractError("outcome metrics 必须是对象")
+        objective = raw["objective_value"]
+        if objective is not None:
+            objective = _finite_float(objective, "outcome.objective_value")
+        failed = raw["failed_constraints"]
+        reason = raw["reason_code"]
+        if not isinstance(failed, list) or any(not isinstance(item, str) for item in failed):
+            raise OptimizationContractError("failed_constraints 必须是字符串列表")
+        if reason is not None and (not isinstance(reason, str) or not reason):
+            raise OptimizationContractError("reason_code 必须是非空字符串或 null")
+        outcomes.append(
+            CandidateOutcome(
+                candidate_id=candidate_id,
+                attempt_number=attempt,
+                status=outcome_status,
+                train_metrics=_normalized_metrics(train, "train_metrics"),
+                validation_metrics=_normalized_metrics(validation, "validation_metrics"),
+                objective_value=objective,
+                failed_constraints=tuple(failed),
+                reason_code=reason,
+            )
+        )
+    if len({item.candidate_id for item in outcomes}) != len(outcomes):
+        raise OptimizationContractError("outcomes 不得重复 candidate_id")
+    if not set(ranked) <= {item.candidate_id for item in outcomes}:
+        raise OptimizationContractError("ranked candidate 不在 outcomes")
+
+    contract_raw = payload["run_contract"]
+    if not isinstance(contract_raw, Mapping) or set(contract_raw) != {
+        "train_window",
+        "validation_window",
+        "cost_config",
+        "benchmark",
+        "strategy_family",
+        "seed",
+    }:
+        raise OptimizationContractError("run_contract 字段集非法")
+    train_window = contract_raw["train_window"]
+    validation_window = contract_raw["validation_window"]
+    if not isinstance(train_window, Mapping) or set(train_window) != {"start", "end"}:
+        raise OptimizationContractError("train_window 非法")
+    if not isinstance(validation_window, Mapping) or set(validation_window) != {"start", "end"}:
+        raise OptimizationContractError("validation_window 非法")
+    cost_config = contract_raw["cost_config"]
+    benchmark = contract_raw["benchmark"]
+    strategy_family = contract_raw["strategy_family"]
+    if not all(isinstance(item, Mapping) for item in (cost_config, benchmark, strategy_family)):
+        raise OptimizationContractError("run_contract 固定上下文必须是对象")
+    contract = OptimizationRunContract(
+        train_window=DateWindow(train_window["start"], train_window["end"]),
+        validation_window=DateWindow(validation_window["start"], validation_window["end"]),
+        cost_config=cost_config,
+        benchmark=benchmark,
+        strategy_family=strategy_family,
+        seed=contract_raw["seed"],  # type: ignore[arg-type]
+    )
+    snapshot = payload["data_snapshot"]
+    if not isinstance(snapshot, Mapping):
+        raise OptimizationContractError("data_snapshot 必须是对象")
+    if not isinstance(snapshot.get("snapshot_id"), str) or not is_sha256(
+        snapshot.get("manifest_hash")
+    ):
+        raise OptimizationContractError("data_snapshot 缺少不可变 snapshot 身份")
+    normalized_snapshot = _normalize_json(dict(snapshot), "data_snapshot")
+    if not isinstance(normalized_snapshot, dict):
+        raise OptimizationContractError("data_snapshot 必须规范化为对象")
+    result = OptimizationResult(
+        family_id=payload["family_id"],  # type: ignore[arg-type]
+        status=status,
+        recommended_candidate_id=recommended,
+        ranked_candidate_ids=ranked,
+        outcomes=tuple(outcomes),
+        stopped_reason=_required_text(payload["stopped_reason"], "stopped_reason"),
+        result_hash=payload["result_hash"],  # type: ignore[arg-type]
+        data_snapshot=normalized_snapshot,
+        run_contract=contract,
+    )
+    expected_hash = _hash(
+        _result_payload(
+            family_id=result.family_id,
+            status=result.status,
+            recommended=result.recommended_candidate_id,
+            ranked=result.ranked_candidate_ids,
+            outcomes=result.outcomes,
+            stopped_reason=result.stopped_reason,
+            data_snapshot=normalized_snapshot,
+            contract=result.run_contract,
+        )
+    )
+    if result.result_hash != expected_hash:
+        raise OptimizationContractError("optimization result_hash 与内容不一致")
+    return result
+
+
 Evaluator = Callable[[EvaluationRequest], CandidateEvaluation]
 ControlCallback = Callable[[OptimizationCandidate], HumanControlDecision]
 

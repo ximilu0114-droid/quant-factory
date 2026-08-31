@@ -23,6 +23,7 @@ from .orchestrator import (
     OptimizationRunStatus,
     ParameterRelation,
     freeze_optimization_candidate,
+    optimization_result_from_dict,
     run_bounded_optimization,
 )
 
@@ -46,6 +47,7 @@ __all__ = [
     "build_artifact_candidates",
     "build_parameter_grid_candidates",
     "freeze_optimization_candidate",
+    "optimization_result_from_dict",
     "run_bounded_optimization",
     "run_strategy_family_optimization",
 ]

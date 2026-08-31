@@ -1,4 +1,4 @@
-"""The local Web boundary permits only the confirmed DEMO mutation allowlist."""
+"""The local Web boundary permits only explicitly registered operator workflows."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ from src.web.services import settings as settings_service
         ("post", "/api/data/convert"),
         ("post", "/api/optimize/code-iter"),
         ("post", "/api/anti-overfit/run"),
-        ("put", "/api/settings"),
     ],
 )
 def test_retired_mutation_routes_are_not_registered(
@@ -82,6 +81,14 @@ def test_demo_mutation_allowlist_is_exact() -> None:
     assert _is_allowed_demo_mutation("POST", "/api/optimize/artifact-family") is True
     assert _is_allowed_demo_mutation("POST", "/api/anti-overfit/m7") is True
     assert _is_allowed_demo_mutation("POST", "/api/universe/upload") is True
+    assert _is_allowed_demo_mutation("POST", "/api/data/snapshots/plan") is True
+    assert _is_allowed_demo_mutation("POST", "/api/data/snapshots/publish") is True
+    assert _is_allowed_demo_mutation("PUT", "/api/protocols/campaign_1/draft") is True
+    assert _is_allowed_demo_mutation("POST", "/api/protocols/campaign_1/seal") is True
+    assert _is_allowed_demo_mutation("POST", "/api/governance/freeze") is True
+    assert _is_allowed_demo_mutation("POST", "/api/locked-oos/requests/validate") is True
+    assert _is_allowed_demo_mutation("PUT", "/api/settings") is True
+    assert _is_allowed_demo_mutation("POST", f"/api/exports/{'b' * 64}/approval-request") is True
     assert _is_allowed_demo_mutation("DELETE", "/api/reports/backtest/run") is True
     assert _is_allowed_demo_mutation("POST", f"/api/jobs/{'a' * 64}/cancel") is True
     assert _is_allowed_demo_mutation("PUT", "/api/generate") is False
@@ -158,11 +165,13 @@ def test_forbidden_stock_st_job_path_is_not_registered() -> None:
     assert not hasattr(data_service, "pull_st_status")
 
 
-def test_settings_service_never_returns_or_persists_secret_values(
+def test_settings_service_persists_secrets_write_only_and_never_returns_values(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(settings_service, "_ENV_PATH", tmp_path / "missing.env")
+    env_path = tmp_path / ".env"
+    monkeypatch.setattr(settings_service, "_ENV_PATH", env_path)
+    monkeypatch.setattr(settings_service, "_SETTINGS_PATH", tmp_path / "runtime.json")
     for key in (
         "TUSHARE_TOKEN",
         "OPENAI_API_KEY",
@@ -172,25 +181,34 @@ def test_settings_service_never_returns_or_persists_secret_values(
         "MINIMAX_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("TUSHARE_TOKEN", "must-not-leak")
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
 
     result = asyncio.run(settings_service.get())
 
-    assert result == {
-        "settings": {},
-        "env": {
-            "TUSHARE_TOKEN": True,
-            "OPENAI_API_KEY": False,
-            "ANTHROPIC_API_KEY": False,
-            "DEEPSEEK_API_KEY": False,
-            "QWEN_API_KEY": False,
-            "MINIMAX_API_KEY": False,
-        },
-        "persistence": "BLOCKED",
-    }
-    assert "must-not-leak" not in repr(result)
-    with pytest.raises(DataAccessDenied, match=r"\[BLOCKED\].*设置写入已关闭"):
-        asyncio.run(settings_service.set({"TUSHARE_TOKEN": "must-not-persist"}))
+    assert result["settings"] == {}
+    assert result["persistence"] == "LOCAL_WRITE_ONLY_SECRETS"
+    assert result["secrets_editable"] is True
+    assert result["secret_values_returned"] is False
+    assert result["env"]["TUSHARE_TOKEN"] is False
+
+    saved = asyncio.run(
+        settings_service.set(
+            {"secret_updates": {"TUSHARE_TOKEN": "must-not-leak-${HOME}"}},
+            fields_set={"secret_updates"},
+        )
+    )
+    assert saved["env"]["TUSHARE_TOKEN"] is True
+    assert "must-not-leak" not in repr(saved)
+    assert "must-not-leak-${HOME}" in env_path.read_text(encoding="utf-8")
+    assert env_path.stat().st_mode & 0o777 == 0o600
+
+    with pytest.raises(DataAccessDenied, match=r"\[BLOCKED\].*provider key"):
+        asyncio.run(
+            settings_service.set(
+                {"secret_updates": {"UNREGISTERED_KEY": "value"}},
+                fields_set={"secret_updates"},
+            )
+        )
 
 
 def test_settings_reclassifies_minimax_openai_compat_configuration(
@@ -208,6 +226,33 @@ def test_settings_reclassifies_minimax_openai_compat_configuration(
     assert result["env"]["OPENAI_API_KEY"] is False
     assert result["env"]["MINIMAX_API_KEY"] is True
     assert "legacy-minimax-secret" not in repr(result)
+
+
+def test_settings_route_never_echoes_write_only_secret(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings_service, "_ENV_PATH", tmp_path / ".env")
+    monkeypatch.setattr(settings_service, "_SETTINGS_PATH", tmp_path / "runtime.json")
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+    secret = "route-secret-must-not-return"
+    with TestClient(create_app()) as client:
+        response = client.put(
+            "/api/settings",
+            json={"secret_updates": {"MINIMAX_API_KEY": secret}},
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        rejected = client.put(
+            "/api/settings",
+            json={"secret_updates": {"MINIMAX_API_KEY": secret + "\u0000"}},
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["env"]["MINIMAX_API_KEY"] is True
+    assert secret not in response.text
+    assert rejected.status_code == 422
+    assert secret not in rejected.text
 
 
 @pytest.mark.parametrize(

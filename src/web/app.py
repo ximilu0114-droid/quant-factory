@@ -1,7 +1,7 @@
 """QuantFactory Web 后端。
 
-单一 FastAPI 本机应用。只开放经 owner 确认的 DEMO 生成/回测/M6 优化，
-其他会启动计算或修改研究状态的请求均在应用边界阻断。
+单一 FastAPI 本机应用。研究写操作按精确路由开放，所有结果仍由各自
+协议、数据、签名和隔离门禁判定，Web 入口本身不会绕过晋级条件。
 
 前端是单 HTML + Vanilla JS（见 ``src/web/static/``），所有数据通过
 ``/api/*`` 拉取，长任务通过 ``/ws/{job_id}`` 收实时进度。
@@ -49,20 +49,34 @@ from src.web import jobs
 from src.web.routers import register_routers
 
 _SAFE_WEB_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_DEMO_MUTATION_ROUTES = frozenset(
+_LOCAL_MUTATION_ROUTES = frozenset(
     {
         ("POST", "/api/generate"),
         ("POST", "/api/backtest"),
         ("POST", "/api/optimize/artifact-family"),
         ("POST", "/api/anti-overfit/m7"),
         ("POST", "/api/universe/upload"),
+        ("POST", "/api/data/snapshots/plan"),
+        ("POST", "/api/data/snapshots/publish"),
+        ("POST", "/api/protocols/validate"),
+        ("POST", "/api/governance/freeze"),
+        ("POST", "/api/governance/trust-policy"),
+        ("POST", "/api/governance/transitions/request"),
+        ("POST", "/api/governance/transitions/import"),
+        ("POST", "/api/locked-oos/requests/validate"),
+        ("POST", "/api/locked-oos/chains/import"),
+        ("PUT", "/api/settings"),
     }
 )
+_PROTOCOL_MUTATION_PATH_RE = re.compile(
+    r"^/api/protocols/[a-z0-9][a-z0-9_-]{0,63}/(?:draft|seal|revise)$"
+)
+_EXPORT_APPROVAL_PATH_RE = re.compile(r"^/api/exports/[0-9a-f]{64}/approval-request$")
 _JOB_CANCEL_PATH_RE = re.compile(r"^/api/jobs/[0-9a-f]{64}/cancel$")
 _REPORT_TRASH_PATH_RE = re.compile(r"^/api/reports/.+$")
 _LOCAL_WEB_ORIGINS = frozenset({"http://127.0.0.1:8000", "http://localhost:8000"})
 _WEB_MUTATION_BLOCKED_REASON = (
-    "Web 只开放本机 DEMO 计算、股票池注册、可恢复报告回收和任务取消；" "其他写操作仍然禁止"
+    "该写操作不在本机 Web 的精确许可清单内；密钥、任意路径和旧式可变数据写入始终禁止"
 )
 _REMOTE_CLIENT_BLOCKED_REASON = "Web 仅允许本机回环访问"
 
@@ -80,9 +94,14 @@ def _is_loopback_client(host: str | None) -> bool:
 
 
 def _is_allowed_demo_mutation(method: str, path: str) -> bool:
-    """Allow only the owner-confirmed interactive DEMO surface."""
+    """Allow only explicitly registered local workflow mutations."""
     normalized_method = str(method).upper()
-    if (normalized_method, path) in _DEMO_MUTATION_ROUTES:
+    if (normalized_method, path) in _LOCAL_MUTATION_ROUTES:
+        return True
+    if normalized_method in {"POST", "PUT"} and _PROTOCOL_MUTATION_PATH_RE.fullmatch(path):
+        expected = "PUT" if path.endswith("/draft") else "POST"
+        return normalized_method == expected
+    if normalized_method == "POST" and _EXPORT_APPROVAL_PATH_RE.fullmatch(path):
         return True
     if normalized_method == "POST":
         return _JOB_CANCEL_PATH_RE.fullmatch(path) is not None
@@ -125,7 +144,7 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def local_demo_gate(request: Request, call_next):
-        """Keep local DEMO compute narrow while all research mutations fail closed."""
+        """Keep every mutation loopback-only and confined to an exact route."""
         client_host = request.client.host if request.client else None
         if not _is_loopback_client(client_host):
             return JSONResponse(
@@ -144,9 +163,9 @@ def create_app() -> FastAPI:
                 return JSONResponse(
                     status_code=403,
                     content={
-                        "detail": "[BLOCKED] DEMO 写操作只接受本机 Web UI 来源",
+                        "detail": "[BLOCKED] Web 写操作只接受本机 UI 来源",
                         "credibility": "BLOCKED",
-                        "blocked_reasons": ["DEMO 写操作只接受本机 Web UI 来源"],
+                        "blocked_reasons": ["Web 写操作只接受本机 UI 来源"],
                     },
                 )
             return await call_next(request)

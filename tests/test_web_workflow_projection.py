@@ -24,7 +24,7 @@ def test_default_protocol_projection_is_truthfully_blocked() -> None:
     assert len(projection["provenance_hash"]) == 64
 
 
-def test_workflow_endpoint_exposes_demo_only_without_promoting_current_campaign(
+def test_workflow_endpoint_exposes_operator_tools_without_promoting_current_campaign(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
@@ -41,15 +41,20 @@ def test_workflow_endpoint_exposes_demo_only_without_promoting_current_campaign(
     assert payload["capabilities"]["mode"] == "DEMO_INTERACTIVE"
     assert payload["capabilities"]["mutations_enabled"] is True
     assert payload["capabilities"]["demo_mutations_enabled"] is True
-    assert payload["capabilities"]["research_mutations_enabled"] is False
+    assert payload["capabilities"]["research_mutations_enabled"] is True
     assert payload["capabilities"]["writable_panels"] == [
+        "protocol",
+        "data",
         "generate",
         "backtest",
         "optimize",
         "anti-overfit",
+        "governance",
+        "locked-oos",
         "universe",
         "reports",
         "workbench",
+        "settings",
     ]
     assert payload["campaign"]["sealed"] is False
     assert payload["campaign"]["research_ready"] is False
@@ -98,7 +103,9 @@ def test_production_shell_wires_workflow_projection_without_demo_campaign_copy()
     assert "RENDERERS.workflow = async function" in script
     assert 'api.get("/api/workflow")' in script
     assert "workflow.sources.data_access" in script
-    assert 'id="locked-m7-state"' in script
+    assert 'id="locked-request"' in script
+    assert 'api.post("/api/locked-oos/requests/validate"' in script
+    assert "RENDERERS.governance = async function" in script
     assert "EXPECTED-BLOCKED" in script
     assert "Idempotency-Key" in script
     assert 'location.hash || "#workflow"' in script

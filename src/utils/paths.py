@@ -25,8 +25,12 @@ FORWARD_LEDGER_PATH: Path = FORWARD_DIR / "observations.sqlite3"
 WEB_STATE_DIR: Path = DATA_DIR / "web"
 WEB_JOB_REGISTRY_PATH: Path = WEB_STATE_DIR / "jobs.sqlite3"
 WEB_REPORT_TRASH_DIR: Path = WEB_STATE_DIR / "report-trash"
+WEB_RUNTIME_SETTINGS_PATH: Path = WEB_STATE_DIR / "runtime-settings.json"
 PRODUCTIZATION_DIR: Path = DATA_DIR / "productization"
 CANDIDATE_LIFECYCLE_PATH: Path = PRODUCTIZATION_DIR / "candidate-lifecycle.sqlite3"
+LIFECYCLE_TRUST_POLICY_PATH: Path = PRODUCTIZATION_DIR / "lifecycle-trust-policy.json"
+FROZEN_CANDIDATES_DIR: Path = PRODUCTIZATION_DIR / "frozen-candidates"
+LOCKED_RECEIPTS_DIR: Path = PRODUCTIZATION_DIR / "locked-receipts"
 EXPORT_CANDIDATES_DIR: Path = PRODUCTIZATION_DIR / "export-candidates"
 CLEAN_REPLAYS_DIR: Path = PRODUCTIZATION_DIR / "clean-replays"
 
@@ -57,6 +61,8 @@ def ensure_dirs() -> None:
         WEB_STATE_DIR,
         WEB_REPORT_TRASH_DIR,
         PRODUCTIZATION_DIR,
+        FROZEN_CANDIDATES_DIR,
+        LOCKED_RECEIPTS_DIR,
         EXPORT_CANDIDATES_DIR,
         CLEAN_REPLAYS_DIR,
         REPORTS_DIR,

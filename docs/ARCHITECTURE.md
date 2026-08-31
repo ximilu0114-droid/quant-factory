@@ -36,7 +36,7 @@ Web 仅是本机单用户薄工作台，已确认只允许回环客户端，不�
 | Qlib | 已实现并已跟踪 | 用于本地 bin 数据存储和读取，不是当前原生执行回测引擎。 |
 | P5 反过拟合 | 旧原型，非晋级路径 | 旧 P5 综合分/CPCV 输出永久为 `EXPERIMENTAL`，不可用于策略晋级。 |
 | P4/M6 参数/代码优化 | M6 工程门禁通过 | 参数网格与不可变 `StrategyArtifact` 候选统一进入有预算、硬约束、可暂停/拒绝/显式冻结的 orchestrator；排名可复现，但没有封存批次证据时不得晋级。 |
-| 本地 Web | DEMO 交互白名单 + 持久作业 | FastAPI/静态界面仅允许回环客户端。`generate`/`backtest`/有界 M6/规范 M7 必须提交严格 schema，绑定不可变 DEV snapshot、日期、股票池成员哈希、资金和成本。M6 产生曲线/HTML 证据；M7 只重放完整验证期家族并封存结果。股票池可创建式上传，报告可恢复回收。数据写入、冻结/晋级、Locked OOS 和导出仍统一阻断。 |
+| 本地 Web | 精确写入白名单 + 持久作业 | FastAPI/静态界面仅允许回环客户端。数据采用计划后原子发布；协议版本不可变；`generate`/`backtest`/M6/M7 绑定严格场景；冻结、晋级和导出使用角色分离签名。浏览器只在本地读取审批私钥，服务端只存公钥/签名。Locked 原始数据不进入 Web，页面只生成/验签请求并导入 evaluator 回执。 |
 | M8 前向观察 | 可选诊断能力 | Runner 可生成下一交易日订单 proof，并在次日重放后写入不可变审计链；该能力不参与晋级或导出门禁，是否运行由 owner 决定。 |
 | M0 运行/隔离门禁 | 工程门禁通过 | 真实回测、生成、优化、P5 与 Web 计算路径均强制 `DevDataSession`；`permit` 绑定 context/window/root/resource/inode，子窗口仅可缩小。未经封存批次/独立评估器授权的 `RESEARCH` 在任何行情/LLM I/O 前 `BLOCKED`。 |
 | 审计与 vault 管理 | 工程边界已实现 | append-only hash-chain SQLite 审计及 locked vault 的 reserve/seal/status 管理已实现，且刻意不向开发进程提供 locked read API。独立 `locked_evaluator` 包已实现 owner 签名请求、封存 reservation 绑定、原子一次性消费、全文件复验、冻结 `StrategyArtifact`/显式判定策略到既有 Runner 的固定入口和 evaluator 签名回执；真实批次仍需把该固定入口与密钥部署到独立主机。 |
@@ -94,7 +94,7 @@ src/
 ├── forward_validation/       # 可选决策冻结、次日 M2 回放与 review 诊断
 ├── productization/           # M9 签名生命周期、撤销、clean replay 与不可变导出候选
 ├── research_protocol/
-└── web/                       # 本机 DEMO UI + 只读研究监督 + 持久幂等作业
+└── web/                       # 本机 operator UI + 精确写白名单 + 持久幂等作业
 ```
 
 已跟踪 CLI 包含 `data`、`backtest`、`generate`、`optimize` 和 `anti_overfit`。目录和文件名

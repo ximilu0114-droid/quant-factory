@@ -36,10 +36,10 @@ const colorClass = (v) => sign(v);
 // 导航
 // ============================================================
 
-const PANELS = ["workflow", "protocol", "dashboard", "workbench", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "locked-oos", "reports", "settings"];
+const PANELS = ["workflow", "protocol", "dashboard", "workbench", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "governance", "locked-oos", "reports", "settings"];
 const PANEL_TITLES = {
   workflow: "研究工作流",
-  protocol: "研究协议（只读证据）",
+  protocol: "研究协议",
   dashboard: "历史总览",
   workbench: "监督工作台",
   data: "数据",
@@ -49,12 +49,13 @@ const PANEL_TITLES = {
   backtest: "日频回测",
   optimize: "M6 优化",
   "anti-overfit": "反过拟合",
-  "locked-oos": "Locked OOS（准入状态）",
+  governance: "候选晋级与导出",
+  "locked-oos": "Locked OOS",
   reports: "回测结果与证据",
-  settings: "运行环境（只读）",
+  settings: "运行环境",
 };
 
-const TOOL_PANELS = new Set(["protocol", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "locked-oos"]);
+const TOOL_PANELS = new Set(["protocol", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "governance", "locked-oos"]);
 const MUTATION_CONTROLS = ["universe-upload-btn", "gen-btn", "bt-btn", "opt-run-btn", "m7-run-btn"];
 
 let currentPanel = "workflow";
@@ -412,6 +413,9 @@ function resolveRefsForJob(state) {
 
 // panel+name → { logEl: "#id", progressBarEl: "#id", ... }
 const JOB_REF_SELECTORS = {
+  data: {
+    "data.publish_snapshot": { logEl: "#data-publish-log", progressBarEl: "#data-publish-bar" },
+  },
   backtest: {
     backtest: { logEl: "#bt-log", metricEl: "#bt-metrics" },
   },
@@ -460,15 +464,15 @@ async function applyReadOnlyBoundary(root, panelName) {
   controls.push(...root.querySelectorAll("[data-mutation]"));
 
   const panelReasons = {
-    data: "数据拉取、转换和 snapshot 发布是受审计的 CLI 流程；Web 只投影已发布快照。",
-    generate: "生成必须绑定封存协议、显式 DEV data session 与后端；当前 Web 不具备这些授权。",
-    backtest: "正式回测必须绑定封存协议、数据会话、成本与区间；当前仅开放历史证据查看。",
-    optimize: "Web 只允许有界 M6 运行内推荐；人工冻结、晋级和 Locked OOS 仍保持关闭。",
-    "anti-overfit": "M7 只接受经证据封存的 M6 家族；人工冻结、晋级和 Locked OOS 仍保持关闭。",
-    settings: "运行设置会改变研究行为；Web 只展示已加载环境，不持久化密钥或修改配置。",
+    data: "当前后端没有授权数据快照操作；请刷新页面并确认运行的是当前版本。",
+    generate: "当前后端没有授权策略生成；请刷新页面并确认运行的是当前版本。",
+    backtest: "当前后端没有授权日频回测；请刷新页面并确认运行的是当前版本。",
+    optimize: "当前后端没有授权 M6 操作；请刷新页面并确认运行的是当前版本。",
+    "anti-overfit": "当前后端没有授权 M7 操作；请刷新页面并确认运行的是当前版本。",
+    settings: "当前后端没有授权安全设置更新；请刷新页面并确认运行的是当前版本。",
   };
   const reason = panelReasons[panelName] || workflowState?.capabilities?.blocked_reason
-    || "M0 阶段 Web 仅允许只读访问；禁止启动任务或修改状态。";
+    || "当前后端没有授权此操作；请刷新页面并确认运行的是当前版本。";
 
   for (const control of controls) {
     control.disabled = true;
@@ -852,80 +856,620 @@ RENDERERS.workflow = async function () {
   }
 };
 
+let protocolEditorState = { name: "", revision: null, versions: [] };
+
+function protocolPayloadFromEditor() {
+  let payload;
+  try { payload = JSON.parse($("#protocol-editor").value); }
+  catch (error) { throw new Error(`协议 JSON 无法解析：${error.message}`); }
+  const name = $("#protocol-name").value.trim();
+  if (!name) throw new Error("请填写协议名称");
+  payload.name = name;
+  if (protocolEditorState.revision === null) {
+    Object.assign(payload, {
+      version: "0.0.0", content_hash: "", parent_content_hash: "", created_at: "", author: "",
+    });
+  }
+  return { name, protocol: payload, expected_revision: protocolEditorState.revision };
+}
+
+function renderProtocolIssues(result) {
+  const box = $("#protocol-validation");
+  if (!box) return;
+  const structural = result.structural_issues || [];
+  const sealIssues = result.seal_issues || [];
+  box.innerHTML = "";
+  box.append(el("div", { className: "flex flex-gap mb-2" },
+    tag(structural.length ? `结构问题 ${structural.length}` : "结构通过", structural.length ? "err" : "ok"),
+    tag(sealIssues.length ? `待确认 ${sealIssues.length}` : "可封存", sealIssues.length ? "warn" : "ok"),
+  ));
+  const items = sealIssues.length ? sealIssues : structural;
+  if (!items.length) box.append(el("p", { className: "muted", textContent: "字段完整，可填写确认人后封存。" }));
+  for (const issue of items.slice(0, 80)) {
+    box.append(el("div", { className: "decision-row" },
+      el("code", { textContent: issue.path }), el("span", { textContent: issue.message }),
+    ));
+  }
+}
+
+function renderProtocolVersions(versions) {
+  protocolEditorState.versions = versions || [];
+  const box = $("#protocol-versions");
+  const select = $("#protocol-revision-base");
+  box.innerHTML = "";
+  select.innerHTML = "";
+  for (const item of protocolEditorState.versions) {
+    box.append(el("div", { className: "flex-between mb-1" },
+      el("span", { className: "mono", textContent: `v${item.version} · ${item.content_hash.slice(0, 12)}` }),
+      tag(item.author || "unknown", "mut"),
+    ));
+    select.append(el("option", { value: item.content_hash, textContent: `v${item.version} · ${item.content_hash.slice(0, 12)}` }));
+  }
+  if (!protocolEditorState.versions.length) {
+    box.append(el("p", { className: "muted", textContent: "尚无封存版本" }));
+    select.append(el("option", { value: "", textContent: "尚无封存版本" }));
+  } else select.value = protocolEditorState.versions.at(-1).content_hash;
+}
+
+async function loadProtocolDraft(name) {
+  const data = await api.get(`/api/protocols/${encodeURIComponent(name)}/draft`);
+  protocolEditorState = { name, revision: data.draft_revision, versions: data.versions || [] };
+  $("#protocol-name").value = name;
+  $("#protocol-editor").value = JSON.stringify(data.protocol, null, 2);
+  $("#protocol-revision-label").textContent = `草案版本指纹 ${data.draft_revision.slice(0, 12)}`;
+  renderProtocolIssues(data);
+  renderProtocolVersions(data.versions || []);
+}
+
 RENDERERS.protocol = async function () {
   const root = $("#panel-protocol");
-  root.innerHTML = `<div class="workflow-loading"><span></span>正在校验研究协议…</div>`;
+  root.innerHTML = `<div class="workflow-loading"><span></span>正在读取研究协议…</div>`;
   try {
-    const data = await ensureWorkflow();
-    const protocol = data.sources.protocol;
+    const inventory = await api.get("/api/protocols");
     root.innerHTML = `
       <div class="detail-page-heading">
-        <div><p class="section-kicker">RESEARCH PROTOCOL</p><h1 class="page-title">研究协议</h1><p class="page-sub">当前 Web 仅核验与展示；协议封存必须走受控 owner 流程。</p></div>
-        <button class="btn btn-quiet" id="protocol-back" type="button"><i class="ph ph-arrow-left"></i>返回工作流</button>
+        <div><p class="section-kicker">RESEARCH PROTOCOL</p><h1 class="page-title">研究协议</h1><p class="page-sub">编辑草案、查看所有未决项；封存后内容不可覆盖，只能产生带父哈希的新版本。</p></div>
+        <button class="btn btn-quiet" id="protocol-new" type="button"><i class="ph ph-plus"></i>另存新草案</button>
       </div>
-      <div class="detail-layout">
-        <section class="detail-section"><div class="section-title-row"><h2>协议身份</h2><span id="protocol-state"></span></div><div id="protocol-facts"></div></section>
-        <section class="detail-section"><div class="section-title-row"><h2>待 owner 确认</h2><span class="mono">${protocol.tbd_count} ITEMS</span></div><div id="protocol-tbd" class="decision-list"></div></section>
+      <div class="grid grid-2 mb-3">
+        <section class="card">
+          <div class="card-title">草案编辑器</div>
+          <div class="field-row">
+            <div class="field"><label>已有草案</label><select id="protocol-select"></select></div>
+            <div class="field"><label>协议名称 <span class="required">*</span></label><input id="protocol-name" pattern="[a-z0-9_-]+" /></div>
+          </div>
+          <div class="dim mb-2 mono" id="protocol-revision-label">—</div>
+          <div class="field"><label>协议 JSON</label><textarea id="protocol-editor" spellcheck="false" style="min-height: 640px; font-family: var(--font-mono); font-size: 11px;"></textarea></div>
+          <div class="flex flex-gap mt-2">
+            <button class="btn" id="protocol-validate" type="button"><i class="ph ph-check-circle"></i>校验</button>
+            <button class="btn btn-primary" id="protocol-save" type="button" data-mutation><i class="ph ph-floppy-disk"></i>保存草案</button>
+          </div>
+        </section>
+        <div>
+          <section class="card mb-3"><div class="card-title">校验结果</div><div id="protocol-validation"></div></section>
+          <section class="card mb-3">
+            <div class="card-title">封存首版</div>
+            <p class="muted mb-2">只有所有 TBD-USER 和结构问题清零后才会成功。确认人是审计身份，不是密码学签名。</p>
+            <div class="field"><label>确认人 <span class="required">*</span></label><input id="protocol-author" placeholder="例如 owner / ximilu" /></div>
+            <button class="btn btn-primary mt-2" id="protocol-seal" type="button" data-mutation><i class="ph ph-seal-check"></i>封存不可变首版</button>
+          </section>
+          <section class="card">
+            <div class="card-title">不可变版本链与修订</div>
+            <div id="protocol-versions" class="mb-2"></div>
+            <div class="field"><label>修订基线</label><select id="protocol-revision-base"></select></div>
+            <div class="field-row">
+              <div class="field"><label>确认人</label><input id="protocol-revise-author" /></div>
+              <div class="field"><label>版本递增</label><select id="protocol-bump"><option value="patch">patch</option><option value="minor">minor</option><option value="major">major</option></select></div>
+            </div>
+            <div class="field"><label>只填写变更字段的 JSON patch</label><textarea id="protocol-patch" spellcheck="false" placeholder='{"gross_exposure_cap": 0.9}' style="min-height: 150px; font-family: var(--font-mono);"></textarea></div>
+            <button class="btn mt-2" id="protocol-revise" type="button" data-mutation>创建封存修订版</button>
+          </section>
+          <div id="protocol-action-result" class="mt-2"></div>
+        </div>
       </div>
     `;
-    $("#protocol-state").append(tag(protocol.research_ready ? "RESEARCH" : "BLOCKED", protocol.research_ready ? "ok" : "err"));
-    $("#protocol-facts").append(detailGrid([
-      ["名称", protocol.name], ["版本", protocol.version, true], ["可信度", protocol.credibility],
-      ["封存", protocol.sealed ? "是" : "否"], ["结构校验", protocol.structurally_valid ? "通过" : "失败"],
-      ["作者", protocol.author], ["provenance hash", protocol.provenance_hash, true], ["修改时间", fmtDateTime(protocol.modified_at)],
-    ]));
-    const list = $("#protocol-tbd");
-    if (!protocol.tbd_fields.length) list.append(el("p", { className: "empty-state" }, "没有待确认字段"));
-    protocol.tbd_fields.forEach((field, index) => list.append(
-      el("div", { className: "decision-row" },
-        el("span", { className: "decision-index mono", textContent: String(index + 1).padStart(2, "0") }),
-        el("code", { textContent: field }),
-        tag("TBD-USER", "warn"),
-      ),
-    ));
-    $("#protocol-back").onclick = () => navigatePanel("workflow");
+    const select = $("#protocol-select");
+    for (const item of inventory.drafts || []) {
+      select.append(el("option", { value: item.name, textContent: `${item.name} · ${item.seal_issues.length} 待确认` }));
+    }
+    const initialName = (inventory.drafts || []).find(item => item.name === "default")?.name
+      || inventory.drafts?.[0]?.name;
+    if (!initialName) throw new Error("没有协议模板");
+    select.value = initialName;
+    await loadProtocolDraft(initialName);
+    select.onchange = () => loadProtocolDraft(select.value).catch(error => {
+      $("#protocol-action-result").innerHTML = `<div class="alert error">${esc(error.message)}</div>`;
+    });
+    $("#protocol-new").onclick = () => {
+      let payload = {};
+      try { payload = JSON.parse($("#protocol-editor").value); } catch (error) {}
+      Object.assign(payload, { name: "", version: "0.0.0", content_hash: "", parent_content_hash: "", created_at: "", author: "" });
+      protocolEditorState = { name: "", revision: null, versions: [] };
+      $("#protocol-name").value = "";
+      $("#protocol-editor").value = JSON.stringify(payload, null, 2);
+      $("#protocol-revision-label").textContent = "新草案（尚未保存）";
+      renderProtocolVersions([]);
+      $("#protocol-name").focus();
+    };
+    $("#protocol-validate").onclick = async () => {
+      const box = $("#protocol-action-result");
+      try {
+        const result = await api.post("/api/protocols/validate", protocolPayloadFromEditor());
+        renderProtocolIssues(result); box.innerHTML = `<div class="alert info">校验完成，未写入文件。</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#protocol-save").onclick = async () => {
+      const box = $("#protocol-action-result");
+      try {
+        const payload = protocolPayloadFromEditor();
+        const result = await api.put(`/api/protocols/${encodeURIComponent(payload.name)}/draft`, payload);
+        protocolEditorState.revision = result.draft_revision;
+        protocolEditorState.name = payload.name;
+        $("#protocol-editor").value = JSON.stringify(result.protocol, null, 2);
+        $("#protocol-revision-label").textContent = `草案版本指纹 ${result.draft_revision.slice(0, 12)}`;
+        renderProtocolIssues(result); workflowState = null;
+        box.innerHTML = `<div class="alert success">草案已保存；这不会自动封存或启动研究。</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#protocol-seal").onclick = async () => {
+      const box = $("#protocol-action-result");
+      try {
+        const payload = protocolPayloadFromEditor();
+        const author = $("#protocol-author").value.trim();
+        if (!author || !payload.expected_revision) throw new Error("请先保存当前草案并填写确认人");
+        const result = await api.post(`/api/protocols/${encodeURIComponent(payload.name)}/seal`, {
+          name: payload.name, author, expected_revision: payload.expected_revision,
+        });
+        workflowState = null; await loadProtocolDraft(payload.name);
+        box.innerHTML = `<div class="alert success">已封存 v${esc(result.version)} · ${esc(result.content_hash.slice(0, 12))}</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#protocol-revise").onclick = async () => {
+      const box = $("#protocol-action-result");
+      try {
+        const name = $("#protocol-name").value.trim();
+        const author = $("#protocol-revise-author").value.trim();
+        const base = $("#protocol-revision-base").value;
+        if (!name || !author || !base) throw new Error("请选择封存基线并填写确认人");
+        const patch = JSON.parse($("#protocol-patch").value || "{}");
+        const result = await api.post(`/api/protocols/${encodeURIComponent(name)}/revise`, {
+          name, base_content_hash: base, patch, author, bump: $("#protocol-bump").value,
+        });
+        workflowState = null; await loadProtocolDraft(name);
+        box.innerHTML = `<div class="alert success">修订版 v${esc(result.version)} 已封存，原版本保持不变。</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
   } catch (error) {
     root.innerHTML = `<div class="alert error">协议加载失败：${esc(error.message)}</div>`;
   }
 };
 
-RENDERERS["locked-oos"] = async function () {
-  const root = $("#panel-locked-oos");
-  root.innerHTML = `<div class="workflow-loading"><span></span>正在核验 Locked OOS 准入条件…</div>`;
+function base64FromBytes(bytes) {
+  let binary = "";
+  for (const value of new Uint8Array(bytes)) binary += String.fromCharCode(value);
+  return btoa(binary);
+}
+
+function bytesFromBase64(value) {
+  const binary = atob(value);
+  return Uint8Array.from(binary, character => character.charCodeAt(0));
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function downloadJson(filename, payload) {
+  const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob); link.download = filename; link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function generateLifecycleKeyBundle() {
+  if (!globalThis.crypto?.subtle) throw new Error("当前浏览器不支持 WebCrypto");
+  const roles = ["ENGINEERING_REVIEWER", "RESEARCH_OWNER", "INDEPENDENT_EVALUATOR", "FORWARD_REVIEWER", "EXPORT_OWNER"];
+  const publicKeys = [], privateKeys = [];
+  for (const role of roles) {
+    const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+    const keyId = `local-${role.toLowerCase().replaceAll("_", "-")}`;
+    const publicKey = base64FromBytes(await crypto.subtle.exportKey("raw", pair.publicKey));
+    const privateKey = base64FromBytes(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+    publicKeys.push({ key_id: keyId, role, public_key: publicKey });
+    privateKeys.push({ key_id: keyId, role, private_key_pkcs8: privateKey, public_key: publicKey });
+  }
+  return {
+    publicPolicy: { keys: publicKeys },
+    privateBundle: {
+      schema_version: "quantfactory.local-lifecycle-private-keys.v1",
+      warning: "PRIVATE KEYS - KEEP OFFLINE - NEVER COMMIT",
+      keys: privateKeys,
+    },
+  };
+}
+
+async function signLifecycleRequest(request, privateBundle) {
+  if (!request?.required_role) throw new Error("待签请求缺少 required_role");
+  if (privateBundle?.schema_version !== "quantfactory.local-lifecycle-private-keys.v1") throw new Error("私钥包格式不正确");
+  const key = (privateBundle.keys || []).find(item => item.role === request.required_role);
+  if (!key) throw new Error(`私钥包不含角色 ${request.required_role}`);
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8", bytesFromBase64(key.private_key_pkcs8), { name: "Ed25519" }, false, ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    { name: "Ed25519" }, privateKey, new TextEncoder().encode(canonicalJson(request)),
+  );
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalJson(request)));
+  return {
+    schema_version: "quantfactory.signed-lifecycle-transition.v1",
+    request,
+    request_hash: Array.from(new Uint8Array(digest)).map(value => value.toString(16).padStart(2, "0")).join(""),
+    key_id: key.key_id,
+    algorithm: "Ed25519",
+    signature: base64FromBytes(signature),
+  };
+}
+
+function bytesFromHex(value) {
+  if (!/^[0-9a-f]{64}$/.test(value)) throw new Error("request hash 不是 SHA-256");
+  return Uint8Array.from(value.match(/../g), item => Number.parseInt(item, 16));
+}
+
+async function signLockedRequest(request, requestHash, privateBundle) {
+  if (privateBundle?.schema_version !== "quantfactory.local-lifecycle-private-keys.v1") throw new Error("私钥包格式不正确");
+  const key = (privateBundle.keys || []).find(item => item.role === "RESEARCH_OWNER");
+  if (!key) throw new Error("私钥包不含 RESEARCH_OWNER");
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8", bytesFromBase64(key.private_key_pkcs8), { name: "Ed25519" }, false, ["sign"],
+  );
+  const signature = await crypto.subtle.sign({ name: "Ed25519" }, privateKey, bytesFromHex(requestHash));
+  return {
+    signed: {
+      schema_version: "quantfactory.signed-locked-evaluation-request.v1",
+      request,
+      request_hash: requestHash,
+      owner_key_id: key.key_id,
+      algorithm: "Ed25519",
+      signature: base64FromBytes(signature),
+    },
+    ownerKeys: { [key.key_id]: key.public_key },
+  };
+}
+
+async function generateOneTimeCredential() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const credential = base64FromBytes(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(credential));
+  return {
+    credential,
+    credential_hash: Array.from(new Uint8Array(hash)).map(value => value.toString(16).padStart(2, "0")).join(""),
+  };
+}
+
+function governanceLifecycleByCandidate(data, candidateId) {
+  return (data.lifecycle || []).find(item => item.candidate_id === candidateId)
+    || { candidate_id: candidateId, stage: "IDEA", next: [] };
+}
+
+RENDERERS.governance = async function () {
+  const root = $("#panel-governance");
+  root.innerHTML = `<div class="workflow-loading"><span></span>正在验证候选、签名链和导出包…</div>`;
   try {
-    const data = await ensureWorkflow();
-    const m7 = data.sources.m7;
-    const blockers = [
-      ...data.sources.protocol.blockers,
-      ...data.sources.snapshots.blockers,
-      ...m7.blockers,
-      "尚无绑定候选、协议与 snapshot 的签名冻结凭据",
-      "尚无外部 evaluator 部署与一次性凭据链",
-    ];
+    const data = await api.get("/api/governance");
     root.innerHTML = `
-      <div class="detail-page-heading">
-        <div><p class="section-kicker">ISOLATED EVALUATION</p><h1 class="page-title">Locked OOS</h1><p class="page-sub">此界面不会暴露 vault 路径、凭据、原始数据或未签名指标。</p></div>
-        <span class="large-status status-mut">NOT EVALUATED</span>
+      <div class="detail-page-heading"><div><p class="section-kicker">SIGNED PROMOTION</p><h1 class="page-title">候选晋级与导出</h1><p class="page-sub">冻结是人工选择；晋级是独立角色签名。页面能完成流程，但不会把缺失证据自动当作通过。</p></div><button class="btn" id="governance-refresh">刷新证据</button></div>
+      <div class="card mb-3">
+        <div class="card-title">1 · 冻结 M6 候选</div>
+        <div class="field"><label>已验证 M6 候选</label><select id="freeze-candidate"><option value="">请选择</option></select></div>
+        <div id="m6-freeze-blockers" class="mb-2"></div>
+        <div class="field-row"><div class="field"><label>确认人</label><input id="freeze-owner" placeholder="owner identity" /></div><div class="field"><label>审批依据</label><input id="freeze-reference" placeholder="为什么冻结这个候选；原文只做哈希" /></div></div>
+        <button class="btn btn-primary" id="freeze-btn" data-mutation>冻结所选候选</button><div id="freeze-result" class="mt-2"></div>
       </div>
-      <div class="locked-layout">
-        <section class="detail-section locked-summary"><i class="ph ph-lock-key"></i><div><h2>评估入口未开放</h2><p>只有严格 M7 通过、候选人工冻结、独立 evaluator 凭据就绪后，才允许一次性评估。</p></div></section>
-        <section class="detail-section"><div class="section-title-row"><h2>准入核验</h2><span class="mono">${blockers.length} BLOCKERS</span></div><div id="locked-blockers" class="decision-list"></div></section>
-        <section class="detail-section"><div class="section-title-row"><h2>最新 M7 证据</h2><span id="locked-m7-state"></span></div><div id="locked-m7"></div></section>
+      <div class="grid grid-2 mb-3">
+        <section class="card">
+          <div class="card-title">2 · 初始化五角色公钥信任策略</div>
+          <p class="muted mb-2">服务器只保存公钥。可在浏览器本地生成五把独立密钥；私钥包会下载到你的电脑，不会上传。</p>
+          <textarea id="trust-policy-json" spellcheck="false" style="min-height:280px;font-family:var(--font-mono);font-size:11px;"></textarea>
+          <div class="flex flex-gap mt-2"><button class="btn" id="trust-generate">本地生成密钥包</button><button class="btn btn-primary" id="trust-save" data-mutation>封存公钥策略</button></div>
+          <div id="trust-result" class="mt-2"></div>
+        </section>
+        <section class="card">
+          <div class="card-title">当前信任状态</div><div id="trust-status"></div>
+          <div class="card-title mt-3">候选生命周期</div><div id="lifecycle-list"></div>
+        </section>
+      </div>
+      <div class="grid grid-2 mb-3">
+        <section class="card">
+          <div class="card-title">3 · 生成待签晋级请求</div>
+          <div class="field"><label>候选</label><select id="lifecycle-candidate"><option value="">请选择</option></select></div>
+          <div class="field"><label>目标阶段</label><select id="lifecycle-stage"><option value="">先选择候选</option></select></div>
+          <div class="field"><label>证据哈希 JSON（字段名必须精确匹配）</label><textarea id="lifecycle-evidence" spellcheck="false" style="min-height:220px;font-family:var(--font-mono);"></textarea></div>
+          <div class="field-row"><div class="field"><label>审批人</label><input id="lifecycle-actor" /></div><div class="field"><label>唯一 nonce</label><input id="lifecycle-nonce" /></div></div>
+          <div class="field"><label>理由</label><input id="lifecycle-reason" /></div>
+          <button class="btn" id="lifecycle-build" data-mutation>生成规范请求</button>
+        </section>
+        <section class="card">
+          <div class="card-title">4 · 在浏览器签名并导入</div>
+          <div class="field"><label>规范待签请求 JSON</label><textarea id="lifecycle-request" spellcheck="false" style="min-height:260px;font-family:var(--font-mono);font-size:11px;"></textarea></div>
+          <div class="field"><label>选择本机私钥包（不会上传）</label><input id="lifecycle-private-file" type="file" accept="application/json,.json" /></div>
+          <button class="btn btn-primary" id="lifecycle-sign-import" data-mutation>本地签名并导入</button>
+          <details class="mt-2"><summary class="muted">导入外部签名 JSON</summary><textarea id="lifecycle-signed" spellcheck="false" style="min-height:180px;font-family:var(--font-mono);"></textarea><button class="btn mt-1" id="lifecycle-import" data-mutation>验证并导入</button></details>
+          <div id="lifecycle-result" class="mt-2"></div>
+        </section>
+      </div>
+      <div class="card">
+        <div class="card-title">5 · 导出候选与审批</div>
+        <p class="muted mb-2">只有生命周期已到 LOCKED_OOS_PASS、干净重放和执行合同齐备的封存包才会出现在这里。批准仍使用上面的本地签名流程。</p>
+        <div id="export-list"></div>
       </div>
     `;
-    $("#locked-m7-state").append(tag(m7.status, statusKind(m7.status)));
-    const list = $("#locked-blockers");
-    blockers.forEach((blocker, index) => list.append(el("div", { className: "decision-row blocker" },
-      el("span", { className: "decision-index mono", textContent: String(index + 1).padStart(2, "0") }),
-      el("span", { textContent: blocker }), tag("BLOCKED", "err"),
-    )));
-    $("#locked-m7").append(detailGrid([
-      ["可信度", m7.credibility], ["研究就绪", m7.research_ready ? "是" : "否"],
-      ["candidate", m7.candidate_id, true], ["snapshot", m7.snapshot_id, true],
-      ["report hash", m7.report_hash, true], ["更新时间", fmtDateTime(m7.modified_at)],
-    ]));
+    const m6Select = $("#freeze-candidate");
+    const lifecycleSelect = $("#lifecycle-candidate");
+    const candidateIds = new Set();
+    for (const item of data.m6_candidates || []) {
+      for (const ranked of item.ranked_candidates || []) {
+        const candidate = ranked.candidate_id;
+        candidateIds.add(candidate);
+        const frozen = (data.frozen_candidates || []).some(entry => entry.candidate_id === candidate);
+        m6Select.append(el("option", {
+          value: `${item.m6_run_id}|${candidate}`,
+          textContent: `#${ranked.rank} ${candidate.slice(0, 12)} · ${ranked.recommended ? "M6 推荐" : "合格候选"} · ${frozen ? "已冻结" : "待选择"}`,
+          disabled: frozen,
+        }));
+      }
+    }
+    const m6Blockers = $("#m6-freeze-blockers");
+    if (!(data.m6_candidates || []).length) {
+      m6Blockers.append(el("div", { className: "alert warn", textContent: "当前没有可冻结的完整 M6 证据。请在 M6 页面重新运行一次当前版本；旧目录不会被静默补写。" }));
+    }
+    if ((data.invalid_m6 || []).length) {
+      const details = el("details", {}, el("summary", { className: "muted", textContent: `${data.invalid_m6.length} 份旧 M6 证据未通过当前校验` }));
+      for (const blocker of data.invalid_m6) details.append(el("div", { className: "dim mono mt-1", textContent: blocker }));
+      m6Blockers.append(details);
+    }
+    for (const item of data.lifecycle || []) candidateIds.add(item.candidate_id);
+    for (const candidate of candidateIds) lifecycleSelect.append(el("option", { value: candidate, textContent: candidate }));
+    const trust = data.trust_policy || {};
+    $("#trust-policy-json").value = JSON.stringify({ keys: [] }, null, 2);
+    const trustStatus = $("#trust-status");
+    trustStatus.append(tag(trust.configured ? "PUBLIC POLICY SEALED" : "NOT CONFIGURED", trust.configured ? "ok" : "warn"));
+    if (trust.configured) {
+      trustStatus.append(detailGrid([["policy hash", trust.policy_hash, true], ["公钥数", trust.keys.length], ["服务器私钥", "无"]]));
+      for (const item of trust.keys) trustStatus.append(el("div", { className: "dim mono mt-1", textContent: `${item.role} · ${item.key_id} · ${item.public_key_sha256.slice(0, 12)}` }));
+    } else trustStatus.append(el("p", { className: "muted mt-2", textContent: trust.blocker || "尚未初始化" }));
+    const lifecycleList = $("#lifecycle-list");
+    if (!(data.lifecycle || []).length) lifecycleList.append(el("p", { className: "muted", textContent: "尚无候选生命周期事件" }));
+    for (const item of data.lifecycle || []) lifecycleList.append(el("div", { className: "flex-between mb-1" },
+      el("span", { className: "mono", textContent: item.candidate_id.slice(0, 12) }), tag(item.stage, statusKind(item.stage)),
+    ));
+    const updateStage = () => {
+      const candidate = lifecycleSelect.value;
+      const state = governanceLifecycleByCandidate(data, candidate);
+      const stageSelect = $("#lifecycle-stage"); stageSelect.innerHTML = "";
+      for (const item of state.next || []) stageSelect.append(el("option", { value: item.stage, textContent: `${item.stage} · ${item.required_role}` }));
+      if (!(state.next || []).length) stageSelect.append(el("option", { value: "", textContent: "当前没有可进入的下一阶段" }));
+      const next = state.next?.[0];
+      $("#lifecycle-evidence").value = JSON.stringify(Object.fromEntries((next?.required_evidence_keys || []).map(key => [key, ""])), null, 2);
+      $("#lifecycle-nonce").value = `web-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    };
+    lifecycleSelect.onchange = updateStage;
+    $("#lifecycle-stage").onchange = () => {
+      const state = governanceLifecycleByCandidate(data, lifecycleSelect.value);
+      const next = (state.next || []).find(item => item.stage === $("#lifecycle-stage").value);
+      $("#lifecycle-evidence").value = JSON.stringify(Object.fromEntries((next?.required_evidence_keys || []).map(key => [key, ""])), null, 2);
+    };
+    $("#governance-refresh").onclick = () => RENDERERS.governance();
+    $("#freeze-btn").onclick = async () => {
+      const box = $("#freeze-result");
+      try {
+        const [m6_run_id, candidate_id] = m6Select.value.split("|");
+        if (!candidate_id) throw new Error("请选择待冻结候选");
+        const result = await api.post("/api/governance/freeze", {
+          m6_run_id, candidate_id, approved_by: $("#freeze-owner").value.trim(), approval_reference: $("#freeze-reference").value.trim(),
+        });
+        box.innerHTML = `<div class="alert success">候选已冻结 · freeze ${esc(result.freeze_hash.slice(0, 12))}</div>`;
+        setTimeout(() => RENDERERS.governance(), 600);
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#trust-generate").onclick = async () => {
+      const box = $("#trust-result");
+      try {
+        const generated = await generateLifecycleKeyBundle();
+        $("#trust-policy-json").value = JSON.stringify(generated.publicPolicy, null, 2);
+        downloadJson("quantfactory-lifecycle-private-keys.json", generated.privateBundle);
+        box.innerHTML = `<div class="alert warn"><strong>私钥包已下载。</strong>请移到安全位置，绝对不要提交 Git；服务器尚未保存任何内容。</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#trust-save").onclick = async () => {
+      const box = $("#trust-result");
+      try {
+        const payload = JSON.parse($("#trust-policy-json").value);
+        const result = await api.post("/api/governance/trust-policy", payload);
+        box.innerHTML = `<div class="alert success">公钥策略已封存 · ${esc(result.policy_hash.slice(0, 12))}</div>`;
+        setTimeout(() => RENDERERS.governance(), 600);
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#lifecycle-build").onclick = async () => {
+      const box = $("#lifecycle-result");
+      try {
+        const result = await api.post("/api/governance/transitions/request", {
+          candidate_id: lifecycleSelect.value, to_stage: $("#lifecycle-stage").value,
+          evidence_hashes: JSON.parse($("#lifecycle-evidence").value), actor: $("#lifecycle-actor").value.trim(),
+          reason: $("#lifecycle-reason").value.trim(), nonce: $("#lifecycle-nonce").value.trim(),
+        });
+        $("#lifecycle-request").value = JSON.stringify(result.request, null, 2);
+        box.innerHTML = `<div class="alert info">待签请求已生成 · 角色 ${esc(result.required_role)} · ${esc(result.request_hash.slice(0, 12))}</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    const importSigned = async signed => {
+      const result = await api.post("/api/governance/transitions/import", { signed_transition: signed });
+      $("#lifecycle-result").innerHTML = `<div class="alert success">签名验证通过，当前阶段 ${esc(result.state.stage)}</div>`;
+      setTimeout(() => RENDERERS.governance(), 700);
+    };
+    $("#lifecycle-sign-import").onclick = async () => {
+      const box = $("#lifecycle-result");
+      try {
+        const request = JSON.parse($("#lifecycle-request").value);
+        const file = $("#lifecycle-private-file").files?.[0];
+        if (!file) throw new Error("请选择本机私钥包");
+        const signed = await signLifecycleRequest(request, JSON.parse(await file.text()));
+        $("#lifecycle-signed").value = JSON.stringify(signed, null, 2);
+        await importSigned(signed);
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#lifecycle-import").onclick = async () => {
+      const box = $("#lifecycle-result");
+      try { await importSigned(JSON.parse($("#lifecycle-signed").value)); }
+      catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    const exportList = $("#export-list");
+    if (!(data.exports || []).length) exportList.append(el("div", { className: "alert info", textContent: "当前没有满足封装前置条件的 export candidate；这里不是隐藏功能，而是尚无合格输入。" }));
+    for (const item of data.exports || []) {
+      const row = el("div", { className: "card mb-2" },
+        el("div", { className: "flex-between" }, el("span", { className: "mono", textContent: item.package_id }), tag(item.status, item.status === "EXPORT_APPROVED" ? "ok" : "warn")),
+        el("div", { className: "dim mt-1", textContent: `candidate ${item.candidate_id} · ${item.file_count} files` }),
+        el("div", { className: "flex flex-gap mt-2" },
+          el("a", { className: "btn", href: `/api/exports/${item.package_id}/download`, textContent: "下载 ZIP" }),
+          ...(!item.approval ? [el("button", { className: "btn", textContent: "生成导出审批请求", onclick: async () => {
+            try {
+              const actor = prompt("EXPORT_OWNER 审批人标识") || "";
+              const reason = prompt("审批理由") || "";
+              const nonce = `export-${Date.now()}`;
+              const result = await api.post(`/api/exports/${item.package_id}/approval-request`, { actor, reason, nonce });
+              $("#lifecycle-request").value = JSON.stringify(result.request, null, 2);
+              $("#lifecycle-request").scrollIntoView({ behavior: "smooth" });
+            } catch (error) { $("#lifecycle-result").innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+          } })] : []),
+        ),
+      );
+      exportList.append(row);
+    }
+    if (lifecycleSelect.options.length > 1) { lifecycleSelect.selectedIndex = 1; updateStage(); }
   } catch (error) {
-    root.innerHTML = `<div class="alert error">Locked OOS 状态加载失败：${esc(error.message)}</div>`;
+    root.innerHTML = `<div class="alert error">晋级中心加载失败：${esc(error.message)}</div>`;
+  }
+};
+
+RENDERERS["locked-oos"] = async function () {
+  const root = $("#panel-locked-oos");
+  root.innerHTML = `<div class="workflow-loading"><span></span>正在加载隔离评估签名入口…</div>`;
+  try {
+    const governance = await api.get("/api/governance");
+    root.innerHTML = `
+      <div class="detail-page-heading"><div><p class="section-kicker">ISOLATED EVALUATION</p><h1 class="page-title">Locked OOS</h1><p class="page-sub">页面负责发起、签名和接收回执；真正的评估只在隔离 evaluator 上运行，Web 永不读取 Locked 原始数据。</p></div><span class="large-status status-mut">EXTERNAL ONLY</span></div>
+      <div class="alert info mb-3">操作顺序：生成并签名一次性请求 → 下载请求和凭据交给隔离 evaluator → evaluator 运行一次 → 导入回执 → 签署 LOCKED_OOS_PASS 晋级。</div>
+      <div class="card mb-3">
+        <div class="card-title">1 · 创建并签名 Locked 请求</div>
+        <div class="field"><label>RESEARCH_CANDIDATE</label><select id="locked-candidate"><option value="">请选择</option></select></div>
+        <div class="field"><label>未签名请求 JSON（所有身份、窗口和哈希都必须来自已封存 evaluator/vault，不会自动猜）</label><textarea id="locked-unsigned" spellcheck="false" style="min-height:320px;font-family:var(--font-mono);font-size:11px;"></textarea></div>
+        <div class="flex flex-gap mb-2"><button class="btn" id="locked-template">生成空白模板</button><button class="btn" id="locked-credential">本地生成一次性凭据</button></div>
+        <div class="field"><label>选择本机生命周期私钥包（只在浏览器读取）</label><input id="locked-private-file" type="file" accept="application/json,.json" /></div>
+        <button class="btn btn-primary" id="locked-sign" data-mutation>校验、签名并下载请求</button><div id="locked-sign-result" class="mt-2"></div>
+      </div>
+      <div class="grid grid-2">
+        <section class="card">
+          <div class="card-title">2 · 已签名请求</div>
+          <div class="field"><label>Owner 签名的 Locked 请求 JSON</label><textarea id="locked-request" spellcheck="false" style="min-height:260px;font-family:var(--font-mono);font-size:11px;"></textarea></div>
+          <div class="field"><label>Owner 公钥 JSON mapping（key_id → base64 raw key）</label><textarea id="locked-owner-keys" spellcheck="false" placeholder='{"research-owner":"...base64..."}' style="min-height:120px;font-family:var(--font-mono);"></textarea></div>
+          <div class="field"><label>Evaluator 公钥（base64 raw Ed25519）</label><input id="locked-evaluator-key" /></div>
+        </section>
+        <section class="card">
+          <div class="card-title">3 · 导入 evaluator 回执</div>
+          <div class="field"><label>Evaluator 回执 JSON</label><textarea id="locked-receipt" spellcheck="false" style="min-height:300px;font-family:var(--font-mono);font-size:11px;"></textarea></div>
+          <div class="field-row"><div class="field"><label>生命周期审批人</label><input id="locked-actor" /></div><div class="field"><label>唯一 nonce</label><input id="locked-nonce" value="locked-web-${Date.now()}" /></div></div>
+          <div class="field"><label>理由</label><input id="locked-reason" value="independent locked OOS receipt verified" /></div>
+          <button class="btn btn-primary" id="locked-import" data-mutation>验证并保存签名链</button><div id="locked-result" class="mt-2"></div>
+        </section>
+      </div>
+      <div class="card mt-3"><div class="card-title">当前候选准入状态</div><div id="locked-lifecycle"></div></div>
+    `;
+    const candidateSelect = $("#locked-candidate");
+    for (const item of governance.lifecycle || []) {
+      if (item.stage === "RESEARCH_CANDIDATE") candidateSelect.append(el("option", { value: item.candidate_id, textContent: item.candidate_id }));
+    }
+    $("#locked-template").onclick = () => {
+      const candidate = candidateSelect.value;
+      const state = (governance.lifecycle || []).find(item => item.candidate_id === candidate);
+      if (!state) {
+        $("#locked-sign-result").innerHTML = `<div class="alert error">请先选择 RESEARCH_CANDIDATE；若列表为空，请先完成前两次签名晋级。</div>`;
+        return;
+      }
+      const research = state.evidence_hashes?.RESEARCH_CANDIDATE || {};
+      const m6 = (governance.m6_candidates || []).find(item => item.recommended_candidate_id === candidate);
+      $("#locked-unsigned").value = JSON.stringify({
+        schema_version: "quantfactory.locked-evaluation-request.v1",
+        reservation_id: "",
+        candidate_id: candidate,
+        protocol_hash: research.sealed_protocol_hash || "",
+        snapshot_id: m6?.snapshot_id || "",
+        window: { start: "", end: "" },
+        locked_manifest_hash: "",
+        candidate_package_hash: "",
+        decision_policy_hash: "",
+        evaluator_identity_hash: research.external_evaluator_identity_hash || "",
+        evaluator_environment_hash: "",
+        credential_hash: "",
+        issued_at: "",
+        expires_at: "",
+        nonce: `locked-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+      }, null, 2);
+      $("#locked-sign-result").innerHTML = `<div class="alert warn">模板只填入已知候选身份；空白项必须由隔离 evaluator/vault 的真实配置填写。</div>`;
+    };
+    $("#locked-credential").onclick = async () => {
+      const box = $("#locked-sign-result");
+      try {
+        const generated = await generateOneTimeCredential();
+        const request = JSON.parse($("#locked-unsigned").value || "{}");
+        request.credential_hash = generated.credential_hash;
+        $("#locked-unsigned").value = JSON.stringify(request, null, 2);
+        downloadJson(`locked-credential-${Date.now()}.json`, {
+          schema_version: "quantfactory.local-one-time-credential.v1",
+          warning: "SECRET - transfer only to isolated evaluator - never commit",
+          credential: generated.credential,
+          credential_hash: generated.credential_hash,
+        });
+        box.innerHTML = `<div class="alert warn"><strong>一次性凭据已下载。</strong>页面不会保存明文；丢失后不得对同一请求自行重试。</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#locked-sign").onclick = async () => {
+      const box = $("#locked-sign-result");
+      try {
+        const file = $("#locked-private-file").files?.[0];
+        if (!file) throw new Error("请选择本机生命周期私钥包");
+        const checked = await api.post("/api/locked-oos/requests/validate", { request: JSON.parse($("#locked-unsigned").value) });
+        const signed = await signLockedRequest(checked.request, checked.request_hash, JSON.parse(await file.text()));
+        $("#locked-request").value = JSON.stringify(signed.signed, null, 2);
+        $("#locked-owner-keys").value = JSON.stringify(signed.ownerKeys, null, 2);
+        downloadJson(`locked-request-${checked.request_hash.slice(0, 12)}.json`, signed.signed);
+        downloadJson(`locked-owner-public-key-${checked.request_hash.slice(0, 12)}.json`, signed.ownerKeys);
+        box.innerHTML = `<div class="alert success">请求已校验并签名 · ${esc(checked.request_hash)}。接下来把请求、公钥和一次性凭据交给隔离 evaluator。</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    const lifecycle = $("#locked-lifecycle");
+    if (!(governance.lifecycle || []).length) lifecycle.append(el("p", { className: "muted", textContent: "尚无生命周期候选；先在“候选晋级与导出”冻结并晋级。" }));
+    for (const item of governance.lifecycle || []) lifecycle.append(el("div", { className: "flex-between mb-1" },
+      el("span", { className: "mono", textContent: item.candidate_id }), tag(item.stage, statusKind(item.stage)),
+    ));
+    $("#locked-import").onclick = async () => {
+      const box = $("#locked-result");
+      try {
+        const result = await api.post("/api/locked-oos/chains/import", {
+          signed_request: JSON.parse($("#locked-request").value), owner_public_keys: JSON.parse($("#locked-owner-keys").value),
+          receipt: JSON.parse($("#locked-receipt").value), evaluator_public_key: $("#locked-evaluator-key").value.trim(),
+          actor: $("#locked-actor").value.trim(), reason: $("#locked-reason").value.trim(), nonce: $("#locked-nonce").value.trim(),
+        });
+        if (result.lifecycle_request) {
+          box.innerHTML = `<div class="alert success">签名链验证通过 · outcome ${esc(result.outcome_status)} · 已生成待签晋级请求</div><pre class="mono" style="white-space:pre-wrap;max-height:300px;overflow:auto;">${esc(JSON.stringify(result.lifecycle_request, null, 2))}</pre>`;
+          downloadJson(`locked-oos-pass-${result.candidate_id.slice(0, 12)}.json`, result.lifecycle_request);
+        } else box.innerHTML = `<div class="alert warn">签名链已验证并保存。${esc(result.blocker)}</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+  } catch (error) {
+    root.innerHTML = `<div class="alert error">Locked OOS 入口加载失败：${esc(error.message)}</div>`;
   }
 };
 
@@ -1214,32 +1758,149 @@ async function loadWorkbenchJob(jobId) {
 // Panel: Data
 // ============================================================
 
-RENDERERS.data = function () {
+RENDERERS.data = async function () {
   const root = $("#panel-data");
   root.innerHTML = `
     <h1 class="page-title">数据</h1>
-    <p class="page-sub">DEV snapshot、研究认证与本机数据访问边界</p>
+    <p class="page-sub">先预估请求量，再一次性拉取、转换并原子发布不可变 DEV snapshot</p>
 
     <div class="card mb-3 data-projection-card">
-      <div class="card-title">只读数据投影</div>
+      <div class="card-title">已发布数据投影</div>
       <div id="data-access-projection"><p class="muted">正在核验 snapshot manifests 与 DevDataSession…</p></div>
     </div>
 
-    <div class="card">
-      <div class="card-title">数据准备边界</div>
-      <div class="alert info">
-        Tushare 拉取、Qlib 转换和不可变 snapshot 发布会改变研究数据，必须通过带审计账本的命令行流程完成；此页不再显示无法执行的按钮。
+    <div class="card mb-3">
+      <div class="flex-between mb-2"><div class="card-title">新建不可变快照</div><button class="btn btn-quiet" id="data-template-btn" type="button">填入沪深300完整日频模板</button></div>
+      <div class="alert info mb-2">模板按钮只负责显式填表，不会联网。必须先点“预估”，确认请求数和最低耗时后，发布按钮才会开放。</div>
+      <div class="field-row">
+        <div class="field"><label>快照 ID <span class="required">*</span></label><input id="data-snapshot-id" placeholder="例如 csi300-dev-20260101-20261231-v1" /></div>
+        <div class="field"><label>股票池 <span class="required">*</span></label><select id="data-pool"><option value="">请选择已注册股票池</option></select></div>
       </div>
-      <p class="dim mt-2">准备完成后，用 <span class="mono">python -m cli.web serve --data-audit-ledger &lt;ledger.sqlite3&gt;</span> 启动后端。生成、回测和 M6 页面只会允许选择该账本实际发布过的 snapshot。</p>
+      <div class="field"><label>绑定封存研究协议</label><select id="data-protocol"><option value="">不绑定（仅 DEMO 草案来源）</option></select><p class="field-hint">选择后，快照 provenance 会绑定该不可变协议；这本身不等于研究晋级。</p></div>
+      <div class="field-row">
+        <div class="field"><label>开始日期 <span class="required">*</span></label><input id="data-start" type="date" /></div>
+        <div class="field"><label>结束日期 <span class="required">*</span></label><input id="data-end" type="date" /></div>
+      </div>
+      <div class="field"><label>数据表 <span class="required">*</span></label><div id="data-table-options" class="grid grid-3"></div></div>
+      <div class="field"><label>转换为 Qlib 的字段（逗号分隔） <span class="required">*</span></label><input id="data-fields" placeholder="close,volume,amount,adj_factor,up_limit,down_limit" /></div>
+      <div class="field-row">
+        <div class="field"><label>历史成分指数代码</label><input id="data-index-codes" placeholder="使用 index_weight 时填写，如 000300.SH" /></div>
+        <div class="field"><label>基准指数代码</label><input id="data-benchmark-codes" placeholder="使用 index_daily 时填写，如 000300.SH" /></div>
+      </div>
       <div class="flex flex-gap mt-2">
-        <button class="btn" id="data-check-btn">查看数据完整性</button>
-        <a class="btn" href="/docs" target="_blank">打开 API 文档</a>
+        <button class="btn" id="data-plan-btn" type="button" data-mutation><i class="ph ph-calculator"></i>预估并校验</button>
+        <button class="btn btn-primary" id="data-publish-btn" type="button" data-mutation disabled><i class="ph ph-cloud-arrow-down"></i>确认并发布快照</button>
       </div>
+      <div id="data-plan-result" class="mt-2"></div>
+    </div>
+    <div class="card">
+      <div class="flex-between"><div class="card-title">发布任务</div><span class="mono" id="data-publish-status">IDLE</span></div>
+      <div class="progress-track mt-2"><div class="progress-bar" id="data-publish-bar"></div></div>
+      <div class="job-log mt-2" id="data-publish-log"></div>
+      <div id="data-publish-result" class="mt-2"></div>
     </div>
   `;
-
-  $("#data-check-btn").onclick = () => navigatePanel("dashboard");
   renderDataAccessProjection();
+  try {
+    const options = await api.get("/api/data/snapshots/options");
+    const pool = $("#data-pool");
+    for (const item of options.pools || []) {
+      pool.append(el("option", { value: item.name, textContent: `${item.name} · ${item.n_stocks} 只 · ${item.description || ""}` }));
+    }
+    const protocol = $("#data-protocol");
+    for (const item of options.sealed_protocols || []) {
+      protocol.append(el("option", { value: `${item.name}|${item.content_hash}`, textContent: `${item.label} · ${item.content_hash.slice(0, 12)}` }));
+    }
+    const tableBox = $("#data-table-options");
+    for (const name of options.tables || []) {
+      const id = `data-table-${name}`;
+      tableBox.append(el("label", { className: "flex flex-gap", htmlFor: id, style: "align-items:center; padding:6px 0;" },
+        el("input", { id, type: "checkbox", value: name, className: "data-table" }),
+        el("span", { className: "mono", textContent: name }),
+      ));
+    }
+    let plannedRequest = null;
+    const readList = (selector) => selector.value.split(",").map(item => item.trim()).filter(Boolean);
+    const requestPayload = () => {
+      const payload = {
+        snapshot_id: $("#data-snapshot-id").value.trim(),
+        start: $("#data-start").value,
+        end: $("#data-end").value,
+        pool_name: $("#data-pool").value,
+        tables: $$(".data-table:checked").map(item => item.value),
+        fields: readList($("#data-fields")),
+        index_codes: readList($("#data-index-codes")).map(item => item.toUpperCase()),
+        benchmark_codes: readList($("#data-benchmark-codes")).map(item => item.toUpperCase()),
+      };
+      if (protocol.value) {
+        [payload.protocol_name, payload.protocol_content_hash] = protocol.value.split("|");
+      } else {
+        payload.protocol_name = null;
+        payload.protocol_content_hash = null;
+      }
+      if (!payload.snapshot_id || !payload.start || !payload.end || !payload.pool_name) throw new Error("请填写快照 ID、日期和股票池");
+      if (!payload.tables.length || !payload.fields.length) throw new Error("请明确选择数据表和转换字段");
+      return payload;
+    };
+    const invalidatePlan = () => {
+      plannedRequest = null;
+      $("#data-publish-btn").disabled = true;
+      $("#data-plan-result").innerHTML = `<p class="muted">参数已变化，请重新预估。</p>`;
+    };
+    $$("input,select", root).forEach(item => item.addEventListener("change", invalidatePlan));
+    $("#data-template-btn").onclick = () => {
+      const tables = new Set(["stock_basic", "trade_cal", "daily", "adj_factor", "daily_basic", "stk_limit", "suspend_d", "dividend", "index_daily", "index_weight"]);
+      $$(".data-table").forEach(item => { item.checked = tables.has(item.value); });
+      $("#data-fields").value = "open,high,low,close,pre_close,volume,amount,turnover_rate,adj_factor,up_limit,down_limit";
+      $("#data-index-codes").value = "000300.SH";
+      $("#data-benchmark-codes").value = "000300.SH";
+      invalidatePlan();
+    };
+    $("#data-plan-btn").onclick = async () => {
+      const box = $("#data-plan-result");
+      try {
+        const payload = requestPayload();
+        const result = await api.post("/api/data/snapshots/plan", payload);
+        plannedRequest = JSON.stringify(payload);
+        $("#data-publish-btn").disabled = false;
+        const byEndpoint = Object.entries(result.requests_by_endpoint || {}).map(([key, value]) => `${key}: ${value}`).join(" · ");
+        const protocolLabel = result.protocol_binding?.sealed ? `${result.protocol_binding.label || result.protocol_binding.name} · ${result.protocol_binding.content_hash.slice(0, 12)}` : "DEMO 草案来源";
+        box.innerHTML = `<div class="alert success"><strong>计划校验通过</strong><div class="mt-1">${esc(result.pool_size)} 只股票 · ${esc(result.request_count)} 次请求 · 限速最低 ${esc(Math.ceil(result.minimum_rate_limit_seconds))} 秒</div><div class="dim mt-1 mono">协议 ${esc(protocolLabel)} · ${esc(byEndpoint)} · plan ${esc(result.request_plan_hash.slice(0, 12))}</div></div>`;
+      } catch (error) {
+        plannedRequest = null; $("#data-publish-btn").disabled = true;
+        box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`;
+      }
+    };
+    $("#data-publish-btn").onclick = async () => {
+      const box = $("#data-publish-result");
+      try {
+        const payload = requestPayload();
+        if (!plannedRequest || JSON.stringify(payload) !== plannedRequest) throw new Error("参数与上次预估不同，请重新预估");
+        if (!confirm(`确认联网并发布不可变快照 ${payload.snapshot_id}？同名快照不会被覆盖。`)) return;
+        $("#data-publish-status").textContent = "RUNNING";
+        $("#data-publish-bar").classList.add("indeterminate");
+        await runJob({
+          title: `开始发布不可变快照 ${payload.snapshot_id}`,
+          start: () => api.post("/api/data/snapshots/publish", payload),
+          panel: "data", logEl: $("#data-publish-log"), progressBarEl: $("#data-publish-bar"), statusEl: $("#data-publish-status"),
+          onDone: (result, terminal) => {
+            $("#data-publish-bar")?.classList.remove("indeterminate");
+            if (terminal.status !== "done") {
+              box.innerHTML = `<div class="alert error">发布失败：${esc(terminal.error || "请查看日志")}</div>`;
+              return;
+            }
+            workflowState = null;
+            const output = result.stdout || "发布完成";
+            box.innerHTML = `<div class="alert success"><strong>快照发布完成</strong><pre class="mono" style="white-space:pre-wrap; max-height:260px; overflow:auto;">${esc(output)}</pre></div>`;
+            renderDataAccessProjection();
+          },
+        });
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    restoreActiveJobsForPanel("data");
+  } catch (error) {
+    $("#data-plan-result").innerHTML = `<div class="alert error">数据准备入口加载失败：${esc(error.message)}</div>`;
+  }
 };
 
 async function renderDataAccessProjection() {
@@ -1723,8 +2384,12 @@ async function populateBackendSelect() {
     ["deepseek", "DeepSeek", "DEEPSEEK_API_KEY"],
     ["qwen", "Qwen", "QWEN_API_KEY"],
   ];
-  let env = {};
-  try { env = (await api.get("/api/settings"))?.env || {}; } catch (error) { env = {}; }
+  let env = {}, preferred = "";
+  try {
+    const settings = await api.get("/api/settings");
+    env = settings?.env || {};
+    preferred = settings?.settings?.preferred_llm_backend || "";
+  } catch (error) { env = {}; }
   select.innerHTML = "";
   select.append(el("option", { value: "", textContent: "请选择模型" }));
   for (const [value, label, key] of definitions) {
@@ -1735,6 +2400,8 @@ async function populateBackendSelect() {
       disabled: !configured,
     }));
   }
+  const preferredOption = Array.from(select.options).find(option => option.value === preferred && !option.disabled);
+  if (preferredOption) select.value = preferred;
   if (hint) hint.textContent = "Key 只在服务端读取；页面只显示是否已配置，不会返回密钥。";
 }
 
@@ -2920,16 +3587,24 @@ async function renderReportCharts(runId) {
 RENDERERS.settings = async function () {
   const root = $("#panel-settings");
   root.innerHTML = `
-    <h1 class="page-title">运行环境（只读）</h1>
-    <p class="page-sub">查看后端已加载的 API key 状态、路径和运行时配置；密钥请在 <code>.env</code> 中管理并重启后端。</p>
+    <h1 class="page-title">运行环境</h1>
+    <p class="page-sub">API Key 可在本机只写入或清除，值永不回显；偏好设置不会改变回测口径。</p>
     <div class="card mb-3">
-      <div class="card-title">环境变量</div>
-      <p class="muted mb-2">以下环境变量从 .env 或系统读取。API key 仅在内存中标识，不会上传。</p>
+      <div class="card-title">Provider 凭据（只写）</div>
+      <div class="alert info mb-2">输入框永远保持空白。保存后只返回“已配置/未配置”，不会读取或显示原值；清除操作必须单独勾选。</div>
       <div id="env-status"></div>
+      <div id="settings-secret-fields" class="mt-3"></div>
+      <button class="btn btn-primary mt-2" id="settings-secrets-save" type="button" data-mutation><i class="ph ph-key"></i>保存凭据变更</button>
+      <div id="settings-secrets-result" class="mt-2"></div>
     </div>
     <div class="card mb-3">
-      <div class="card-title">运行时设置</div>
-      <div id="runtime-settings"></div>
+      <div class="card-title">可修改的本机偏好</div>
+      <div class="field-row">
+        <div class="field"><label>策略生成首选后端</label><select id="settings-backend"><option value="">每次手动选择</option><option value="mock">Mock</option><option value="minimax">MiniMax</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="deepseek">DeepSeek</option><option value="qwen">Qwen</option></select></div>
+        <div class="field"><label>作业轮询间隔（秒）</label><input id="settings-poll" type="number" min="1" max="30" placeholder="不设置" /></div>
+      </div>
+      <button class="btn btn-primary mt-2" id="settings-save" type="button" data-mutation><i class="ph ph-floppy-disk"></i>保存非密钥偏好</button>
+      <div id="settings-result" class="mt-2"></div>
     </div>
     <div class="card">
       <div class="card-title">路径</div>
@@ -2948,8 +3623,54 @@ RENDERERS.settings = async function () {
         )
       );
     }
-    const setBox = $("#runtime-settings");
-    setBox.innerHTML = `<pre class="mono" style="background: var(--bg-base); padding: 12px; border-radius: 4px;">${JSON.stringify(s.settings, null, 2) || "{}"}</pre>`;
+    const secretFields = $("#settings-secret-fields");
+    for (const key of s.editable_secret_keys || []) {
+      const row = el("div", { className: "field-row", style: "align-items:end;" },
+        el("div", { className: "field" },
+          el("label", { textContent: key }),
+          el("input", { id: `secret-${key}`, type: "password", autocomplete: "new-password", placeholder: "留空表示不修改" }),
+        ),
+        el("label", { className: "flex flex-gap", style: "padding:10px 0;" },
+          el("input", { id: `secret-clear-${key}`, type: "checkbox" }),
+          el("span", { textContent: "清除现有值" }),
+        ),
+      );
+      secretFields.append(row);
+    }
+    $("#settings-secrets-save").onclick = async () => {
+      const box = $("#settings-secrets-result");
+      const updates = {};
+      try {
+        for (const key of s.editable_secret_keys || []) {
+          const value = $(`#secret-${key}`).value;
+          const clear = $(`#secret-clear-${key}`).checked;
+          if (value && clear) throw new Error(`${key} 不能同时填写新值并勾选清除`);
+          if (value) updates[key] = value;
+          else if (clear) updates[key] = null;
+        }
+        if (!Object.keys(updates).length) throw new Error("没有凭据变更需要保存");
+        const result = await api.put("/api/settings", { secret_updates: updates });
+        for (const key of Object.keys(updates)) {
+          $(`#secret-${key}`).value = "";
+          $(`#secret-clear-${key}`).checked = false;
+        }
+        box.innerHTML = `<div class="alert success">凭据状态已更新；接口未返回任何密钥值。${Object.entries(result.env || {}).filter(([, configured]) => configured).map(([key]) => esc(key)).join("、") || "当前无已配置项"}</div>`;
+        setTimeout(() => RENDERERS.settings(), 700);
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
+    $("#settings-backend").value = s.settings?.preferred_llm_backend || "";
+    $("#settings-poll").value = s.settings?.job_poll_interval_seconds || "";
+    $("#settings-save").onclick = async () => {
+      const box = $("#settings-result");
+      const backend = $("#settings-backend").value || null;
+      const rawPoll = $("#settings-poll").value;
+      const poll = rawPoll ? Number(rawPoll) : null;
+      try {
+        if (poll !== null && (!Number.isInteger(poll) || poll < 1 || poll > 30)) throw new Error("轮询间隔必须是 1 到 30 秒的整数");
+        await api.put("/api/settings", { preferred_llm_backend: backend, job_poll_interval_seconds: poll });
+        box.innerHTML = `<div class="alert success">偏好已保存。API key、回测参数和研究阈值均未改动。</div>`;
+      } catch (error) { box.innerHTML = `<div class="alert error">${esc(error.message)}</div>`; }
+    };
   } catch (e) {
     root.innerHTML = `<div class="alert error">加载失败: ${e.message}</div>`;
   }

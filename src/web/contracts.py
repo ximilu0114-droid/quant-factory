@@ -7,17 +7,248 @@ import re
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from src.backtest.core_contract import CORE_EXECUTION_CONTRACT
 
 _SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _POOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _INDEX_CODE_RE = re.compile(r"^[0-9]{6}\.(?:SH|SZ)$")
+_PROTOCOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_SNAPSHOT_TABLES = frozenset(
+    {
+        "stock_basic",
+        "trade_cal",
+        "daily",
+        "adj_factor",
+        "daily_basic",
+        "stk_limit",
+        "suspend_d",
+        "dividend",
+        "index_daily",
+        "index_weight",
+    }
+)
 
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class DataSnapshotRequest(_StrictModel):
+    """One explicit, unified Tushare capture/conversion/publication request."""
+
+    snapshot_id: str
+    start: date
+    end: date
+    pool_name: str
+    tables: list[str] = Field(min_length=1, max_length=len(_SNAPSHOT_TABLES))
+    fields: list[str] = Field(min_length=1, max_length=64)
+    index_codes: list[str] = Field(default_factory=list, max_length=16)
+    benchmark_codes: list[str] = Field(default_factory=list, max_length=16)
+    protocol_name: str | None = None
+    protocol_content_hash: str | None = None
+
+    @model_validator(mode="after")
+    def validate_snapshot_request(self) -> DataSnapshotRequest:
+        if _SNAPSHOT_ID_RE.fullmatch(self.snapshot_id) is None:
+            raise ValueError("snapshot_id 格式非法")
+        if self.start > self.end:
+            raise ValueError("start 不得晚于 end")
+        if _POOL_NAME_RE.fullmatch(self.pool_name) is None:
+            raise ValueError("pool_name 格式非法")
+        if (self.protocol_name is None) != (self.protocol_content_hash is None):
+            raise ValueError("protocol_name 与 protocol_content_hash 必须同时提供或同时省略")
+        if self.protocol_name is not None and (
+            _PROTOCOL_NAME_RE.fullmatch(self.protocol_name) is None
+            or _SHA256_RE.fullmatch(self.protocol_content_hash or "") is None
+        ):
+            raise ValueError("封存协议身份格式非法")
+        if len(self.tables) != len(set(self.tables)) or not set(self.tables) <= _SNAPSHOT_TABLES:
+            raise ValueError("tables 含重复项或未开放 endpoint")
+        if len(self.fields) != len(set(self.fields)) or any(
+            _FIELD_NAME_RE.fullmatch(item) is None for item in self.fields
+        ):
+            raise ValueError("fields 必须是唯一、安全的字段名")
+        for label, values in (
+            ("index_codes", self.index_codes),
+            ("benchmark_codes", self.benchmark_codes),
+        ):
+            normalized = [item.upper() for item in values]
+            if len(normalized) != len(set(normalized)) or any(
+                _INDEX_CODE_RE.fullmatch(item) is None for item in normalized
+            ):
+                raise ValueError(f"{label} 必须是唯一的 A 股指数代码")
+            setattr(self, label, normalized)
+        if ("index_weight" in self.tables) != bool(self.index_codes):
+            raise ValueError("index_weight 与 index_codes 必须同时提供或同时省略")
+        if ("index_daily" in self.tables) != bool(self.benchmark_codes):
+            raise ValueError("index_daily 与 benchmark_codes 必须同时提供或同时省略")
+        return self
+
+
+class ProtocolDraftSaveRequest(_StrictModel):
+    name: str
+    protocol: dict[str, Any]
+    expected_revision: str | None = None
+
+    @model_validator(mode="after")
+    def validate_draft_identity(self) -> ProtocolDraftSaveRequest:
+        if _PROTOCOL_NAME_RE.fullmatch(self.name) is None:
+            raise ValueError("协议名称格式非法")
+        if (
+            self.expected_revision is not None
+            and _SHA256_RE.fullmatch(self.expected_revision) is None
+        ):
+            raise ValueError("expected_revision 必须是 SHA-256")
+        return self
+
+
+class ProtocolSealRequest(_StrictModel):
+    name: str
+    author: str = Field(min_length=1, max_length=128)
+    expected_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_protocol_name(self) -> ProtocolSealRequest:
+        if _PROTOCOL_NAME_RE.fullmatch(self.name) is None:
+            raise ValueError("协议名称格式非法")
+        return self
+
+
+class ProtocolRevisionRequest(_StrictModel):
+    name: str
+    base_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    patch: dict[str, Any]
+    author: str = Field(min_length=1, max_length=128)
+    bump: Literal["patch", "minor", "major"] = "patch"
+
+    @model_validator(mode="after")
+    def validate_revision(self) -> ProtocolRevisionRequest:
+        if _PROTOCOL_NAME_RE.fullmatch(self.name) is None:
+            raise ValueError("协议名称格式非法")
+        if not self.patch:
+            raise ValueError("patch 不得为空")
+        return self
+
+
+class RuntimeSettingsUpdateRequest(_StrictModel):
+    preferred_llm_backend: (
+        Literal["mock", "openai", "anthropic", "deepseek", "qwen", "minimax"] | None
+    ) = None
+    job_poll_interval_seconds: int | None = Field(default=None, ge=1, le=30)
+    secret_updates: dict[str, SecretStr | None] = Field(default_factory=dict)
+
+
+class CandidateFreezeRequest(_StrictModel):
+    m6_run_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    candidate_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    approved_by: str = Field(min_length=1, max_length=128)
+    approval_reference: str = Field(min_length=1, max_length=4000)
+
+
+class LifecycleTrustKey(_StrictModel):
+    key_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+    role: Literal[
+        "ENGINEERING_REVIEWER",
+        "RESEARCH_OWNER",
+        "INDEPENDENT_EVALUATOR",
+        "FORWARD_REVIEWER",
+        "EXPORT_OWNER",
+    ]
+    public_key: str = Field(min_length=40, max_length=128)
+
+
+class LifecycleTrustPolicyRequest(_StrictModel):
+    keys: list[LifecycleTrustKey] = Field(min_length=5, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_policy_roles(self) -> LifecycleTrustPolicyRequest:
+        if len({item.key_id for item in self.keys}) != len(self.keys):
+            raise ValueError("trust policy key_id 不得重复")
+        required = {
+            "ENGINEERING_REVIEWER",
+            "RESEARCH_OWNER",
+            "INDEPENDENT_EVALUATOR",
+            "FORWARD_REVIEWER",
+            "EXPORT_OWNER",
+        }
+        if {item.role for item in self.keys} != required:
+            raise ValueError("trust policy 必须覆盖五种独立审批角色")
+        return self
+
+
+class LifecycleRequestBuildRequest(_StrictModel):
+    candidate_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    to_stage: Literal[
+        "ENGINEERING_VALID",
+        "RESEARCH_CANDIDATE",
+        "LOCKED_OOS_PASS",
+        "FORWARD_OBSERVED",
+        "EXPORT_APPROVED",
+    ]
+    evidence_hashes: dict[str, str]
+    actor: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=1000)
+    nonce: str = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_evidence_hashes(self) -> LifecycleRequestBuildRequest:
+        if not self.evidence_hashes or any(
+            not isinstance(key, str) or _SHA256_RE.fullmatch(value) is None
+            for key, value in self.evidence_hashes.items()
+        ):
+            raise ValueError("evidence_hashes 必须是非空 SHA-256 mapping")
+        return self
+
+
+class SignedLifecycleImportRequest(_StrictModel):
+    signed_transition: dict[str, Any]
+
+    @model_validator(mode="after")
+    def bound_signed_payload(self) -> SignedLifecycleImportRequest:
+        encoded = repr(self.signed_transition).encode("utf-8")
+        if len(encoded) > 512 * 1024:
+            raise ValueError("signed_transition 超过大小上限")
+        return self
+
+
+class LockedChainImportRequest(_StrictModel):
+    signed_request: dict[str, Any]
+    owner_public_keys: dict[str, str]
+    receipt: dict[str, Any]
+    evaluator_public_key: str = Field(min_length=40, max_length=128)
+    actor: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=1000)
+    nonce: str = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def bound_locked_payload(self) -> LockedChainImportRequest:
+        if not self.owner_public_keys or len(self.owner_public_keys) > 16:
+            raise ValueError("owner_public_keys 必须包含 1..16 项")
+        encoded = repr((self.signed_request, self.receipt, self.owner_public_keys)).encode("utf-8")
+        if len(encoded) > 8 * 1024 * 1024:
+            raise ValueError("Locked chain payload 超过大小上限")
+        return self
+
+
+class LockedRequestValidateRequest(_StrictModel):
+    request: dict[str, Any]
+
+    @model_validator(mode="after")
+    def bound_request(self) -> LockedRequestValidateRequest:
+        if len(repr(self.request).encode("utf-8")) > 512 * 1024:
+            raise ValueError("Locked request 超过大小上限")
+        return self
+
+
+class ExportApprovalRequest(_StrictModel):
+    actor: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=1000)
+    nonce: str = Field(min_length=1, max_length=128)
 
 
 class DemoCostConfig(_StrictModel):

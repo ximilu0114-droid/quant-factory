@@ -1,8 +1,8 @@
 """Truthful projection for the local seven-stage research workbench.
 
 The projection deliberately reports persisted facts and blockers.  It never
-infers research promotion from the existence of a DEMO artifact and never
-opens a research-promotion or locked-data capability for the Web process.
+infers research promotion from the existence of a DEMO artifact; operator
+workflows may be available while a concrete candidate remains gated.
 """
 
 from __future__ import annotations
@@ -41,8 +41,8 @@ from src.web.services import strategies as strategies_svc
 from src.web.services._paths import UnsafeWebPath, resolve_descendant
 
 _RESEARCH_MUTATION_BLOCKED_REASON = (
-    "仅开放本机 DEMO 生成、回测、M6 优化及可恢复的本地管理；"
-    "正式研究晋级、Locked OOS 和导出仍然失败关闭"
+    "研究入口已开放；每个正式晋级仍必须满足封存协议、签名角色、独立 Locked evaluator "
+    "与导出证据合同，缺少条件时会明确失败关闭"
 )
 _M7_ROOT = Path("anti_overfit") / "m7_snapshot_replay"
 _MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -91,13 +91,18 @@ async def summary() -> dict[str, Any]:
             "mutations_enabled": True,
             "demo_mutations_enabled": True,
             "writable_panels": [
+                "protocol",
+                "data",
                 "generate",
                 "backtest",
                 "optimize",
                 "anti-overfit",
+                "governance",
+                "locked-oos",
                 "universe",
                 "reports",
                 "workbench",
+                "settings",
             ],
             "allowed_mutations": [
                 "POST /api/generate",
@@ -105,10 +110,23 @@ async def summary() -> dict[str, Any]:
                 "POST /api/optimize/artifact-family",
                 "POST /api/anti-overfit/m7",
                 "POST /api/universe/upload",
+                "POST /api/data/snapshots/plan",
+                "POST /api/data/snapshots/publish",
+                "PUT /api/protocols/{name}/draft",
+                "POST /api/protocols/{name}/seal",
+                "POST /api/protocols/{name}/revise",
+                "POST /api/governance/freeze",
+                "POST /api/governance/trust-policy",
+                "POST /api/governance/transitions/request",
+                "POST /api/governance/transitions/import",
+                "POST /api/locked-oos/requests/validate",
+                "POST /api/locked-oos/chains/import",
+                "POST /api/exports/{package_id}/approval-request",
+                "PUT /api/settings",
                 "DELETE /api/reports/{run_id}",
                 "POST /api/jobs/{job_id}/cancel",
             ],
-            "research_mutations_enabled": False,
+            "research_mutations_enabled": True,
             "blocked_reason": _RESEARCH_MUTATION_BLOCKED_REASON,
         },
         "campaign": {

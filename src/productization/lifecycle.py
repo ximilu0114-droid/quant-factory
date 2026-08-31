@@ -136,6 +136,20 @@ def required_evidence_keys(stage: CandidateStage | str) -> frozenset[str]:
     return required
 
 
+def allowed_next_stages(stage: CandidateStage | str) -> frozenset[CandidateStage]:
+    """Return the exact non-skippable successors of one lifecycle stage."""
+    return _ALLOWED_NEXT_STAGES.get(_stage(stage, "stage"), frozenset())
+
+
+def required_approval_role(stage: CandidateStage | str) -> ApprovalRole:
+    """Return the signing role required to enter ``stage``."""
+    normalized = _stage(stage, "stage")
+    role = _REQUIRED_ROLE.get(normalized)
+    if role is None:
+        raise LifecycleError("IDEA stage 不需要 approval role")
+    return role
+
+
 class LifecycleError(RuntimeError):
     """A lifecycle identity, signature, transition, or event chain is invalid."""
 
@@ -493,6 +507,84 @@ def sign_transition_request(
         key_id=key_id,
         signature=signature,
     )
+
+
+def lifecycle_transition_request_from_dict(
+    payload: Mapping[str, object],
+) -> LifecycleTransitionRequest:
+    """Parse one canonical unsigned lifecycle request."""
+    required = {
+        "schema_version",
+        "candidate_id",
+        "from_stage",
+        "to_stage",
+        "evidence_hashes",
+        "actor",
+        "reason",
+        "nonce",
+        "required_role",
+    }
+    if not isinstance(payload, Mapping) or set(payload) != required:
+        raise LifecycleError("lifecycle transition request 字段集非法")
+    if payload.get("schema_version") != "quantfactory.lifecycle-transition-request.v1":
+        raise LifecycleError("lifecycle transition request schema_version 非法")
+    evidence = payload.get("evidence_hashes")
+    if not isinstance(evidence, Mapping):
+        raise LifecycleError("lifecycle evidence_hashes 必须是 object")
+    request = LifecycleTransitionRequest(
+        candidate_id=payload["candidate_id"],  # type: ignore[arg-type]
+        from_stage=payload["from_stage"],  # type: ignore[arg-type]
+        to_stage=payload["to_stage"],  # type: ignore[arg-type]
+        evidence_hashes=evidence,  # type: ignore[arg-type]
+        actor=payload["actor"],  # type: ignore[arg-type]
+        reason=payload["reason"],  # type: ignore[arg-type]
+        nonce=payload["nonce"],  # type: ignore[arg-type]
+    )
+    if payload.get("required_role") != request.required_role.value:
+        raise LifecycleError("lifecycle required_role 与目标阶段不一致")
+    if dict(payload) != request.to_dict():
+        raise LifecycleError("lifecycle transition request 非规范")
+    return request
+
+
+def signed_lifecycle_transition_from_dict(
+    payload: Mapping[str, object],
+) -> SignedLifecycleTransition:
+    """Parse one canonical signed transition before trust-policy verification."""
+    required = {
+        "schema_version",
+        "request",
+        "request_hash",
+        "key_id",
+        "algorithm",
+        "signature",
+    }
+    if not isinstance(payload, Mapping) or set(payload) != required:
+        raise LifecycleError("signed lifecycle transition 字段集非法")
+    if payload.get("schema_version") != "quantfactory.signed-lifecycle-transition.v1":
+        raise LifecycleError("signed lifecycle transition schema_version 非法")
+    raw_request = payload.get("request")
+    if not isinstance(raw_request, Mapping):
+        raise LifecycleError("signed lifecycle request 必须是 object")
+    request = lifecycle_transition_request_from_dict(raw_request)
+    if payload.get("request_hash") != request.request_hash:
+        raise LifecycleError("signed lifecycle request_hash 与内容不一致")
+    signature_text = payload.get("signature")
+    if not isinstance(signature_text, str):
+        raise LifecycleError("lifecycle signature 必须是 base64")
+    try:
+        signature = base64.b64decode(signature_text, validate=True)
+    except (TypeError, ValueError) as exc:
+        raise LifecycleError("lifecycle signature 必须是 base64") from exc
+    signed = SignedLifecycleTransition(
+        request=request,
+        key_id=payload["key_id"],  # type: ignore[arg-type]
+        algorithm=payload["algorithm"],  # type: ignore[arg-type]
+        signature=signature,
+    )
+    if dict(payload) != signed.to_dict():
+        raise LifecycleError("signed lifecycle transition 非规范")
+    return signed
 
 
 def sign_export_revocation_request(

@@ -17,39 +17,79 @@ htmlcov/
 # 虚拟环境
 venv/
 env/
-.env
 node_modules/
 
-# 数据（原始数据和本地 Qlib 库不提交；默认股票池随代码交付）
-/data/raw/
-/data/qlib/
-/data/snapshots/
-/data/benchmark_evidence/
-/data/experiments/
-/data/forward/
-/data/web/
-/data/productization/
-/data/universe/*
-!/data/universe/stock_pool.csv
+# 本机数据与研究状态
+# data/ 默认全部私有；仅保留两个明确的仓库级协议文件。
+/data/**
+!/data/protocols/
+/data/protocols/**
+!/data/protocols/default.yaml
+!/data/protocols/decisions/
+/data/protocols/decisions/**
+!/data/protocols/decisions/benchmark-000300-price-v1.json
+/outputs/
+/output/
+/artifacts/
+/strategies/
+/models/
+/checkpoints/
+/runs/
+
+# 本机生成的数据格式
 *.parquet
+*.feather
+*.arrow
 *.bin
 *.pkl
+*.pickle
+*.joblib
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.ndjson
+*.xlsx
+*.xls
 
-# 报告（不提交）
+# 报告与运行日志（不提交）
 /reports/
+logs/
+*.log
+/.cache/
 
-# 密钥
+# 密钥、凭据和本机环境
 .env
+.env.*
+!.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.private
+id_rsa*
+id_ed25519*
+secrets/
+credentials/
+*secret*.json
+*credential*.json
+*private-key*.json
+*private_keys*.json
+*private-keys*.json
+*token*.json
+quantfactory-lifecycle-*.json
+locked-*.json
 
 # IDE
 .vscode/
 .idea/
 *.swp
 .DS_Store
-
-# 日志
-logs/
-*.log
-/.cache/

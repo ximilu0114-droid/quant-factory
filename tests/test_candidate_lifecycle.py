@@ -17,7 +17,9 @@ from src.productization import (
     LifecycleTransitionRequest,
     LifecycleTrustPolicy,
     SignedLifecycleTransition,
+    lifecycle_transition_request_from_dict,
     sign_transition_request,
+    signed_lifecycle_transition_from_dict,
 )
 
 CANDIDATE = "c" * 64
@@ -131,6 +133,22 @@ def test_full_signed_sequence_is_non_skippable_and_persistent(tmp_path: Path) ->
         reloaded.evidence_hashes["IDEA"] = {}  # type: ignore[index]
     assert registry.verify() == 5
     assert os.stat(path, follow_symlinks=False).st_mode & 0o777 == 0o600
+
+
+def test_unsigned_and_signed_transition_parsers_reject_identity_changes() -> None:
+    private, _policy = _keys()
+    signed = _signed(
+        private,
+        from_stage=CandidateStage.IDEA,
+        to_stage=CandidateStage.ENGINEERING_VALID,
+        nonce="parser-roundtrip",
+    )
+    assert lifecycle_transition_request_from_dict(signed.request.to_dict()) == signed.request
+    assert signed_lifecycle_transition_from_dict(signed.to_dict()) == signed
+    tampered = signed.to_dict()
+    tampered["request_hash"] = "0" * 64
+    with pytest.raises(LifecycleError, match="request_hash"):
+        signed_lifecycle_transition_from_dict(tampered)
 
 
 def test_locked_oos_can_go_directly_to_export_without_forward_wait(tmp_path: Path) -> None:

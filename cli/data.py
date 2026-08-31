@@ -237,7 +237,11 @@ def cmd_publish_snapshot(args):
     staging_parent = Path(args.staging_dir).expanduser()
     store = ImmutableDevSnapshotStore(
         Path(args.store_dir).expanduser(),
-        audit=AuditLedger(default_audit_path()),
+        audit=AuditLedger(
+            Path(args.data_audit_ledger).expanduser()
+            if getattr(args, "data_audit_ledger", None)
+            else default_audit_path()
+        ),
     )
     try:
         published = publish_tushare_dev_snapshot_from_environment(
@@ -618,6 +622,11 @@ def main():
     )
     p_publish.add_argument("--store-dir", default=str(DEV_SNAPSHOTS_DIR))
     p_publish.add_argument("--staging-dir", default=str(INGEST_STAGING_DIR))
+    p_publish.add_argument(
+        "--data-audit-ledger",
+        default=None,
+        help="显式指定发布事件写入的 append-only data audit ledger",
+    )
     p_publish.add_argument(
         "--plan-only",
         action="store_true",

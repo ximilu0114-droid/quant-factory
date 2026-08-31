@@ -25,6 +25,7 @@ from src.optimization import (
     build_artifact_candidates,
     build_parameter_grid_candidates,
     freeze_optimization_candidate,
+    optimization_result_from_dict,
     run_strategy_family_optimization,
 )
 from src.optimization.param_opt import BacktestContext, IntRange, StrategySpec
@@ -315,6 +316,11 @@ def test_parameter_and_ai_code_share_one_selection_and_registry(
         entry[1:] in {("2024-01-02", "2024-06-28"), ("2024-07-01", "2024-09-30")} for entry in seen
     )
     assert registry.candidate_count(result.family_id) == 2
+    assert optimization_result_from_dict(result.to_dict()).result_hash == result.result_hash
+    tampered = result.to_dict()
+    tampered["stopped_reason"] = "tampered"
+    with pytest.raises(OptimizationContractError, match="result_hash"):
+        optimization_result_from_dict(tampered)
     assert {item.candidate.kind.value for item in parameter_candidates + artifact_candidates} == {
         "parameters",
         "code",

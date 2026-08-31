@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import tempfile
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from fastapi import (
     Query,
     UploadFile,
 )
+from fastapi.responses import StreamingResponse
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -37,10 +40,22 @@ from src.utils.paths import (
 )
 from src.web import jobs
 from src.web.contracts import (
+    CandidateFreezeRequest,
+    DataSnapshotRequest,
     DemoArtifactOptimizeRequest,
     DemoBacktestRequest,
     DemoGenerateRequest,
     DemoM7ArtifactRequest,
+    ExportApprovalRequest,
+    LifecycleRequestBuildRequest,
+    LifecycleTrustPolicyRequest,
+    LockedChainImportRequest,
+    LockedRequestValidateRequest,
+    ProtocolDraftSaveRequest,
+    ProtocolRevisionRequest,
+    ProtocolSealRequest,
+    RuntimeSettingsUpdateRequest,
+    SignedLifecycleImportRequest,
 )
 from src.web.job_registry import PersistentJobError
 from src.web.runtime_config import data_audit_ledger_path
@@ -53,13 +68,16 @@ from src.web.services import (
 from src.web.services import (
     data as data_svc,
 )
+from src.web.services import data_admin as data_admin_svc
 from src.web.services import (
     generate as generate_svc,
 )
+from src.web.services import governance as governance_svc
 from src.web.services import m7 as m7_svc
 from src.web.services import (
     optimize as optimize_svc,
 )
+from src.web.services import protocols as protocols_svc
 from src.web.services import (
     reports as reports_svc,
 )
@@ -109,6 +127,195 @@ def register_routers(app: FastAPI) -> None:
             return await data_svc.status()
         except DataAccessDenied as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
+
+    @app.get("/api/data/snapshots/options")
+    async def api_data_snapshot_options() -> dict:
+        return await data_admin_svc.options()
+
+    @app.post("/api/data/snapshots/plan")
+    async def api_data_snapshot_plan(payload: DataSnapshotRequest) -> dict:
+        try:
+            return await data_admin_svc.plan(payload.model_dump(mode="json"))
+        except data_admin_svc.DataAdminError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/data/snapshots/publish")
+    async def api_data_snapshot_publish(
+        payload: DataSnapshotRequest,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        try:
+            job = await data_admin_svc.publish(
+                payload.model_dump(mode="json"),
+                idempotency_key=idempotency_key,
+            )
+        except data_admin_svc.DataAdminError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except PersistentJobError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"job_id": job.job_id, "name": job.name}
+
+    # ============= 研究协议 =============
+
+    @app.get("/api/protocols")
+    async def api_protocols_list() -> dict:
+        try:
+            return await protocols_svc.list_all()
+        except protocols_svc.ProtocolServiceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.get("/api/protocols/{name}/draft")
+    async def api_protocol_draft(name: str) -> dict:
+        try:
+            return await protocols_svc.get_draft(name)
+        except (protocols_svc.ProtocolServiceError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @app.post("/api/protocols/validate")
+    async def api_protocol_validate(payload: ProtocolDraftSaveRequest) -> dict:
+        try:
+            return await protocols_svc.validate_payload(payload.name, payload.protocol)
+        except protocols_svc.ProtocolServiceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.put("/api/protocols/{name}/draft")
+    async def api_protocol_save(name: str, payload: ProtocolDraftSaveRequest) -> dict:
+        if name != payload.name:
+            raise HTTPException(status_code=422, detail="路径名称与请求名称不一致")
+        try:
+            return await protocols_svc.save_draft(
+                name,
+                payload.protocol,
+                expected_revision=payload.expected_revision,
+            )
+        except protocols_svc.ProtocolServiceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/protocols/{name}/seal")
+    async def api_protocol_seal(name: str, payload: ProtocolSealRequest) -> dict:
+        if name != payload.name:
+            raise HTTPException(status_code=422, detail="路径名称与请求名称不一致")
+        try:
+            return await protocols_svc.seal(
+                name,
+                author=payload.author,
+                expected_revision=payload.expected_revision,
+            )
+        except protocols_svc.ProtocolServiceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/protocols/{name}/revise")
+    async def api_protocol_revise(name: str, payload: ProtocolRevisionRequest) -> dict:
+        if name != payload.name:
+            raise HTTPException(status_code=422, detail="路径名称与请求名称不一致")
+        try:
+            return await protocols_svc.revise(
+                name,
+                base_content_hash=payload.base_content_hash,
+                patch=payload.patch,
+                author=payload.author,
+                bump=payload.bump,
+            )
+        except protocols_svc.ProtocolServiceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    # ============= 候选冻结、签名晋级、Locked OOS 与导出审批 =============
+
+    @app.get("/api/governance")
+    async def api_governance_summary() -> dict:
+        try:
+            return await governance_svc.summary()
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/governance/freeze")
+    async def api_governance_freeze(payload: CandidateFreezeRequest) -> dict:
+        try:
+            return await governance_svc.freeze_candidate(**payload.model_dump())
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/governance/trust-policy")
+    async def api_governance_trust_policy(payload: LifecycleTrustPolicyRequest) -> dict:
+        try:
+            return await governance_svc.initialize_trust_policy(
+                [item.model_dump(mode="json") for item in payload.keys]
+            )
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/governance/transitions/request")
+    async def api_governance_build_request(payload: LifecycleRequestBuildRequest) -> dict:
+        try:
+            return await governance_svc.build_transition_request(**payload.model_dump())
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/governance/transitions/import")
+    async def api_governance_import_transition(payload: SignedLifecycleImportRequest) -> dict:
+        try:
+            return await governance_svc.import_signed_transition(payload.signed_transition)
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/locked-oos/chains/import")
+    async def api_locked_oos_import_chain(payload: LockedChainImportRequest) -> dict:
+        try:
+            return await governance_svc.import_locked_chain(**payload.model_dump())
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/locked-oos/requests/validate")
+    async def api_locked_oos_validate_request(payload: LockedRequestValidateRequest) -> dict:
+        try:
+            return await governance_svc.validate_locked_request(payload.request)
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post("/api/exports/{package_id}/approval-request")
+    async def api_export_approval_request(
+        package_id: str,
+        payload: ExportApprovalRequest,
+    ) -> dict:
+        try:
+            return await governance_svc.build_export_approval_request(
+                package_id,
+                **payload.model_dump(),
+            )
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.get("/api/exports/{package_id}/approval-receipt")
+    async def api_export_approval_receipt(package_id: str) -> dict:
+        try:
+            return await governance_svc.export_approval_receipt(package_id)
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.get("/api/exports/{package_id}/download")
+    async def api_export_download(package_id: str):
+        try:
+            root = governance_svc.export_package_root(package_id)
+        except governance_svc.GovernanceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+        def archive_chunks():
+            with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as stream:
+                with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    for path in sorted(root.rglob("*")):
+                        if path.is_file() and not path.is_symlink():
+                            archive.write(
+                                path, arcname=str(Path(package_id) / path.relative_to(root))
+                            )
+                stream.seek(0)
+                while chunk := stream.read(1024 * 1024):
+                    yield chunk
+
+        return StreamingResponse(
+            archive_chunks(),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{package_id}.zip"'},
+        )
 
     # ============= 股票池 =============
 
@@ -295,6 +502,24 @@ def register_routers(app: FastAPI) -> None:
     @app.get("/api/settings")
     async def api_settings_get() -> dict:
         return await settings_svc.get()
+
+    @app.put("/api/settings")
+    async def api_settings_set(payload: RuntimeSettingsUpdateRequest) -> dict:
+        try:
+            normalized = payload.model_dump(
+                mode="python",
+                exclude={"secret_updates"},
+            )
+            normalized["secret_updates"] = {
+                key: None if value is None else value.get_secret_value()
+                for key, value in payload.secret_updates.items()
+            }
+            return await settings_svc.set(
+                normalized,
+                fields_set=set(payload.model_fields_set),
+            )
+        except DataAccessDenied as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
 
     # ============= Jobs 状态查询 =============
 

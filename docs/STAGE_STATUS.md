@@ -1,6 +1,6 @@
 # QuantFactory Stage Status
 
-> Audited: 2026-08-29. “Engineering gate passed” means the implementation contract is
+> Audited: 2026-08-30. “Engineering gate passed” means the implementation contract is
 > verified; it does not promote a strategy or certify live-trading fidelity.
 
 ## Current Position
@@ -23,7 +23,7 @@ locked-OOS gates pass.
 | M5 AI generation | **ENGINEERING GATE PASSED** | Real MiniMax-M3 and explicit mock are distinguishable; immutable `StrategyArtifact`; exact fields/timing/rebalance/holding/parameter contracts; AST + subprocess sandbox; deterministic artifact; request stored only by hash | Promotion still depends on the concrete campaign's M0–M4 evidence; full Python remains the higher-risk experimental form |
 | M6 Automated optimization | **ENGINEERING GATE PASSED** | One bounded parameter/code orchestrator; pre-expansion grid cap; sealed benchmark metrics; complete success/failure accounting; hard constraints; deterministic ranking; pause/reject/explicit freeze controls | Research promotion still depends on the concrete campaign's M0–M4 evidence, campaign-bound benchmark/data acceptance, and an externally isolated pre-freeze proof |
 | M7 Robustness/locked OOS | **ENGINEERING GATE PASSED** | Shared-calendar stationary bootstrap, full-family White-style max-null/DSR, exact streamed CSCV/PBO, bounded serial perturbation replay, AUM×participation×liquidity runner replay, and an identity-bound non-compensating aggregate gate | No candidate has passed M7 research promotion: owner-sealed campaign thresholds, campaign-specific M1 data acceptance, and the one-time independently authorized locked OOS remain mandatory |
-| M8 Local workbench/forward | **OPTIONAL ENGINEERING CAPABILITY** | Local-loopback DEMO allowlist for strict snapshot-bound generation/backtest, canonical bounded M6 with sealed curves/HTML, and M7 validation-slice family replay; ledger-compatible snapshot selector; create-only pool upload/per-run selection; recoverable report trash; read-only job/hash-chain supervision | Data writes, protocol sealing, candidate freeze/promotion, Locked OOS, export approval and settings writes remain closed in Web; M6/M7 results are `EXPERIMENTAL` |
+| M8 Local workbench/forward | **OPTIONAL ENGINEERING CAPABILITY** | Local-loopback UI now exposes plan-first atomic Tushare snapshot publication, immutable protocol edit/seal/revision, strict snapshot-bound generation/backtest, canonical M6/M7, candidate freeze, five-role browser-local Ed25519 signing, lifecycle import, path-free Locked request/receipt handoff, export approval/download, recoverable reports, and write-only credential settings | Concrete candidates remain blocked whenever protocol/data/M2–M7/evaluator/export evidence is absent; Locked raw data and approval private keys never enter the Web process; M6/M7 results remain `EXPERIMENTAL` |
 | M9 Export/productization | **ENGINEERING FOUNDATION; WAITING FOR CAMPAIGN** | Role-separated Ed25519 lifecycle with direct `LOCKED_OOS_PASS → EXPORT_APPROVED`; optional forward-evidence path; signed revocation; immutable export candidate; deterministic execution contract; clean strategy replay; an owner-benchmark-approval-bound clean replay now passes with an exact recipe/result fingerprint | A real campaign must pass upstream research gates and locked OOS, then receive owner export approval; export is the project endpoint |
 
 M0/M1 are now closed as platform engineering stages, not as blanket research
@@ -33,15 +33,15 @@ engineering stage; both prevent that particular campaign from promotion until re
 
 ## Local Web Capability Audit
 
-The 2026-08-29 UI pass closed 8 of 13 previously identified product-surface gaps (61.5%).
-Operational additions are pool upload/per-run selection, ledger-compatible snapshot selection,
-M6 curves/HTML, one-click authenticated M6→M7 handoff, canonical validation-only M7 replay,
-and recoverable report deletion. Data-write, legacy P5/optimizer, and settings-write controls were
-removed from both UI and OpenAPI instead of remaining deceptive disabled actions. Protocol sealing,
-candidate lifecycle promotion, Locked OOS, and export approval remain truthful read-only status
-surfaces because opening them without a campaign and role-separated authorization would weaken the
-research boundary. Pre-upgrade M6 directories that lack sealed curve evidence remain readable as
-history but are explicitly disabled in the M7 selector; they must be rerun under the current contract.
+The 2026-08-30 pass opens every intended local operator surface without weakening the evidence
+boundary. Pull and conversion are intentionally one atomic snapshot-publication workflow rather than
+two mutable legacy buttons. Protocol versions, freezes, lifecycle events, Locked receipts and export
+packages are create-only or append-only. API keys are write-only and never returned. Role private keys
+remain in a browser-downloaded local bundle; only public keys and signatures reach the server. Locked
+evaluation still executes on an isolated evaluator, while Web creates/verifies the path-free request and
+imports its signed receipt. A visible action can therefore be available while its concrete candidate is
+truthfully blocked. Pre-upgrade M6 directories missing sealed curve evidence remain disabled and must be
+rerun under the current contract.
 
 ## Reproducible Real-Data Checkpoints
 
