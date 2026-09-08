@@ -1,5 +1,6 @@
 """Fail-closed candidate lifecycle and evidence-only delivery packages."""
 
+from .campaign_binding import CampaignPromotionBinding, verify_campaign_promotion_binding
 from .clean_replay import (
     CleanReplayArtifacts,
     CleanReplayError,
@@ -65,6 +66,7 @@ from .strategy_replay import (
 __all__ = [
     "EXPORT_MANIFEST_NAME",
     "ApprovalRole",
+    "CampaignPromotionBinding",
     "CandidateLifecycleRegistry",
     "CandidateLifecycleState",
     "CandidateStage",
@@ -108,6 +110,7 @@ __all__ = [
     "sign_export_revocation_request",
     "sign_transition_request",
     "signed_lifecycle_transition_from_dict",
+    "verify_campaign_promotion_binding",
     "verify_clean_replay_artifacts",
     "verify_clean_strategy_replay_artifacts",
     "verify_export_approval",

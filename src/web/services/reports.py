@@ -39,7 +39,14 @@ def _m6_evidence_compatibility(run_dir: Path) -> tuple[bool, str]:
     missing = sorted(_M7_REQUIRED_M6_ARTIFACTS - artifact_names)
     if missing:
         return False, "缺少新版 M7 交接证据: " + ", ".join(missing)
-    return True, "已封存当前 M7 交接所需的全部文件"
+    # File presence alone does not account for prior or interrupted family trials.
+    from src.web.services.m7 import M7HandoffError, load_m6_handoff
+
+    try:
+        load_m6_handoff(run_dir.name)
+    except M7HandoffError as exc:
+        return False, str(exc)
+    return True, "已核验完整候选家族、执行前记账和封存曲线"
 
 
 def _report_file(run_id: str, filename: str) -> Path | None:

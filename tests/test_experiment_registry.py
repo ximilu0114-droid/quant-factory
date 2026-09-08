@@ -3,12 +3,14 @@ from __future__ import annotations
 import math
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 import src.experiments.registry as registry_module
 from src.experiments import (
+    ExperimentBudgetExhaustedError,
     ExperimentIntegrityError,
     ExperimentRegistry,
     ExperimentStatus,
@@ -35,6 +37,79 @@ def _definition() -> dict[str, object]:
         "budget": {"n_trials": 2},
         "seed": 42,
     }
+
+
+def test_concurrent_execution_claim_has_exactly_one_winner(tmp_path: Path) -> None:
+    registry = ExperimentRegistry(tmp_path / "registry.sqlite3")
+    family = registry.register_family(
+        context=_context(), experiment_type="parameter_optimization", definition=_definition()
+    )
+
+    def claim():
+        try:
+            registry.claim_attempt(
+                context=_context(),
+                family_id=family.family_id,
+                attempt_number=0,
+                stage="candidate",
+                payload={"candidate_id": "candidate-a"},
+            )
+        except ExperimentIntegrityError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        winners = list(executor.map(lambda _: claim(), range(8)))
+
+    assert winners.count(True) == 1
+    assert registry.candidate_count(family.family_id) == 1
+    assert registry.attempts(family.family_id)[0].status is ExperimentStatus.STARTED
+
+
+def test_legacy_terminal_outcome_also_prevents_execution_claim(tmp_path: Path) -> None:
+    registry = ExperimentRegistry(tmp_path / "registry.sqlite3")
+    family = registry.register_family(
+        context=_context(), experiment_type="parameter_optimization", definition=_definition()
+    )
+    registry.record_attempt(
+        context=_context(),
+        family_id=family.family_id,
+        attempt_number=0,
+        stage="candidate",
+        status=ExperimentStatus.ERROR,
+    )
+    with pytest.raises(ExperimentIntegrityError, match="禁止重试"):
+        registry.claim_attempt(
+            context=_context(), family_id=family.family_id, attempt_number=0, stage="candidate"
+        )
+
+
+def test_concurrent_new_runs_cannot_exceed_family_execution_budget(tmp_path: Path) -> None:
+    registry = ExperimentRegistry(tmp_path / "registry.sqlite3")
+    family = registry.register_family(
+        context=_context(), experiment_type="parameter_optimization", definition=_definition()
+    )
+
+    def claim(index):
+        try:
+            registry.claim_attempt(
+                context=_context(f"run-{index}"),
+                family_id=family.family_id,
+                attempt_number=0,
+                stage="candidate",
+                payload={"candidate_id": "candidate-a"},
+                max_family_size=3,
+            )
+        except ExperimentBudgetExhaustedError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        winners = list(executor.map(claim, range(8)))
+
+    assert winners.count(True) == 3
+    assert registry.candidate_count(family.family_id) == 3
+    assert len(registry.attempts(family.family_id)) == 3
 
 
 def test_family_identity_is_deterministic_and_registration_is_idempotent(tmp_path: Path) -> None:

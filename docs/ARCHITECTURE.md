@@ -1,9 +1,12 @@
 # QuantFactory 架构事实基线
 
-> 状态：事实校准稿（2026-08-16）
+> 状态：事实校准稿（2026-09-05）
 >
 > 本文只描述当前仓库事实、明确的边界和已知规划。研究门禁、可信度定义和阶段计划以
 > [`PLAN.md`](PLAN.md) 为准。
+>
+> 阶段门禁只覆盖对应测试合同，不能代表整体无缺陷。本轮发现及修复、真实数据的
+> 剩余阻断见 [`CORRECTNESS_AUDIT.md`](CORRECTNESS_AUDIT.md)。
 
 ## 1. 产品边界
 
@@ -38,22 +41,34 @@ Web 仅是本机单用户薄工作台，已确认只允许回环客户端，不�
 | P4/M6 参数/代码优化 | M6 工程门禁通过 | 参数网格与不可变 `StrategyArtifact` 候选统一进入有预算、硬约束、可暂停/拒绝/显式冻结的 orchestrator；排名可复现，但没有封存批次证据时不得晋级。 |
 | 本地 Web | 精确写入白名单 + 持久作业 | FastAPI/静态界面仅允许回环客户端。数据采用计划后原子发布；协议版本不可变；`generate`/`backtest`/M6/M7 绑定严格场景；冻结、晋级和导出使用角色分离签名。浏览器只在本地读取审批私钥，服务端只存公钥/签名。Locked 原始数据不进入 Web，页面只生成/验签请求并导入 evaluator 回执。 |
 | M8 前向观察 | 可选诊断能力 | Runner 可生成下一交易日订单 proof，并在次日重放后写入不可变审计链；该能力不参与晋级或导出门禁，是否运行由 owner 决定。 |
-| M0 运行/隔离门禁 | 工程门禁通过 | 真实回测、生成、优化、P5 与 Web 计算路径均强制 `DevDataSession`；`permit` 绑定 context/window/root/resource/inode，子窗口仅可缩小。未经封存批次/独立评估器授权的 `RESEARCH` 在任何行情/LLM I/O 前 `BLOCKED`。 |
+| M0 运行/隔离门禁 | 已有覆盖合同通过 | 真实回测、生成、优化、P5 与 Web 计算路径均强制 `DevDataSession`；`permit` 绑定 context/window/root/resource/inode。DEMO 子窗口仅可缩小；RESEARCH 数据权限必须覆盖证书完整物理范围。owner 签名数据授权与独立 Locked evaluator 分属不同权限，当前数据授权不开放策略的 RESEARCH 执行。 |
 | 审计与 vault 管理 | 工程边界已实现 | append-only hash-chain SQLite 审计及 locked vault 的 reserve/seal/status 管理已实现，且刻意不向开发进程提供 locked read API。独立 `locked_evaluator` 包已实现 owner 签名请求、封存 reservation 绑定、原子一次性消费、全文件复验、冻结 `StrategyArtifact`/显式判定策略到既有 Runner 的固定入口和 evaluator 签名回执；真实批次仍需把该固定入口与密钥部署到独立主机。 |
-| M0 锁定 OOS | 工程门禁通过，尚无真实批次 | legacy 共享缓存永远只能作 `DEMO`，不能追溯成为未见锁定集或冒充封存快照。每个正式批次封存自己的 train/valid/locked 分区与数值；没有真实批次是运行状态，不是平台工程未完成。 |
+| M0 锁定 OOS | 已有工程合同，尚无真实批次 | legacy 共享缓存永远只能作 `DEMO`，不能追溯成为未见锁定集或冒充封存快照。每个正式批次封存自己的 train/valid/locked 分区与数值；签名跨家族总账已接线；认证数据到实际策略执行仍有工程缺口。 |
 | M1 staged ingest 与 snapshot | 工程门禁通过，当前快照未获研究认证 | 已实现 10 个 `<=2100` 或项目账户实测的 Tushare 白名单 endpoint；默认 `all` 使用其中 8 个，参数化的 `index_weight` / `index_daily` 必须显式选择。生产 capture 固定 HTTPS 且禁止跳转，把每次 JSON response body 原字节内嵌到对应 DataFrame Parquet，发布时复验 request/body hash 和 body→DataFrame 等价性。另有项目级跨进程限流、staged Qlib conversion、不可变 snapshot/manifest、sealed DEV session、完整证券×会话质量网格、请求范围内跨快照内容差异和相应 CLI。`stk_limit`、生命周期、点时指数日程、DEMO 基准、dividend 诊断和精确 `suspend_d` S/R 成交状态均已贯通。历史 available-at、`suspend_d` 完整性、公司行动来源、基准收益口径和供应商修订语义继续作为每个快照/批次的显式 blocker。 |
 | M2 仿真/会计 | 工程门禁通过 | 继续复用 `DailyBacktestRunner`；A 股成交路径具有账户级 T+1、下一开盘因果时序、涨跌停/停牌/部分成交/费用路径、独立逐日 NAV 恒等式和确定性账本 hash。显式现金/送转指令不推断税务、日期或分数股规则，并绑定 schema-v3 证据重建。13 类非抵消金标已可执行；研究晋级仍需具体批次快照的数据源认证，owner 的外部平台比较不是项目门禁。 |
 | M3 指标/证据 | 工程门禁通过 | 自校验证据包、精确日期分区指标、严格 Brinson 归因平账和独立账务/指标/账本重建已通过；基准收益口径与干净环境策略重执行仍阻断研究级结论。 |
 | M4 实验隔离 | 工程门禁通过 | append-only family/attempt 按 `(run_id, attempt)` 计数，SSE 日历嵌套 walk-forward 的候选评分、唯一 OOS、精确收益日程与 result hash 由聚合门逐项重建，再与冻结前零 LOCKED 访问证明绑定；错误 CPCV 入口关闭。唯一次 locked-vault 访问/签名回执及冻结策略固定执行入口已实现；独立主机部署和正式 campaign 仍阻断研究晋级。 |
-| M5 AI 生成 | 工程门禁通过 | 真实 MiniMax-M3 与 mock 可区分；不可变 `StrategyArtifact` 绑定模型、代码、字段、时序、策略自定调仓/持有和参数约束；AST/受限子进程拒绝危险 I/O、网络、未来读取和超时。候选晋级仍依赖具体批次的 M0–M4 证据。 |
+| M5 AI 生成 | 已有覆盖合同通过 | 真实 MiniMax-M3 与 mock 可区分；不可变 `StrategyArtifact` 绑定模型、代码、字段、时序、策略自定调仓/持有和参数约束；AST、受限子进程及输入裁切已有回归保护。任意 Python 的 OS 隔离降级与 class 持久状态仍未认证，候选晋级还依赖具体批次的 M0–M4 证据。 |
 | M6 自动优化 | 工程门禁通过 | 单一 orchestrator 统一参数/代码候选，绑定 sealed 数据与基准，记录所有成功/失败，用硬约束和确定性排名推荐候选；只有人工动作能冻结，且不等于研究晋级。 |
-| M7 稳健性/容量 | 开发侧工程门禁通过 | 完整家族 bootstrap/Reality Check/DSR、精确同日历 CSCV/PBO、有预算的串行扰动回放、AUM×参与率×流动性订单回放与身份绑定聚合门已通过；唯一 locked OOS 尚未运行，所以不是研究晋级。 |
+| M7 稳健性/容量 | 开发侧覆盖合同通过 | 完整家族 bootstrap/Reality Check/DSR、精确同日历 CSCV/PBO、有预算的串行扰动回放、AUM×参与率×流动性订单回放与身份绑定聚合门已有验证；签名跨家族总账与全历史 M7 核验已接线，唯一 locked OOS 尚未运行，不能研究晋级。 |
 | M8 工作台/前向 | 可选工程能力 | 本机 Web 已有 DEMO 策略生成/回测/有界 M6/规范 M7 白名单与 job/hash-chain 监督面板，前向决策和次日 M2 回放可作为诊断；未运行不会阻塞导出。 |
 | M9 产品化 | 工程基础完成，等待正式 campaign | 角色分离 Ed25519 生命周期允许 `LOCKED_OOS_PASS` 直接进入导出审批，也兼容可选 `FORWARD_OBSERVED`；导出包含确定性重放契约，导出即为项目终点。 |
 
 当前实现中的数据和研究限制包括静态股票池、点时市场状态不完整、公司行动来源尚未认证和
 基准口径未固化。这些限制意味着现有结果只能按 `PLAN.md` 的可信度标签使用，不能被描述
 为研究级或可实盘。
+
+新增数据认证路径只签发 `DEV_DATA_ONLY` 权限。七类来源签名事实必须与不可变快照实际
+RAW/Qlib 对象逐项一致；独立来源信任策略、owner 签名请求和封存协议共同绑定权限。
+认证 v1 支持已证实无公司行动的完整快照；v2 支持源事实完备、固定净额税处理且无需推断
+日期或零股规则的现金/送转及组合事件。合成证据不能取得生产权限。
+独立 `execute-backtest` 入口核验额外的 owner 执行签名、真实 campaign 历史和试验额度，
+通过既有 Runner 执行严格隔离的三种无持久记忆策略，并重算全部成交风险。策略进程只能
+读取裁切后的序列化行情及声明的运行依赖目录，无法读取工作区、凭据或 Locked 对象；
+当前 macOS 后端不可用时拒绝执行，不降级。完整环境身份仍不是外部远程证明。
+该路径不能绕过 M2/M4/M7、候选生命周期或一次 Locked OOS；普通 CLI/Web 的策略入口
+仍保留 DEMO 限制，正式 M6/M7 批次执行、持仓期限/purge 和持久状态合同仍缺接线。
+具体合同与操作边界见 [`RESEARCH_WORKFLOW.md`](RESEARCH_WORKFLOW.md)。
 
 `data/protocols/default.yaml` 是 `0.0.0` 未封存草案，当前包含展开后的
 `TBD-USER` 字段。这是有意的 fail-closed 状态，不是已设定的默认研究参数。
@@ -94,10 +109,12 @@ src/
 ├── forward_validation/       # 可选决策冻结、次日 M2 回放与 review 诊断
 ├── productization/           # M9 签名生命周期、撤销、clean replay 与不可变导出候选
 ├── research_protocol/
+├── research_certification/   # 七类来源事实、物理快照对账、不可伪造的进程内认证对象
 └── web/                       # 本机 operator UI + 精确写白名单 + 持久幂等作业
 ```
 
-已跟踪 CLI 包含 `data`、`backtest`、`generate`、`optimize` 和 `anti_overfit`。目录和文件名
+CLI 包含 `data`、`backtest`、`generate`、`optimize`、`anti_overfit` 和 `research`。`research`
+只负责证据核验、准备未签请求、验签和授权诊断，不读取私钥或启动策略。目录和文件名
 不代表研究门禁已经通过；CLI 只应作为应用入口，不应复制回测、验证或晋级逻辑。
 
 M9 的批准是导出包之外的签名投影，避免循环 hash；撤销是另一条只追加签名链，不会改写
@@ -127,11 +144,19 @@ Tushare allowlist（≤2100 权限）
 ```
 
 所有公开 CLI 和 Web 计算入口在进入该路径前均须取得 `DevDataSession`。其 `permit` 绑定
-context、window、root、resource 与 inode，派生子窗口只能缩小。普通 `DEMO` 回测的 `start/end`
+context、window、root、resource 与 inode，DEMO 派生子窗口只能缩小。普通 `DEMO` 回测的 `start/end`
 是每次运行自行选择的窗口，并不设置锁定 OOS；legacy 共享缓存也永远只可用于此用途。正式
 研究批次在 `ResearchProtocol` 封存前选择完整 train/valid/locked 分区，封存后不得修改；换
 分区必须新建或 clone 批次。即使用户提供已封存协议，在 M1/M2/M4 尚未认证时也不会开放
-`RESEARCH`。
+策略的 `RESEARCH` 执行。复制或改名批次不证明数据重新未见，也不能清空相关试验。
+
+独立的 `authorize_research_run` 验证 owner 请求签名、证书及信任策略 hash、协议/快照身份、
+股票池、基准口径、完整 DEV 范围与到期时间后，记录审计并签发进程内数据 capability。
+`DevDataSession` 在根目录和资源使用时重验该 capability；普通构造对象或诊断 JSON
+不能升级权限，传统 `authorize_run(research_capable=True)` 仍不授予研究资格。
+本版 RESEARCH session 日期必须精确等于证书完整快照范围；若需缩小范围，必须先物理隔离为
+新 snapshot 并重新认证。底层策略执行适配器也拒绝用 `DEV_DATA_ONLY` 直接运行策略。
+完整来源事实不会由当前历史回填推断生成；现有真实快照继续 `DEMO/UNVERIFIED`。
 
 M1 的基础垂直链已经贯通。`staged_ingest` 在网络前冻结完整请求计划，只允许十个
 `<=2100` 或经项目账户实测可访问的 endpoint；默认 `all` 使用其中八个，
@@ -229,7 +254,8 @@ IEEE-754 运算误差容差，任何不平立即终止。订单、成交、公�
 
 M6 只通过 `run_bounded_optimization` / `cli.optimize orchestrate` 统一评估预先声明的
 参数和不可变 AI 策略候选。训练与验证共用同一 sealed DEV snapshot、成本、基准和
-seed；完整记录失败候选，并在预算耗尽时 fail-closed。M4 的 pre-freeze proof 把 family
+seed；执行前记账，并将同一家族的所有 run 累计到既有预算。完整记录失败候选，预算耗尽时
+fail-closed。M4 的 pre-freeze proof 把 family
 全部 run ID 与 data-access audit 哈希链绑定；任意 LOCKED 访问尝试（包括 deny）都使逻辑证明
 失败。该证明明确返回 `research_ready=false`，不代替外部物理隔离。
 
@@ -244,6 +270,8 @@ M7 工程路径与旧原型分离：`family_statistics.py` 在同一 OOS 日历�
 串行新建现有 `DailyBacktestRunner`。`m7_gate.py` 拒绝候选/家族/日历身份错配，且没有可抵消
 关键失败的综合分。这些开发报告仍固定 `research_ready=false`；它们只证明 M7 工程合同，
 不代替正式批次的唯一外部 locked OOS。
+Web M7 还须从真实注册表复核完整家族及内容 hash。旧版缺少执行前记账或完整家族证据的
+报告不能自动沿用；必须保留全部历史与已用预算，清空记录或改名不会使证据有效。
 
 ## 6. 不构成研究晋级的工作区能力
 
@@ -276,11 +304,20 @@ M7 工程路径与旧原型分离：`family_statistics.py` 在同一 OOS 日历�
 由用户在研究协议中确认；分区封存后不可修改，改窗口须新建或 clone 批次。Web 范围已确认为
 local-only。持有与调仓属于策略产物；初始资本以及普通回测的 `start/end` 属于逐次运行场景，均
 不再作为平台初始化问题反复询问。系统不得自行发明会影响研究结论的默认值。
+这些参数决策之外，单候选签名执行与严格隔离已有工程验证，正式批次执行及持久状态仍须完成认证；跨家族累计的签名账本须绑定实际批次证据；
+新建或 clone 批次必须保留相关历史，不能恢复已查看数据的未见属性。
 
 P6 已收敛并归入 M8 的可选前向诊断，而不是虚拟账户或交易系统。
 `ForwardObservationLedger` 只记录已封存数据身份、理论信号/订单、次日 M2 回放和人工复核；
 它不下单、不接券商、不承担执行验证责任，也不构成导出门禁。若使用 `LIVE_FORWARD`，决策
 仍必须在信号日首次固化，次日回放必须使用更晚可用的封存数据。
+
+2026-09-08 owner 授权的“每日模拟盘”使用 `src/simulation/daily.py` 与单独的
+`daily-paper.sqlite3` 只追加记录，通过本机 Web 调度可终止子进程。它冻结已有回测场景，
+在交易日 09:00 使用截至前一收盘的完整 DEV 快照产生今日理论操作，并通过同一
+`run_forward_replay` 内核验证此前到期计划。盘前实际生成时间不会回填为信号日冻结时间，
+因此不冒充 `LIVE_FORWARD` 证明，也不改变任何导出或研究门禁。详见
+[`DAILY_PAPER.md`](DAILY_PAPER.md)。
 
 ## 8. Owner 项目外可选交叉检查
 

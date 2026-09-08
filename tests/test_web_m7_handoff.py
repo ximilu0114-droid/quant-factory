@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from src.backtest.costs import CostConfig
 from src.evaluation.evidence import seal_evidence_bundle
+from src.experiments import ExperimentRegistry, ExperimentStatus
 from src.optimization.m6 import build_artifact_candidates
+from src.optimization.orchestrator import (
+    freeze_optimization_candidate,
+    optimization_result_from_dict,
+)
 from src.strategy_factory.artifact import build_strategy_artifact
 from src.web.services import m7
+from src.web.services import reports as reports_svc
 
 
 def _artifact(period: int):
@@ -44,7 +53,24 @@ def _artifact(period: int):
     )
 
 
-def _sealed_m6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Path, str]:
+def test_campaign_result_cannot_enter_single_family_web_handoff(tmp_path, monkeypatch):
+    run_id, _, _ = _sealed_m6(tmp_path, monkeypatch)
+    original = m7._verified_json
+
+    def load(bundle, name):
+        result = original(bundle, name)
+        if name == "optimization_result.json":
+            result["campaign_identity"] = {"campaign_id": "bound-campaign"}
+        return result
+
+    monkeypatch.setattr(m7, "_verified_json", load)
+    with pytest.raises(m7.M7HandoffError, match="完整历史入口"):
+        m7.load_m6_handoff(run_id)
+
+
+def _sealed_m6(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, scored_rejection: bool = False
+) -> tuple[str, Path, str]:
     root = tmp_path / "m6"
     run_id = "20260829T100000000000_abcdef123456"
     run = root / run_id
@@ -63,11 +89,15 @@ def _sealed_m6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Pa
         "outcomes": [
             {
                 "candidate_id": candidate_id,
+                "attempt_number": index,
                 "status": "success",
                 "train_metrics": {"sharpe": 0.5},
                 "validation_metrics": {"sharpe": 0.4},
+                "objective_value": 0.4,
+                "failed_constraints": [],
+                "reason_code": None,
             }
-            for candidate_id in candidate_ids
+            for index, candidate_id in enumerate(candidate_ids)
         ],
         "stopped_reason": "candidate_budget_exhausted",
         "result_hash": result_hash,
@@ -81,6 +111,65 @@ def _sealed_m6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Pa
             "seed": 7,
         },
     }
+    if scored_rejection:
+        result["outcomes"][-1]["status"] = "rejected"
+        result["outcomes"][-1]["reason_code"] = "hard_constraint_failed"
+        result["ranked_candidate_ids"] = candidate_ids[:1]
+    registry_path = tmp_path / "registry.sqlite3"
+    registry = ExperimentRegistry(registry_path)
+    context = {"run_id": "m6-authorization"}
+    family = registry.register_family(
+        context=context,
+        experiment_type="bounded_parameter_code_optimization",
+        definition={
+            "candidates": [item.candidate.to_dict() for item in candidates],
+            "data_snapshot": result["data_snapshot"],
+            "run_contract": result["run_contract"],
+            "objective": {"metric": "sharpe", "direction": "maximize"},
+        },
+    )
+    family_id = family.family_id
+    result["family_id"] = family_id
+    result_hash = hashlib.sha256(
+        json.dumps(
+            {key: value for key, value in result.items() if key != "result_hash"},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    result["result_hash"] = result_hash
+    for outcome in result["outcomes"]:
+        registry.claim_attempt(
+            context=context,
+            family_id=family_id,
+            attempt_number=outcome["attempt_number"],
+            stage="candidate",
+            payload={"candidate_id": outcome["candidate_id"]},
+        )
+        registry.record_attempt(
+            context=context,
+            family_id=family_id,
+            attempt_number=outcome["attempt_number"],
+            stage="candidate",
+            status=ExperimentStatus(outcome["status"]),
+            payload=outcome,
+        )
+    for rank, candidate_id in enumerate(result["ranked_candidate_ids"], start=1):
+        registry.record_attempt(
+            context=context,
+            family_id=family_id,
+            attempt_number=candidate_ids.index(candidate_id),
+            stage="selection",
+            status=ExperimentStatus.ACCEPTED if rank == 1 else ExperimentStatus.REJECTED,
+            payload={
+                "candidate_id": candidate_id,
+                "rank": rank,
+                "objective": {"metric": "sharpe", "direction": "maximize"},
+                "objective_value": 0.4,
+            },
+        )
+    monkeypatch.setattr(m7.optimize_svc, "EXPERIMENT_REGISTRY_PATH", registry_path)
     catalog = {
         item.candidate.candidate_id: {
             "artifact_hash": artifact.artifact_hash,
@@ -93,6 +182,7 @@ def _sealed_m6(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Pa
     }
     run_manifest = {
         "schema_version": "quantfactory.web-m6-run.v1",
+        "run_id": "m6-authorization",
         "data_snapshot": {
             "snapshot_id": "sealed-dev",
             "manifest_hash": "a" * 64,
@@ -199,6 +289,7 @@ def test_m7_handoff_rebuilds_exact_family_without_locked_capability(
         "start": "2024-07-01",
         "end": "2024-12-31",
     }
+    assert reports_svc._m6_evidence_compatibility(_run)[0] is True
 
 
 def test_m7_handoff_rejects_tampered_or_incomplete_m6(
@@ -210,3 +301,139 @@ def test_m7_handoff_rejects_tampered_or_incomplete_m6(
 
     with pytest.raises(m7.M7HandoffError, match="evidence bundle 校验失败"):
         m7.load_m6_handoff(run_id)
+
+
+def test_m7_handoff_requires_authenticated_family_registry(tmp_path, monkeypatch) -> None:
+    run_id, _run, _recommended = _sealed_m6(tmp_path, monkeypatch)
+    monkeypatch.setattr(m7.optimize_svc, "EXPERIMENT_REGISTRY_PATH", tmp_path / "missing.sqlite3")
+    with pytest.raises(m7.M7HandoffError, match="家族账本"):
+        m7.load_m6_handoff(run_id)
+
+
+def test_m7_counts_scored_candidates_rejected_by_hard_constraints(tmp_path, monkeypatch) -> None:
+    run_id, _run, _recommended = _sealed_m6(tmp_path, monkeypatch, scored_rejection=True)
+    handoff = m7.load_m6_handoff(run_id)
+    assert len(handoff.candidates) == 2
+    assert len(handoff.result["ranked_candidate_ids"]) == 1
+
+
+def test_m7_preserves_verified_human_freeze_and_rejects_stale_handoff(
+    tmp_path, monkeypatch
+) -> None:
+    run_id, run, recommended = _sealed_m6(tmp_path, monkeypatch)
+    handoff = m7.load_m6_handoff(run_id)
+    result = optimization_result_from_dict(
+        json.loads((run / "optimization_result.json").read_text())
+    )
+    freeze_optimization_candidate(
+        result,
+        candidate_id=recommended,
+        approved_by="owner",
+        approval_reference="explicit test approval",
+        experiment_registry=ExperimentRegistry(m7.optimize_svc.EXPERIMENT_REGISTRY_PATH),
+        experiment_context={"run_id": "m6-authorization"},
+    )
+    refreshed = m7.load_m6_handoff(run_id)
+    assert refreshed.recommended_candidate_id == recommended
+    assert refreshed.family_history_hash != handoff.family_history_hash
+    with pytest.raises(m7.M7HandoffError, match="执行前已变化"):
+        asyncio.run(
+            m7.run(job=None, handoff=handoff, settings={}, data_session=None, authorization=None)
+        )
+
+
+@pytest.mark.parametrize("terminal", [None, ExperimentStatus.ERROR, ExperimentStatus.SUCCESS])
+def test_m7_handoff_cannot_hide_other_runs_or_interrupted_trials(
+    tmp_path, monkeypatch, terminal
+) -> None:
+    run_id, run, recommended = _sealed_m6(tmp_path, monkeypatch)
+    result = json.loads((run / "optimization_result.json").read_text())
+    registry = ExperimentRegistry(m7.optimize_svc.EXPERIMENT_REGISTRY_PATH)
+    registry.claim_attempt(
+        context={"run_id": "another-development-run"},
+        family_id=result["family_id"],
+        attempt_number=0,
+        stage="candidate",
+        payload={"candidate_id": recommended},
+    )
+    if terminal is not None:
+        registry.record_attempt(
+            context={"run_id": "another-development-run"},
+            family_id=result["family_id"],
+            attempt_number=0,
+            stage="candidate",
+            status=terminal,
+            payload={"candidate_id": recommended},
+        )
+    with pytest.raises(m7.M7HandoffError, match="家族.*未解释|完整家族"):
+        m7.load_m6_handoff(run_id)
+    assert reports_svc._m6_evidence_compatibility(run)[0] is False
+
+
+def test_m7_cannot_seal_statistics_if_family_changes_during_replay(tmp_path, monkeypatch) -> None:
+    run_id, _run, recommended = _sealed_m6(tmp_path, monkeypatch)
+    handoff = m7.load_m6_handoff(run_id)
+    session = SimpleNamespace(context=SimpleNamespace(snapshot_id="sealed-dev"))
+    monkeypatch.setattr(m7, "require_dev_data_session", lambda *args, **kwargs: session)
+    from src.web.services import backtest as backtest_svc
+
+    monkeypatch.setattr(
+        backtest_svc,
+        "resolve_run_universe",
+        lambda **kwargs: (["000001.SZ"], "named:owner_pool", None),
+    )
+    monkeypatch.setattr(
+        m7.optimize_svc, "universe_manifest", lambda *args: dict(handoff.run_manifest["universe"])
+    )
+    monkeypatch.setattr(m7, "BacktestContext", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(
+        m7,
+        "load_sealed_benchmark_series",
+        lambda *args: SimpleNamespace(optimization_identity=lambda: {"index_code": "000300.SH"}),
+    )
+    monkeypatch.setattr(m7, "M7ReplayPolicy", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(m7, "_M7_ROOT", tmp_path / "must-not-be-published")
+
+    def replay(**kwargs):
+        ExperimentRegistry(m7.optimize_svc.EXPERIMENT_REGISTRY_PATH).claim_attempt(
+            context={"run_id": "concurrent-development"},
+            family_id=str(handoff.result["family_id"]),
+            attempt_number=0,
+            stage="candidate",
+            payload={"candidate_id": recommended},
+        )
+        return {}
+
+    monkeypatch.setattr(m7, "run_m7_artifact_replay", replay)
+    settings = {
+        "capacity_aums": [1_000_000],
+        "participation_rates": [0.1],
+        "minimum_fill_ratio": 0.5,
+        "maximum_capacity_return_degradation": 0.1,
+        "cost_stress_multiplier": 2.0,
+        "maximum_perturbation_return_degradation": 0.1,
+        "maximum_allowed_improvement": 0.1,
+        "n_resamples": 100,
+        "expected_block_length": 2.0,
+        "confidence_level": 0.95,
+        "trading_days_per_year": 244,
+        "seed": 7,
+        "pbo_blocks": 4,
+        "pbo_selection_metric": "sharpe",
+        "pbo_max_combinations": 100,
+        "maximum_family_reality_check_p_value": 0.05,
+        "maximum_pbo_probability": 0.5,
+        "minimum_deflated_sharpe_probability": 0.95,
+        "max_total_replays": 100,
+    }
+    with pytest.raises(m7.M7HandoffError, match="家族.*未解释|完整家族"):
+        asyncio.run(
+            m7.run(
+                job=SimpleNamespace(send_log=AsyncMock(), send_progress=AsyncMock()),
+                handoff=handoff,
+                settings=settings,
+                data_session=session,
+                authorization=None,
+            )
+        )
+    assert not m7._M7_ROOT.exists()

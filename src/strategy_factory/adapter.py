@@ -8,9 +8,13 @@ from src.backtest.signals import ClassStrategy, ExprStrategy, FuncStrategy
 from src.strategy_factory.artifact import (
     StrategyArtifact,
     StrategyArtifactError,
+    strategy_artifact_from_dict,
     validate_strategy_parameters,
 )
 from src.strategy_factory.validator import (
+    ast_check,
+    check_class_signature,
+    check_function_signature,
     get_strategy_class_name,
     validate_expr,
     validate_factor_func,
@@ -22,6 +26,8 @@ def instantiate_strategy_artifact(
     artifact: StrategyArtifact,
     *,
     parameters: Mapping[str, object] | None = None,
+    strict_runtime_policy=None,
+    state_contract: str | None = None,
 ):
     """Revalidate frozen code and adapt it to ``DailyBacktestRunner``.
 
@@ -30,6 +36,11 @@ def instantiate_strategy_artifact(
     """
     if not isinstance(artifact, StrategyArtifact):
         raise TypeError("artifact 必须是 StrategyArtifact")
+    strategy_artifact_from_dict(artifact.to_dict())
+    if state_contract not in (None, "STATELESS_VERIFIED") or (
+        state_contract is not None and strict_runtime_policy is None
+    ):
+        raise StrategyArtifactError("unsupported or unconfined state contract")
     normalized = validate_strategy_parameters(artifact, parameters)
     contract = artifact.contract
     if artifact.form == "expr":
@@ -40,18 +51,32 @@ def instantiate_strategy_artifact(
             artifact.code,
             top_n=contract.selection_count,
             rebalance_every_sessions=contract.rebalance_every_sessions,
+            strict_runtime_policy=strict_runtime_policy,
         )
     elif artifact.form == "func":
-        validation = validate_factor_func(artifact.code)
+        if strict_runtime_policy is None:
+            validation = validate_factor_func(artifact.code)
+        else:
+            validation = ast_check(artifact.code, allow_strategy_class=False)
+            if validation.ok:
+                validation = check_function_signature(artifact.code, "factor_func")
         if not validation.ok:
             raise StrategyArtifactError(f"StrategyArtifact func 复验失败: {validation.error}")
         strategy = FuncStrategy(
             artifact.code,
             top_n=contract.selection_count,
             rebalance_every_sessions=contract.rebalance_every_sessions,
+            strict_runtime_policy=strict_runtime_policy,
         )
     else:
-        validation = validate_full_strategy(artifact.code)
+        if strict_runtime_policy is None:
+            validation = validate_full_strategy(artifact.code)
+        else:
+            validation = ast_check(artifact.code, allow_strategy_class=True)
+            if validation.ok:
+                validation = check_class_signature(
+                    artifact.code, get_strategy_class_name(artifact.code)
+                )
         if not validation.ok:
             raise StrategyArtifactError(f"StrategyArtifact class 复验失败: {validation.error}")
         class_name = (
@@ -65,6 +90,8 @@ def instantiate_strategy_artifact(
             rebalance_every_sessions=contract.rebalance_every_sessions,
             selection_count=contract.selection_count,
             constructor_params=normalized,
+            strict_runtime_policy=strict_runtime_policy,
+            state_contract=state_contract,
         )
     strategy.strategy_artifact = artifact
     strategy.strategy_parameters = normalized

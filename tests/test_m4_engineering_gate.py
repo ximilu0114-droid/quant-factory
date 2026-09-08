@@ -137,6 +137,21 @@ def test_registry_change_after_proof_fails_closed(tmp_path: Path) -> None:
         )
 
 
+def test_posthoc_only_execution_ledger_cannot_pass_engineering_gate(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(ExperimentRegistry, "claim_attempt", lambda _self, **_kwargs: None)
+    registry, family_id, nested, proof = _evidence(tmp_path)
+
+    with pytest.raises(M4GateError, match="执行前原子记账"):
+        evaluate_m4_engineering_gate(
+            experiment_registry=registry,
+            family_id=family_id,
+            nested_walk_forward=nested,
+            isolation_proof=proof,
+        )
+
+
 def test_family_and_logical_isolation_identity_mismatch_fail_closed(tmp_path: Path) -> None:
     registry, family_id, nested, proof = _evidence(tmp_path)
 

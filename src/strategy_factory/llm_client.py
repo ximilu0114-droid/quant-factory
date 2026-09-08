@@ -519,6 +519,8 @@ class MiniMaxClient(LLMClient):
             raise RuntimeError(f"MiniMax API 调用失败: {type(exc).__name__}") from None
         content = response.choices[0].message.content
         if not isinstance(content, str) or not content.strip():
+            if getattr(response.choices[0], "finish_reason", None) == "length":
+                raise RuntimeError("MiniMax 生成长度不足，未返回完整策略")
             raise RuntimeError("MiniMax API 返回空 content")
         return LLMResponse(
             content=content,

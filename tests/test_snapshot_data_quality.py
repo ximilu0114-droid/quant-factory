@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 from cli import data as data_cli
-from src.data_access import DataAccessDenied, DateWindow, DevDataSession
+from src.data_access import AccessPurpose, DataAccessDenied, DateWindow, DevDataSession
 from src.data_access.session import VerifiedRawParquetShard
 from src.data_layer.data_quality import (
     M1DataQualityError,
@@ -38,7 +38,9 @@ class _FakeSealedSession(DevDataSession):
         manifest_hash: str = SHA,
     ) -> None:
         object.__setattr__(self, "gateway", None)
-        object.__setattr__(self, "context", SimpleNamespace(snapshot_id=snapshot_id))
+        object.__setattr__(
+            self, "context", SimpleNamespace(snapshot_id=snapshot_id, purpose=AccessPurpose.DEMO)
+        )
         object.__setattr__(self, "window", WINDOW)
         object.__setattr__(
             self,
@@ -317,7 +319,7 @@ def test_quality_report_rejects_legacy_session_before_table_read(tmp_path: Path)
     qlib.mkdir()
     legacy = DevDataSession(
         gateway=SimpleNamespace(),
-        context=SimpleNamespace(snapshot_id="legacy"),
+        context=SimpleNamespace(snapshot_id="legacy", purpose=AccessPurpose.DEMO),
         window=WINDOW,
         raw_permit=SimpleNamespace(snapshot_manifest_hash=None),
         qlib_permit=SimpleNamespace(snapshot_manifest_hash=None),

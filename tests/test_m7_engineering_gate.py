@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 
 import numpy as np
@@ -28,6 +29,16 @@ from src.anti_overfit.perturbation import (
 
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _seal(report):
+    payload = report.to_dict()
+    for key in ("report_hash", "research_ready", "blockers"):
+        payload.pop(key)
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return replace(report, report_hash=_hash(encoded))
 
 
 def _returns() -> pd.DataFrame:
@@ -116,7 +127,7 @@ def _capacity():
         universe_hash=_hash("universe"),
         scenario_hash=scenario_hash,
     )
-    return CapacitySurfaceReport(
+    report = CapacitySurfaceReport(
         candidate_id="candidate-a",
         baseline_aum=1_000.0,
         aum_grid=(1_000.0, 2_000.0),
@@ -128,6 +139,7 @@ def _capacity():
         slices=(CapacitySurfaceSlice(scenario=scenario, capacity=capacity),),
         report_hash=_hash("surface"),
     )
+    return _seal(report)
 
 
 def _evidence():
@@ -197,17 +209,43 @@ def test_declared_statistical_threshold_failure_is_blocked() -> None:
     assert "m7_development_gate_failed" in report.blockers
 
 
+@pytest.mark.parametrize("kind", ["family", "pbo", "perturbation", "capacity"])
+def test_changed_report_content_cannot_reuse_original_evidence_hash(kind: str) -> None:
+    family, pbo, perturbation, capacity = _evidence()
+    changes = {
+        "family": {"family_statistics": replace(family, family_reality_check_p_value=0.5)},
+        "pbo": {"pbo": replace(pbo, probability_of_backtest_overfitting=0.5)},
+        "perturbation": {"perturbation": replace(perturbation, baseline_return=0.5)},
+        "capacity": {"capacity_surface": replace(capacity, replay_count=9)},
+    }
+    with pytest.raises(M7GateError, match="report_hash"):
+        _evaluate(**changes[kind])
+
+
+def test_capacity_subreport_hash_must_match_even_when_surface_hash_is_valid() -> None:
+    capacity = _capacity()
+    changed = replace(capacity.slices[0].capacity, capacity_status="LOWER_BOUND_ONLY")
+    surface = _seal(replace(capacity, slices=(replace(capacity.slices[0], capacity=changed),)))
+
+    with pytest.raises(M7GateError, match="report_hash"):
+        _evaluate(capacity_surface=surface)
+
+
 def test_incomplete_capacity_bracket_is_indeterminate() -> None:
     capacity = _capacity()
-    lower_bound = replace(
-        capacity.slices[0].capacity,
-        capacity_status="LOWER_BOUND_ONLY",
-        first_ineligible_aum=None,
-        supported_aum_lower_bound=2_000.0,
+    lower_bound = _seal(
+        replace(
+            capacity.slices[0].capacity,
+            capacity_status="LOWER_BOUND_ONLY",
+            first_ineligible_aum=None,
+            supported_aum_lower_bound=2_000.0,
+        )
     )
-    capacity = replace(
-        capacity,
-        slices=(replace(capacity.slices[0], capacity=lower_bound),),
+    capacity = _seal(
+        replace(
+            capacity,
+            slices=(replace(capacity.slices[0], capacity=lower_bound),),
+        )
     )
     report = _evaluate(capacity_surface=capacity)
 

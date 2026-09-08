@@ -45,6 +45,7 @@ from src.data_layer.benchmark import load_sealed_benchmark_series
 from src.data_layer.data_quality import assess_sealed_snapshot_quality
 from src.data_layer.index_universe import load_point_in_time_index_universe
 from src.evaluation.metrics import compute_metrics
+from src.experiments.campaign import LockedExposureRequest
 from src.strategy_factory.adapter import instantiate_strategy_artifact
 from src.strategy_factory.artifact import (
     StrategyArtifact,
@@ -685,6 +686,22 @@ class LockedStrategyBacktestEvaluator:
         for field, value in expected.items():
             if getattr(request, field) != value:
                 raise LockedStrategyAdapterError(f"request.{field} 与冻结执行包不一致")
+
+    def validate_campaign_request(
+        self, request: LockedEvaluationRequest, exposure: LockedExposureRequest
+    ) -> None:
+        """Validate all frozen inputs and the full read window without opening data."""
+        self._validate_request(request)
+        if not isinstance(exposure, LockedExposureRequest):
+            raise LockedStrategyAdapterError("exposure 必须是 LockedExposureRequest")
+        physical_window = DateWindow(
+            self._package.window.start - timedelta(days=self._package.warmup_days),
+            self._package.window.end,
+        )
+        if exposure.window != physical_window:
+            raise LockedStrategyAdapterError("campaign exposure 必须精确覆盖 warm-up 与评分窗口")
+        if exposure.artifact_hash != self._package.strategy_artifact.artifact_hash:
+            raise LockedStrategyAdapterError("campaign exposure 与冻结 strategy artifact 不一致")
 
     def _resolve_universe(self, session, blockers, detailed):
         package = self._package

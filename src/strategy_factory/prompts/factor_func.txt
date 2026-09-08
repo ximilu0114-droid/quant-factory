@@ -10,7 +10,7 @@
 def factor_func(df: pd.DataFrame) -> pd.Series:
     """
     df: MultiIndex (datetime, instrument) 的 DataFrame
-        包含字段：$open, $high, $low, $close, $volume, $amount, $change, $factor, $turnover_rate, $pe, $pb
+        可用字段：$open, $high, $low, $close, $volume, $amount
     返回：pd.Series, 同样的 MultiIndex，值是因子值
           因子值越大，越值得买入
     """
@@ -19,12 +19,27 @@ def factor_func(df: pd.DataFrame) -> pd.Series:
 
 ## 约束
 
-1. 只能用 pandas / numpy / scipy 基础操作
+1. 使用 pandas 基础时间序列操作即可：groupby、transform、pct_change、rolling、shift、mean、std、rank、where、fillna、reindex；不要使用 scipy、np.polyfit、reorder_levels、机器学习或拟合多项式
 2. 不能 import 网络/文件 IO/外部 API
 3. 不能修改 df
-4. 必须正确处理 NaN（用 .fillna() 或 .dropna()）
+4. 返回 Series 的索引必须与 df.index 完全一致，包括行数与顺序；不能 dropna 后少返回行，不能只返回每只股票的最后一个值。使用 reindex(df.index) 对齐后处理 NaN
 5. 调仓频率、持有上限和选股数量属于策略，必须在 contract 中声明；平台不会替策略决定
 6. `selection_count` 不得超过 {top_n}
+7. 各股票的时间序列必须分开计算；优先 groupby(level='instrument').transform(...)，不要 groupby.apply 后改变索引层数；禁止负 shift、bfill 或居中 rolling
+8. 不添加任务没有要求的拟合、过滤器和条件；不把日期或特定股票写死在代码中
+
+下面展示保持索引的合法写法（窗口只是示例，请按用户思路确定）：
+```python
+import pandas as pd
+def factor_func(df):
+    close = df['$close']
+    momentum = close.groupby(level='instrument').pct_change(periods=20, fill_method=None)
+    returns = close.groupby(level='instrument').pct_change(periods=1, fill_method=None)
+    volatility = returns.groupby(level='instrument').transform(lambda s: s.rolling(20, min_periods=20).std())
+    score = momentum / (volatility + 0.000001)
+    return score.reindex(df.index).fillna(0.0)
+```
+该示例的 max_signal_lookback_sessions 至少为 21，因 20 日变化需要 21 个价格点。
 
 ## 输出格式（严格 JSON）
 

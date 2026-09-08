@@ -35,6 +35,11 @@ from src.evaluation.evidence import (
     read_verified_evidence_artifact,
     verify_evidence_bundle,
 )
+from src.experiments.campaign import locked_exposure_receipt_from_dict
+from src.locked_evaluator import (
+    locked_evaluation_receipt_from_dict,
+    signed_locked_evaluation_request_from_dict,
+)
 from src.strategy_factory.artifact import (
     StrategyArtifact,
     StrategyArtifactError,
@@ -56,7 +61,8 @@ from .lifecycle import (
     CandidateLifecycleRegistry,
     CandidateLifecycleState,
     CandidateStage,
-    required_evidence_keys,
+    LifecycleError,
+    validate_evidence_keys,
 )
 
 EXPORT_MANIFEST_NAME = "export_manifest.json"
@@ -626,6 +632,14 @@ def verify_export_approval(
         "external_execution_contract_hash": verified.execution_contract_hash,
         "known_limitations_hash": verified.known_limitations_hash,
     }
+    campaign_hash = state.evidence_hashes[CandidateStage.ENGINEERING_VALID.value].get(
+        "campaign_binding_hash"
+    )
+    if campaign_hash is not None:
+        packaged = verified.manifest["lifecycle_evidence"][CandidateStage.ENGINEERING_VALID.value]
+        if packaged.get("campaign_binding_hash") != campaign_hash:
+            raise ExportPackageError("campaign binding missing or changed in export package")
+        expected["campaign_binding_hash"] = campaign_hash
     if dict(approval) != expected:
         raise ExportPackageError("EXPORT_APPROVED 签名证据与导出包不一致")
     events = lifecycle_registry.events(verified.candidate_id)
@@ -742,7 +756,82 @@ def _resolve_and_validate_claims(
     for key, expected in contract_claims.items():
         if claims.get(key) != expected:
             raise ExportPackageError(f"evidence claim 与导出合同/干净复验不一致: {key}")
+    if "campaign_binding_hash" in expected_lifecycle:
+        _validate_campaign_archive(raw_locators["campaign_binding_hash"], bundles, lifecycle_state)
     return claims
+
+
+def _validate_campaign_archive(locator, bundles, state):
+    """Require the full hash-linked public chain, not a copied approval hash alone."""
+    if locator.relative_path is None or locator.json_path != ("binding_hash",):
+        raise ExportPackageError("campaign binding locator 必须指向完整 archive 的 binding_hash")
+    archive = _strict_json_bytes(
+        read_verified_evidence_artifact(bundles[locator.bundle_label], locator.relative_path),
+        "campaign archive",
+    )
+    if set(archive) != {
+        "binding",
+        "binding_hash",
+        "campaign_m7_report",
+        "exposure_receipt",
+        "signed_owner_request",
+        "locked_receipt",
+    }:
+        raise ExportPackageError("campaign export archive 缺少完整公开证据链")
+    engineering = state.evidence_hashes[CandidateStage.ENGINEERING_VALID.value]
+    research = state.evidence_hashes[CandidateStage.RESEARCH_CANDIDATE.value]
+    locked = state.evidence_hashes[CandidateStage.LOCKED_OOS_PASS.value]
+    binding = archive["binding"]
+    if (
+        not isinstance(binding, Mapping)
+        or content_hash(binding) != engineering["campaign_binding_hash"]
+        or archive["binding_hash"] != engineering["campaign_binding_hash"]
+    ):
+        raise ExportPackageError("campaign archived binding 内容不匹配")
+    expected = {
+        "candidate_id": state.candidate_id,
+        "artifact_hash": engineering["m5_strategy_artifact_hash"],
+        "m6_result_hash": engineering["m6_optimization_result_hash"],
+        "m7_gate_hash": engineering["m7_engineering_report_hash"],
+        "protocol_hash": research["sealed_protocol_hash"],
+    }
+    if any(binding.get(key) != value for key, value in expected.items()):
+        raise ExportPackageError("campaign archive 与 lifecycle candidate/stage 证据不一致")
+    m7 = archive["campaign_m7_report"]
+    certified = binding.get("schema_version") == "quantfactory.certified-batch-promotion-review.v1"
+    if certified:
+        from .certified_batch import verify_archived_certified_batch_review
+
+        try:
+            verify_archived_certified_batch_review(binding, m7, bundles)
+        except (ValueError, RuntimeError, KeyError, TypeError) as exc:
+            raise ExportPackageError("certified batch archive invalid: " + str(exc)) from None
+    elif (
+        not isinstance(m7, Mapping)
+        or m7.get("report_hash") != binding["m7_report_hash"]
+        or content_hash({k: v for k, v in m7.items() if k != "report_hash"})
+        != binding["m7_report_hash"]
+    ):
+        raise ExportPackageError("campaign archive 缺少原完整 M7 report")
+    if not certified and not set(m7["campaign_evidence"]["bundle_hashes"]).issubset(
+        {bundle.manifest_hash for bundle in bundles.values()}
+    ):
+        raise ExportPackageError("campaign export 缺少完整历史 M6 evidence bundles")
+    try:
+        exposure = locked_exposure_receipt_from_dict(archive["exposure_receipt"])
+        owner = signed_locked_evaluation_request_from_dict(archive["signed_owner_request"])
+        receipt = locked_evaluation_receipt_from_dict(archive["locked_receipt"])
+    except (ValueError, RuntimeError, TypeError) as exc:
+        raise ExportPackageError(f"campaign archived public chain invalid: {exc}") from None
+    if (
+        content_hash(exposure.to_dict()) != locked["campaign_locked_receipt_hash"]
+        or exposure.event_hash != locked["campaign_locked_exposure_hash"]
+        or exposure.signed_request.document.content_hash != locked["campaign_locked_request_hash"]
+        or owner.request.campaign_exposure_request_hash != locked["campaign_locked_request_hash"]
+        or receipt.request_hash != owner.request.request_hash
+        or receipt.receipt_hash != locked["locked_oos_result_hash"]
+    ):
+        raise ExportPackageError("campaign archived Locked/owner/exposure hashes mismatch")
 
 
 def _resolve_json_hash(bundle: SealedEvidenceBundle, locator: EvidenceLocator) -> str:
@@ -947,11 +1036,10 @@ def _parse_lifecycle_evidence(value: object) -> dict[str, dict[str, str]]:
             raw_claims, Mapping
         ):
             raise ExportPackageError("lifecycle_evidence stage/claims 非法")
-        required = required_evidence_keys(stage)
-        if set(raw_claims) != required:
-            raise ExportPackageError(
-                f"lifecycle_evidence {stage.value} 必须精确包含 {sorted(required)}"
-            )
+        try:
+            validate_evidence_keys(stage, raw_claims)
+        except LifecycleError as exc:
+            raise ExportPackageError(str(exc)) from None
         result[stage.value] = {
             str(key): sha256(item, f"lifecycle_evidence.{stage.value}.{key}")
             for key, item in raw_claims.items()

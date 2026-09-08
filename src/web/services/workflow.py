@@ -102,9 +102,12 @@ async def summary() -> dict[str, Any]:
                 "universe",
                 "reports",
                 "workbench",
+                "daily",
                 "settings",
             ],
             "allowed_mutations": [
+                "PUT /api/daily/configuration",
+                "POST /api/daily/run",
                 "POST /api/generate",
                 "POST /api/backtest",
                 "POST /api/optimize/artifact-family",

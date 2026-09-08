@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import tempfile
 import zipfile
@@ -34,6 +35,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from src.data_access import DataAccessDenied, DevDataSession, open_runtime_dev_session
 from src.research_protocol import RunAuthorization, RunBlockedError, RunPurpose, authorize_run
+from src.simulation.daily_store import DailySimulationError
 from src.utils.paths import (
     BACKTEST_REPORTS_DIR,
     REPORTS_DIR,
@@ -41,6 +43,7 @@ from src.utils.paths import (
 from src.web import jobs
 from src.web.contracts import (
     CandidateFreezeRequest,
+    DailyTrackingRequest,
     DataSnapshotRequest,
     DemoArtifactOptimizeRequest,
     DemoBacktestRequest,
@@ -56,12 +59,15 @@ from src.web.contracts import (
     ProtocolSealRequest,
     RuntimeSettingsUpdateRequest,
     SignedLifecycleImportRequest,
+    StudioRequest,
+    StudioValidationRetryRequest,
 )
 from src.web.job_registry import PersistentJobError
 from src.web.runtime_config import data_audit_ledger_path
 from src.web.services import (
     backtest as backtest_svc,
 )
+from src.web.services import daily as daily_svc
 from src.web.services import (
     dashboard as dashboard_svc,
 )
@@ -87,6 +93,7 @@ from src.web.services import (
 from src.web.services import (
     strategies as strategies_svc,
 )
+from src.web.services import studio as studio_svc
 from src.web.services import (
     universe as universe_svc,
 )
@@ -104,6 +111,70 @@ def register_routers(app: FastAPI) -> None:
 
     # ============= Dashboard =============
 
+    @app.get("/api/studio/options")
+    async def api_studio_options() -> dict:
+        return await studio_svc.options()
+
+    @app.get("/api/studio/activity/{job_id}")
+    async def api_studio_activity(job_id: str) -> dict:
+        from src.web.services import studio_activity
+
+        if not re.fullmatch(r"[0-9a-f]{64}", job_id):
+            raise HTTPException(404, "任务不存在")
+        history = jobs.get_job_history(job_id)
+        if not history or history["job"]["name"] != "studio":
+            raise HTTPException(404, "任务不存在")
+        return {"activity": await asyncio.to_thread(studio_activity.read, job_id)}
+
+    @app.post("/api/studio/data/check")
+    async def api_studio_data_check(idempotency_key: str = Header(alias="Idempotency-Key")) -> dict:
+        job = await _run_persistent_job(
+            "studio.data_check", {}, idempotency_key, studio_svc.check_data
+        )
+        return {"job_id": job.job_id, "name": job.name}
+
+    @app.post("/api/studio/retry-validation")
+    async def api_studio_retry_validation(
+        payload: StudioValidationRetryRequest,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        try:
+            plan = studio_svc.prepare_validation_retry(payload.source_job_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        job = await _run_persistent_job(
+            "studio", plan, idempotency_key, lambda job: studio_svc.run(job, plan=plan)
+        )
+        return {"job_id": job.job_id, "name": job.name}
+
+    @app.post("/api/studio/data/refresh")
+    async def api_studio_data_refresh(
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        try:
+            job = await data_admin_svc.refresh(idempotency_key=idempotency_key)
+            return {"job_id": job.job_id, "name": job.name}
+        except (ValueError, RuntimeError) as exc:
+            from src.utils.redaction import redact_secrets
+
+            raise HTTPException(422, redact_secrets(exc)) from None
+
+    @app.post("/api/studio/run")
+    async def api_studio_run(
+        payload: StudioRequest,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+    ) -> dict:
+        try:
+            plan = await asyncio.to_thread(studio_svc.prepare, **payload.model_dump())
+        except (ValueError, RuntimeError, DataAccessDenied) as exc:
+            from src.utils.redaction import redact_secrets
+
+            raise HTTPException(422, redact_secrets(exc)) from None
+        job = await _run_persistent_job(
+            "studio", plan, idempotency_key, lambda job: studio_svc.run(job, plan=plan)
+        )
+        return {"job_id": job.job_id, "name": job.name}
+
     @app.get("/api/dashboard")
     async def api_dashboard() -> dict:
         return await dashboard_svc.summary()
@@ -118,6 +189,34 @@ def register_routers(app: FastAPI) -> None:
     async def api_workflow() -> dict:
         """Return the fail-closed seven-stage workbench projection."""
         return await workflow_svc.summary()
+
+    @app.get("/api/daily")
+    async def api_daily() -> dict:
+        try:
+            return await daily_svc.summary()
+        except (DailySimulationError, DataAccessDenied) as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @app.get("/api/daily/options")
+    async def api_daily_options() -> dict:
+        return await daily_svc.options()
+
+    @app.put("/api/daily/configuration")
+    async def api_daily_configure(payload: DailyTrackingRequest) -> dict:
+        try:
+            return await daily_svc.configure(**payload.model_dump())
+        except (OSError, ValueError, DataAccessDenied) as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @app.post("/api/daily/run")
+    async def api_daily_run(idempotency_key: str = Header(alias="Idempotency-Key")) -> dict:
+        try:
+            job = await daily_svc.run(idempotency_key=idempotency_key)
+            return {"job_id": job.job_id, "name": job.name}
+        except DailySimulationError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except PersistentJobError as exc:
+            raise HTTPException(409, str(exc)) from None
 
     # ============= 数据 =============
 

@@ -23,14 +23,24 @@ from src.data_access.fs_safety import (
     assert_trusted_directory_ancestors,
 )
 
+from .campaign import (
+    CampaignError,
+    CampaignLedgerEngine,
+    CampaignRevision,
+    CampaignSnapshot,
+    LockedExposureReceipt,
+    SignedCampaignDocument,
+)
+
 _GENESIS_HASH = "0" * 64
 _FAMILY_EVENT_ATTEMPT = -1
 
 
 class ExperimentStatus(str, Enum):
-    """Terminal status of one family definition or candidate stage."""
+    """Status of one family definition, execution claim, or candidate stage."""
 
     REGISTERED = "registered"
+    STARTED = "started"
     SUCCESS = "success"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
@@ -45,6 +55,10 @@ class ExperimentStatus(str, Enum):
 
 class ExperimentIntegrityError(RuntimeError):
     """The experiment registry is malformed or its hash chain has changed."""
+
+
+class ExperimentBudgetExhaustedError(ExperimentIntegrityError):
+    """The immutable family has consumed its caller-declared execution budget."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,18 +102,29 @@ class ExperimentRegistrySnapshot:
 class ExperimentRegistry:
     """Register immutable families and count successful and failed attempts alike."""
 
-    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        read_only: bool = False,
+        campaign_authority: SignedCampaignDocument | None = None,
+        campaign_trust_policy=None,
+    ) -> None:
         if not isinstance(read_only, bool):
             raise TypeError("read_only 必须是 bool")
         self.read_only = read_only
         self.path = Path(path).expanduser()
         if self.read_only:
             self._prepare_read_only_path()
-            self.verified_snapshot()
         else:
             self._prepare_path()
+        self._campaign = CampaignLedgerEngine(self, campaign_authority, campaign_trust_policy)
+        if self.read_only:
+            self.verified_snapshot()
+        else:
             with self._transaction() as connection:
                 self._create_schema(connection)
+                self._campaign.initialize(connection)
                 self._verify_connection(connection)
             os.chmod(self.path, 0o600)
 
@@ -109,12 +134,31 @@ class ExperimentRegistry:
         context: Mapping[str, Any] | object,
         experiment_type: str,
         definition: Mapping[str, Any],
+        campaign_revision_hash: str | None = None,
     ) -> ExperimentFamily:
         """Create a deterministic family once; exact retries are idempotent."""
         self._require_writable()
         normalized_context = _canonical_mapping(_context_dict(context), "context")
         normalized_type = _required_text(experiment_type, "experiment_type")
         normalized_definition = _canonical_mapping(definition, "definition")
+        if "campaign_binding" in normalized_definition:
+            raise CampaignError("caller cannot self-construct or copy campaign_binding")
+        legacy_family_id = _hash_payload(
+            {
+                "schema_version": "quantfactory.experiment-family.v1",
+                "experiment_type": normalized_type,
+                "definition": normalized_definition,
+            }
+        )
+        revision = None
+        if self._campaign.authority is not None and campaign_revision_hash is None:
+            raise CampaignError(
+                "global campaign authority requires explicit campaign_revision_hash"
+            )
+        if campaign_revision_hash is not None:
+            revision = self.campaign_revision(campaign_revision_hash)
+            self._campaign.validate_context(normalized_context, revision)
+            normalized_definition["campaign_binding"] = self._campaign.binding(revision)
         family_id = _hash_payload(
             {
                 "schema_version": "quantfactory.experiment-family.v1",
@@ -124,6 +168,14 @@ class ExperimentRegistry:
         )
         with self._transaction() as connection:
             self._verify_connection(connection)
+            if (
+                revision is not None
+                and connection.execute(
+                    "SELECT 1 FROM experiment_families WHERE family_id = ?", (legacy_family_id,)
+                ).fetchone()
+                is not None
+            ):
+                raise CampaignError("historical unbound family cannot be retroactively certified")
             existing = connection.execute(
                 "SELECT * FROM experiment_families WHERE family_id = ?",
                 (family_id,),
@@ -163,12 +215,15 @@ class ExperimentRegistry:
                     event.event_hash,
                 ),
             )
-            return ExperimentFamily(
+            family = ExperimentFamily(
                 family_id=family_id,
                 experiment_type=normalized_type,
                 definition=normalized_definition,
                 created_event_hash=event.event_hash,
             )
+            if revision is not None:
+                self._campaign.family_bound(connection, family, revision)
+            return family
 
     def record_attempt(
         self,
@@ -200,11 +255,22 @@ class ExperimentRegistry:
         with self._transaction() as connection:
             self._verify_connection(connection)
             family = connection.execute(
-                "SELECT 1 FROM experiment_families WHERE family_id = ?",
+                "SELECT * FROM experiment_families WHERE family_id = ?",
                 (normalized_family_id,),
             ).fetchone()
             if family is None:
                 raise ExperimentIntegrityError("实验 family 尚未注册")
+            bound_family = _family_from_row(family)
+            binding = bound_family.definition.get("campaign_binding")
+            if binding is not None:
+                revision = self._campaign.revision(connection, binding["campaign_revision_hash"])
+                self._campaign.validate_context(normalized_context, revision)
+                prior = connection.execute(
+                    "SELECT 1 FROM experiment_events WHERE family_id=? AND run_id=? AND attempt_number=? AND status='started'",
+                    (normalized_family_id, normalized_context.get("run_id"), attempt_number),
+                ).fetchone()
+                if prior is None or normalized_status is ExperimentStatus.STARTED:
+                    raise CampaignError("campaign outcomes require a prior atomic execution claim")
             try:
                 return self._append_event(
                     connection,
@@ -220,6 +286,249 @@ class ExperimentRegistry:
                 raise ExperimentIntegrityError(
                     "同一 family/run/attempt/stage 只能记录一次终态结果"
                 ) from exc
+
+    def claim_attempt(
+        self,
+        *,
+        context: Mapping[str, Any] | object,
+        family_id: str,
+        attempt_number: int,
+        stage: str,
+        payload: Mapping[str, Any] | None = None,
+        max_family_size: int | None = None,
+        expected_campaign_head_hash: str | None = None,
+        expected_campaign_history_hash: str | None = None,
+    ) -> ExperimentEvent:
+        """Atomically count and consume a stage before executing its callback.
+
+        An interrupted callback leaves a permanent STARTED event. A retry cannot
+        reopen the same data before discovering a duplicate terminal outcome.
+        """
+        self._require_writable()
+        normalized_context = _canonical_mapping(_context_dict(context), "context")
+        normalized_family_id = _sha256_text(family_id, "family_id")
+        if isinstance(attempt_number, bool) or not isinstance(attempt_number, int):
+            raise TypeError("attempt_number 必须是 int")
+        if attempt_number < 0:
+            raise ValueError("attempt_number 不得为负数")
+        normalized_stage = _required_text(stage, "stage")
+        normalized_payload = _canonical_mapping(payload or {}, "payload")
+        if expected_campaign_head_hash is not None:
+            _sha256_text(expected_campaign_head_hash, "expected_campaign_head_hash")
+        if expected_campaign_history_hash is not None:
+            _sha256_text(expected_campaign_history_hash, "expected_campaign_history_hash")
+            if expected_campaign_head_hash is None:
+                raise CampaignError("history-bound execution claim also requires the global head")
+        if max_family_size is not None and (
+            isinstance(max_family_size, bool)
+            or not isinstance(max_family_size, int)
+            or max_family_size < 1
+        ):
+            raise ValueError("max_family_size 必须是正整数")
+        run_id = _required_text(normalized_context.get("run_id"), "context.run_id")
+        claim_stage = f"{normalized_stage}.started"
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            if expected_campaign_head_hash is not None:
+                self._campaign.require()
+                events = self._campaign._events(connection)
+                head = events[-1].event_hash if events else _GENESIS_HASH
+                if head != expected_campaign_head_hash:
+                    raise CampaignError("execution approval global ledger head changed")
+            family_row = connection.execute(
+                "SELECT * FROM experiment_families WHERE family_id = ?",
+                (normalized_family_id,),
+            ).fetchone()
+            if family_row is None:
+                raise ExperimentIntegrityError("实验 family 尚未注册")
+            if expected_campaign_history_hash is not None:
+                binding = _family_from_row(family_row).definition.get("campaign_binding")
+                if binding is None:
+                    raise CampaignError("history-bound execution claim requires a campaign family")
+                revision = self._campaign.revision(connection, binding["campaign_revision_hash"])
+                families = tuple(
+                    _family_from_row(row)
+                    for row in connection.execute("SELECT * FROM experiment_families")
+                )
+                experiment_events = tuple(
+                    _event_from_row(row)
+                    for row in connection.execute(
+                        "SELECT * FROM experiment_events ORDER BY sequence"
+                    )
+                )
+                snapshot = self._campaign.snapshot(
+                    connection, revision.campaign.campaign_id, families, experiment_events
+                )
+                if snapshot.history_hash != expected_campaign_history_hash:
+                    raise CampaignError("execution approval complete campaign history changed")
+            existing = connection.execute(
+                """
+                SELECT 1 FROM experiment_events
+                WHERE family_id = ? AND run_id = ? AND attempt_number = ?
+                    AND stage IN (?, ?)
+                """,
+                (normalized_family_id, run_id, attempt_number, normalized_stage, claim_stage),
+            ).fetchone()
+            if existing is not None:
+                raise ExperimentIntegrityError(
+                    "同一 family/run/attempt/stage 已开始或完成，禁止重试"
+                )
+            if max_family_size is not None:
+                executions = connection.execute(
+                    """
+                    SELECT DISTINCT run_id, attempt_number FROM experiment_events
+                    WHERE family_id = ? AND event_type = 'attempt'
+                    """,
+                    (normalized_family_id,),
+                ).fetchall()
+                keys = {(row["run_id"], row["attempt_number"]) for row in executions}
+                if (run_id, attempt_number) not in keys and len(keys) >= max_family_size:
+                    raise ExperimentBudgetExhaustedError("实验 family 已达到显式 max_family_size")
+            started = self._append_event(
+                connection,
+                context=normalized_context,
+                family_id=normalized_family_id,
+                event_type="attempt",
+                attempt_number=attempt_number,
+                stage=claim_stage,
+                status=ExperimentStatus.STARTED,
+                payload=normalized_payload,
+            )
+            self._campaign.claim(
+                connection,
+                _family_from_row(family_row),
+                normalized_context,
+                attempt_number,
+                normalized_stage,
+                started,
+            )
+            return started
+
+    def register_campaign(self, signed: SignedCampaignDocument) -> CampaignRevision:
+        """Append an owner-signed root/revision; existing historical trials remain intact."""
+        self._require_writable()
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            families = tuple(
+                _family_from_row(row)
+                for row in connection.execute("SELECT * FROM experiment_families")
+            )
+            return self._campaign.register(connection, signed, families)
+
+    def campaign_revision(self, revision_hash: str) -> CampaignRevision:
+        """Read one verified revision from this authority's ledger."""
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            return self._campaign.revision(connection, revision_hash)
+
+    @property
+    def campaign_authority(self):
+        """Return the independently verified global ledger identity, never an inferred one."""
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            self._campaign.require()
+            return self._campaign.authority
+
+    def assert_family_campaign(self, family_id: str, revision_hash: str | None):
+        """Reject removed, changed, or retroactively invented family campaign binding."""
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            row = connection.execute(
+                "SELECT * FROM experiment_families WHERE family_id=?", (family_id,)
+            ).fetchone()
+            if row is None:
+                raise CampaignError("family not registered")
+            binding = _family_from_row(row).definition.get("campaign_binding")
+            if binding is None and revision_hash is None:
+                return None
+            if binding is None or binding["campaign_revision_hash"] != revision_hash:
+                raise CampaignError("family campaign binding cannot be omitted or changed")
+            return self._campaign.revision(connection, revision_hash)
+
+    def campaign_snapshot(self, campaign_id: str):
+        """Read every campaign family, claim and outcome in one consistent transaction."""
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            families = tuple(
+                _family_from_row(row)
+                for row in connection.execute(
+                    "SELECT * FROM experiment_families ORDER BY family_id"
+                )
+            )
+            events = tuple(
+                _event_from_row(row)
+                for row in connection.execute("SELECT * FROM experiment_events ORDER BY sequence")
+            )
+            return self._campaign.snapshot(connection, campaign_id, families, events)
+
+    def campaign_ledger_events(self):
+        """Return the authenticated global campaign chain, including seen Locked intervals."""
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            self._campaign.require()
+            return self._campaign._events(connection)
+
+    def campaign_snapshot_before_locked_exposure(
+        self,
+        receipt: LockedExposureReceipt,
+        *,
+        expected_history_hash: str,
+    ) -> CampaignSnapshot:
+        """Reconcile sealed M7 history with exactly one final authenticated exposure.
+
+        The current full ledger is verified first. No later global event or
+        changed campaign outcome may be hidden through historical truncation.
+        This read-only reconstruction never releases the permanent exposure.
+        """
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            families = tuple(
+                _family_from_row(row)
+                for row in connection.execute(
+                    "SELECT * FROM experiment_families ORDER BY family_id"
+                )
+            )
+            events = tuple(
+                _event_from_row(row)
+                for row in connection.execute("SELECT * FROM experiment_events ORDER BY sequence")
+            )
+            return self._campaign.snapshot_before_locked(
+                connection, receipt, expected_history_hash, families, events
+            )
+
+    def claim_locked_exposure(self, signed: SignedCampaignDocument):
+        """Permanently reserve signed unseen dates before an independent evaluator reads."""
+        self._require_writable()
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            families = tuple(
+                _family_from_row(row)
+                for row in connection.execute("SELECT * FROM experiment_families")
+            )
+            return self._campaign.claim_locked(connection, signed, families)
+
+    def verify_locked_exposure_receipt(self, receipt):
+        """Authenticate a persistent signed reservation without returning any market data."""
+        with self._transaction() as connection:
+            self._verify_connection(connection)
+            self._campaign.require()
+            if receipt.ledger_id != self._campaign.authority.ledger_id:
+                raise CampaignError("Locked receipt belongs to another global ledger")
+            match = next(
+                (
+                    event
+                    for event in self._campaign._events(connection)
+                    if event.event_hash == receipt.event_hash and event.sequence == receipt.sequence
+                ),
+                None,
+            )
+            if (
+                match is None
+                or match.kind != "locked_exposure"
+                or match.payload != receipt.signed_request.to_dict()
+            ):
+                raise CampaignError("Locked exposure receipt is absent or altered")
+            return receipt.signed_request.document
 
     def verify(self) -> int:
         """Verify the global event chain and family-definition bindings."""
@@ -291,11 +600,11 @@ class ExperimentRegistry:
             )
 
     def attempt_count(self, family_id: str) -> int:
-        """Return all terminal attempt-stage outcomes, including failures."""
+        """Return all execution claims and outcomes, including failures."""
         return len(self.attempts(family_id))
 
     def candidate_count(self, family_id: str) -> int:
-        """Count candidate executions once, excluding follow-up validation stages."""
+        """Count claimed executions once, including interrupted callbacks."""
         attempts = self.attempts(family_id)
         return len({(event.context["run_id"], event.attempt_number) for event in attempts})
 
@@ -479,6 +788,11 @@ class ExperimentRegistry:
                 raise ExperimentIntegrityError("experiment family_id 校验失败")
         if any(event.family_id not in known_family_ids for event in events_by_hash.values()):
             raise ExperimentIntegrityError("experiment event 引用了未注册 family")
+        self._campaign.verify(
+            connection,
+            tuple(events_by_hash.values()),
+            tuple(_family_from_row(row) for row in families),
+        )
         return len(rows)
 
     @staticmethod

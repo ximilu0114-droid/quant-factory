@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from src.evaluation.metrics import compute_metrics
 from src.evaluation.partitioned import (
     MetricPartition,
     PartitionMetricsError,
@@ -125,3 +126,68 @@ def test_same_definition_replays_same_hash(partition: MetricPartition) -> None:
     )
 
     assert first == second
+
+
+def test_full_sample_turnover_matches_account_currency_metrics() -> None:
+    nav, benchmark = _series()
+    trades = [SimpleNamespace(date=nav.index[3], amount=25.0)]
+    report = compute_partitioned_metrics(
+        nav,
+        benchmark=benchmark,
+        partitions=(),
+        trades=trades,
+        risk_free_rate=0.0,
+        trading_days_per_year=244,
+    )
+    expected = compute_metrics(nav, trades=trades, risk_free_rate=0.0)
+    assert report.partitions[0].metrics["turnover"] == pytest.approx(expected.turnover)
+
+
+def test_partition_turnover_is_invariant_to_account_currency_scale() -> None:
+    nav, benchmark = _series()
+    definition = MetricPartition("window_oos", tuple(nav.index[[1, 3, 7]].date))
+    results = []
+    for scale in (1.0, 10_000.0):
+        report = compute_partitioned_metrics(
+            nav * scale,
+            benchmark=benchmark,
+            partitions=(definition,),
+            trades=[SimpleNamespace(date=nav.index[3], amount=25.0 * scale)],
+            risk_free_rate=0.0,
+            trading_days_per_year=244,
+        )
+        item = next(row for row in report.partitions if row.name == "window_oos")
+        results.append(item.metrics["turnover"])
+    assert results[0] == pytest.approx(results[1])
+    # The selected observed balances retain their currency, including the opening level.
+    expected = 25.0 / 2 / nav.iloc[[0, 1, 3, 7]].mean() / (3 / 244)
+    assert results[0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("label", ["nav", "benchmark"])
+@pytest.mark.parametrize("invalid", [-1.0, 0.0, float("inf"), float("nan")])
+def test_invalid_original_levels_cannot_be_hidden_by_rebasing(label, invalid) -> None:
+    nav, benchmark = _series()
+    levels = nav if label == "nav" else benchmark
+    levels[:] = invalid
+    with pytest.raises(PartitionMetricsError, match="有限|大于 0"):
+        compute_partitioned_metrics(
+            nav,
+            benchmark=benchmark,
+            partitions=(),
+            risk_free_rate=0.0,
+            trading_days_per_year=244,
+        )
+
+
+@pytest.mark.parametrize("length", [0, 1])
+def test_partition_metrics_require_an_observed_return(length: int) -> None:
+    nav, benchmark = _series()
+    with pytest.raises(PartitionMetricsError, match="至少"):
+        compute_partitioned_metrics(
+            nav.iloc[:length],
+            benchmark=benchmark.iloc[:length],
+            partitions=(),
+            risk_free_rate=0.0,
+            trading_days_per_year=244,
+        )

@@ -512,10 +512,6 @@ def _classify_market_data_states(
     known = np.zeros(len(quote_df), dtype=bool)
 
     for position, (raw_day, raw_code) in enumerate(zip(dates, codes_index, strict=True)):
-        if valid_open[position] and valid_close[position]:
-            states[position] = int(MarketDataState.ACTIVE)
-            known[position] = True
-            continue
         listed, delisted = lifecycle[str(raw_code)]
         day = pd.Timestamp(raw_day).normalize()
         if listed is not None and day < listed:
@@ -524,6 +520,12 @@ def _classify_market_data_states(
             continue
         if delisted is not None and day >= delisted:
             states[position] = int(MarketDataState.DELISTED)
+            known[position] = True
+            continue
+        # Lifecycle boundaries are authoritative even when a provider/cache
+        # retains apparently valid OHLC on a non-trading security session.
+        if valid_open[position] and valid_close[position]:
+            states[position] = int(MarketDataState.ACTIVE)
             known[position] = True
             continue
         if explicitly_suspended[position]:
@@ -880,6 +882,10 @@ def compute_limit_flags(
     rule_known = official_limit_available | (st_known & listing_rule_known & reference_known)
     unknown_block = ~rule_known if unknown_st_policy == "block" else np.zeros(len(out), dtype=bool)
     unsupported_initial_block = unsupported_ipo_first_day & ~official_limit_available
+    lifecycle_block = np.isin(
+        market_state_codes,
+        (int(MarketDataState.NOT_LISTED), int(MarketDataState.DELISTED)),
+    )
 
     out["is_st"] = daily_st
     out["market_state_code"] = market_state_codes
@@ -898,10 +904,18 @@ def compute_limit_flags(
     out["limit_down"] = close_limit_dn_arr
     # 开盘涨停不能买、开盘跌停不能卖；收盘状态不参与开盘成交判断。
     out["limit_buy"] = (
-        open_limit_up_arr | open_unavailable | unknown_block | unsupported_initial_block
+        open_limit_up_arr
+        | open_unavailable
+        | unknown_block
+        | unsupported_initial_block
+        | lifecycle_block
     )
     out["limit_sell"] = (
-        open_limit_dn_arr | open_unavailable | unknown_block | unsupported_initial_block
+        open_limit_dn_arr
+        | open_unavailable
+        | unknown_block
+        | unsupported_initial_block
+        | lifecycle_block
     )
     # 只有显式 S 事件才能标记已知停牌；无行情且无 S 证据仍由
     # market_state=UNKNOWN_NO_* 保守阻断，不伪造停牌原因。

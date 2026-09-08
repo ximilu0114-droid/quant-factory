@@ -671,6 +671,41 @@ _SAFE_OBJECT_CALLS = _SAFE_OBJECT_ATTRIBUTES - {
     "year",
 }
 
+# pandas treats strings passed to these methods as attribute names and can
+# invoke methods that never appear as ast.Attribute nodes (including eval and
+# file writers). Keep indirect string dispatch narrower than direct calls;
+# time-shifting operations also need their explicit argument checks below.
+_PANDAS_DISPATCH_METHODS = frozenset({"agg", "aggregate", "apply", "transform"})
+_SAFE_PANDAS_DISPATCH_NAMES = frozenset(
+    {
+        "all",
+        "any",
+        "count",
+        "cummax",
+        "cummin",
+        "cumprod",
+        "cumsum",
+        "first",
+        "idxmax",
+        "idxmin",
+        "kurt",
+        "last",
+        "max",
+        "mean",
+        "median",
+        "min",
+        "nunique",
+        "prod",
+        "quantile",
+        "rank",
+        "size",
+        "skew",
+        "std",
+        "sum",
+        "var",
+    }
+)
+
 _BANNED_AST_NODES = (
     ast.AsyncFor,
     ast.AsyncFunctionDef,
@@ -788,8 +823,31 @@ def ast_check(
         | set(imported_symbols)
         | function_names
         | class_names
-        | {"Strategy", "Signal"}
+        | {"Strategy", "Signal", "self"}
     )
+
+    def safe_dispatch_spec(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str) and node.value in _SAFE_PANDAS_DISPATCH_NAMES
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return bool(node.elts) and all(safe_dispatch_spec(item) for item in node.elts)
+        if isinstance(node, ast.Dict):
+            return bool(node.values) and all(safe_dispatch_spec(item) for item in node.values)
+        if isinstance(node, ast.Lambda):
+            return True  # Its entire body is checked by the enclosing AST walk.
+        if isinstance(node, ast.Name):
+            return (
+                node.id in bare_function_names
+                or node.id in _SAFE_DIRECT_CALLS
+                or (node.id in imported_symbols and imported_symbols[node.id] in _SAFE_MODULE_CALLS)
+            )
+        if isinstance(node, ast.Attribute):
+            root, attrs = _attribute_chain(node)
+            return (
+                root in module_aliases
+                and (module_aliases[root], ".".join(attrs)) in _SAFE_MODULE_CALLS
+            )
+        return False
 
     for node in ast.walk(tree):
         if isinstance(node, _BANNED_AST_NODES):
@@ -800,6 +858,8 @@ def ast_check(
                 issues.append("因子函数代码不能定义类")
             if node.name in {"Strategy", "Signal"}:
                 issues.append(f"禁止覆盖保留类名: {node.name}")
+            if node.name in module_aliases or node.name in imported_symbols:
+                issues.append(f"类覆盖受保护导入名称: {node.name}")
             if node.decorator_list or node.keywords:
                 issues.append(f"类 {node.name} 不允许装饰器或 metaclass")
 
@@ -809,6 +869,10 @@ def ast_check(
                 issues.append("函数不允许装饰器")
             if isinstance(node, ast.FunctionDef) and node.name in FORBIDDEN_CALLS:
                 issues.append(f"禁止定义保留函数名: {node.name}")
+            if isinstance(node, ast.FunctionDef) and (
+                node.name in module_aliases or node.name in imported_symbols
+            ):
+                issues.append(f"函数覆盖受保护导入名称: {node.name}")
 
         if isinstance(node, ast.Name) and node.id.startswith("__"):
             issues.append(f"禁止使用名称: {node.id}")
@@ -821,6 +885,23 @@ def ast_check(
 
         if isinstance(node, ast.arg) and node.arg.startswith("__"):
             issues.append(f"禁止使用参数名: {node.arg}")
+        elif isinstance(node, ast.arg) and node.arg in protected_names:
+            arguments = parents.get(node)
+            function = parents.get(arguments)
+            positional = (
+                [*arguments.posonlyargs, *arguments.args]
+                if isinstance(arguments, ast.arguments)
+                else []
+            )
+            is_method_self = (
+                node.arg == "self"
+                and isinstance(function, ast.FunctionDef)
+                and isinstance(parents.get(function), ast.ClassDef)
+                and bool(positional)
+                and positional[0] is node
+            )
+            if not is_method_self:
+                issues.append(f"参数覆盖受保护名称: {node.arg}")
 
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value:
             issues.append("字符串不能包含双下划线反射名称")
@@ -836,6 +917,19 @@ def ast_check(
             if rebound:
                 issues.append(f"禁止覆盖受保护名称: {', '.join(sorted(rebound))}")
 
+        if isinstance(node, ast.NamedExpr):
+            rebound = _assigned_names(node.target) & protected_names
+            if rebound:
+                issues.append(f"禁止覆盖受保护名称: {', '.join(sorted(rebound))}")
+
+        if isinstance(node, ast.ExceptHandler) and node.name in protected_names:
+            issues.append(f"异常变量覆盖受保护名称: {node.name}")
+
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name in protected_names:
+            issues.append(f"模式匹配覆盖受保护名称: {node.name}")
+        if isinstance(node, ast.MatchMapping) and node.rest in protected_names:
+            issues.append(f"模式匹配覆盖受保护名称: {node.rest}")
+
         if isinstance(node, (ast.For, ast.comprehension)):
             rebound = _assigned_names(node.target) & protected_names
             if rebound:
@@ -843,6 +937,18 @@ def ast_check(
 
         if isinstance(node, ast.Attribute):
             root, attrs = _attribute_chain(node)
+            if node.attr in _PANDAS_DISPATCH_METHODS:
+                parent = parents.get(node)
+                if not isinstance(parent, ast.Call) or parent.func is not node:
+                    issues.append(f"{node.attr} 分派方法必须直接调用以校验其参数")
+            if isinstance(node.ctx, ast.Store) and not (
+                (root == "self" and len(attrs) == 1)
+                or (
+                    root not in module_aliases
+                    and node.attr in {"name", "names", "index", "columns"}
+                )
+            ):
+                issues.append(f"禁止覆盖对象方法或模块属性: {'.'.join(attrs)}")
             if any(attr.startswith("_") or attr in FORBIDDEN_ATTRS for attr in attrs):
                 issues.append(f"禁止访问属性: {'.'.join(attrs)}")
                 continue
@@ -899,6 +1005,24 @@ def ast_check(
                     for keyword in node.keywords
                     if keyword.arg is not None
                 }
+                if method in _PANDAS_DISPATCH_METHODS:
+                    dispatch = keyword_values.get("func") or (node.args[0] if node.args else None)
+                    if dispatch is None and method in {"agg", "aggregate"}:
+                        # pandas named aggregation: output=(column, callable).
+                        named = [value for key, value in keyword_values.items() if key != "axis"]
+                        dispatch_ok = bool(named) and all(
+                            isinstance(value, ast.Tuple)
+                            and len(value.elts) == 2
+                            and safe_dispatch_spec(value.elts[1])
+                            for value in named
+                        )
+                    else:
+                        dispatch_ok = dispatch is not None and safe_dispatch_spec(dispatch)
+                    if not dispatch_ok:
+                        issues.append(
+                            f"{method} 分派只允许显式数值算子或已校验函数；"
+                            "禁止动态方法名、I/O、eval 和间接时间位移"
+                        )
                 if method in {"shift", "diff", "pct_change"}:
                     period_node = keyword_values.get("periods") or (
                         node.args[0] if node.args else None
@@ -1003,6 +1127,7 @@ import json
 import math
 import pickle
 import sys
+import types
 try:
     import resource
 except ImportError:
@@ -1020,7 +1145,7 @@ except ImportError:
 payload = pickle.loads(sys.stdin.buffer.read())
 nonce = payload["nonce"]
 
-if resource is not None:
+if resource is not None and not payload.get("strict_os_confinement"):
     def lower_soft_limit(kind, requested):
         current_soft, current_hard = resource.getrlimit(kind)
         target = requested
@@ -1044,11 +1169,17 @@ if resource is not None:
 
 allowed_imports = {"pandas", "numpy", "scipy", "scipy.stats"}
 real_import = builtins.__import__
+trusted_import_objects = {}
 
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0 or name not in allowed_imports:
         raise ImportError(f"import not allowed: {name}")
-    return real_import(name, globals, locals, fromlist, level)
+    module = real_import(name, globals, locals, fromlist, level)
+    trusted_import_objects[id(module)] = module
+    for member in fromlist or ():
+        value = getattr(module, member)
+        trusted_import_objects[id(value)] = value
+    return module
 
 safe_builtins = {
     "__build_class__": builtins.__build_class__,
@@ -1099,6 +1230,7 @@ namespace = {
     "Strategy": Strategy,
     "Signal": Signal,
 }
+platform_namespace_names = set(namespace)
 
 def encode_series(value):
     if not isinstance(value, pd.Series):
@@ -1132,8 +1264,11 @@ def encode_series(value):
 def encode_target(value):
     if not isinstance(value, dict):
         raise TypeError(f"generate_target must return dict, got {type(value).__name__}")
-    if len(value) > 10:
-        raise ValueError("generate_target may select at most 10 instruments")
+    selection_limit = payload.get("selection_limit", 10)
+    if type(selection_limit) is not int or selection_limit < 1:
+        raise ValueError("explicit positive selection limit required")
+    if sum(float(weight) > 0 for weight in value.values()) > selection_limit:
+        raise ValueError("generate_target exceeds declared selection limit")
     target = {}
     total_weight = 0.0
     for key, item in value.items():
@@ -1240,6 +1375,47 @@ def encode_public_instance_state(strategy):
         state[name] = encode_state(value)
     return state
 
+def encode_function_state(function):
+    return {
+        "attributes": encode_state(vars(function)),
+        "defaults": encode_state(function.__defaults__),
+        "keyword_defaults": encode_state(function.__kwdefaults__),
+        "closure": encode_state([
+            cell.cell_contents for cell in (function.__closure__ or ())
+        ]),
+    }
+
+def encode_user_namespace_state():
+    result = {}
+    for name, value in namespace.items():
+        if name in platform_namespace_names:
+            continue
+        if id(value) in trusted_import_objects and trusted_import_objects[id(value)] is value:
+            # Only identities actually returned by the guarded import qualify.
+            # A rebound alias changes this snapshot; arbitrary callables do not
+            # bypass state checking by merely being callable.
+            result[name] = {"trusted_import_identity": id(value)}
+            continue
+        if isinstance(value, types.ModuleType):
+            if value not in (pd, np, scipy, scipy_stats):
+                raise ValueError("unsupported module binding in stateless execution")
+            continue
+        if isinstance(value, types.FunctionType):
+            result[name] = {"function": encode_function_state(value)}
+        elif isinstance(value, type):
+            attributes = {}
+            for key, item in vars(value).items():
+                if key in ("__module__", "__dict__", "__weakref__", "__doc__"):
+                    continue
+                attributes[key] = (
+                    {"function": encode_function_state(item)}
+                    if isinstance(item, types.FunctionType) else encode_state(item)
+                )
+            result[name] = {"class": attributes}
+        else:
+            result[name] = encode_state(value)
+    return result
+
 try:
     compiled = compile(
         payload["code"],
@@ -1248,6 +1424,10 @@ try:
         dont_inherit=True,
     )
     exec(compiled, namespace, namespace)
+    namespace_state = (
+        encode_user_namespace_state()
+        if payload.get("state_contract") == "STATELESS_VERIFIED" else None
+    )
     if payload["mode"] == "factor":
         factor_func = namespace.get(payload["target_name"])
         if not callable(factor_func):
@@ -1258,6 +1438,9 @@ try:
         if not isinstance(strategy_class, type):
             raise ValueError("strategy class was not defined")
         strategy = strategy_class(**payload.get("constructor_params", {}))
+        initial_state = encode_public_instance_state(strategy)
+        if payload.get("state_contract") == "STATELESS_VERIFIED" and payload.get("state"):
+            raise ValueError("stateless execution cannot accept restored strategy state")
         for name, value in payload.get("state", {}).items():
             if not isinstance(name, str) or name.startswith("_"):
                 raise ValueError("strategy state fields must use public names")
@@ -1269,10 +1452,15 @@ try:
             cash=float(payload["cash"]),
         ))
         encoded["state"] = encode_public_instance_state(strategy)
+        if payload.get("state_contract") == "STATELESS_VERIFIED":
+            if encoded["state"] != initial_state:
+                raise ValueError("strategy mutated persistent state under STATELESS_VERIFIED")
     elif payload["mode"] == "snippet":
         encoded = {"kind": "snippet"}
     else:
         raise ValueError(f"unknown execution mode: {payload['mode']}")
+    if namespace_state is not None and encode_user_namespace_state() != namespace_state:
+        raise ValueError("strategy mutated persistent class/function/module state under STATELESS_VERIFIED")
     response = {"nonce": nonce, "ok": True, "result": encoded}
 except BaseException as exc:
     error = f"{type(exc).__name__}: {exc}"
@@ -1419,6 +1607,7 @@ def _run_restricted(
     target_name: str,
     payload: dict,
     timeout: int,
+    strict_runtime_policy=None,
 ):
     if len(code) > 100_000:
         raise RestrictedExecutionError("生成代码超过 100,000 字符限制")
@@ -1433,18 +1622,29 @@ def _run_restricted(
         "code": code,
         "mode": mode,
         "target_name": target_name,
+        "strict_os_confinement": strict_runtime_policy is not None,
     }
     serialized = pickle.dumps(request, protocol=pickle.HIGHEST_PROTOCOL)
 
     with tempfile.TemporaryDirectory(prefix="ai-strategy-") as directory:
         temp_dir = Path(directory).resolve()
         try:
-            completed = _run_child(
-                temp_dir,
-                _WORKER_SOURCE,
-                input_bytes=serialized,
-                timeout=timeout,
-            )
+            if strict_runtime_policy is None:
+                completed = _run_child(
+                    temp_dir, _WORKER_SOURCE, input_bytes=serialized, timeout=timeout
+                )
+            else:
+                from .strict_runtime import StrictRuntimeError, run_strict_child
+
+                try:
+                    completed = run_strict_child(
+                        temp_dir,
+                        _WORKER_SOURCE,
+                        input_bytes=serialized,
+                        policy=strict_runtime_policy,
+                    )
+                except StrictRuntimeError as exc:
+                    raise RestrictedExecutionError(str(exc)) from exc
         except subprocess.TimeoutExpired as exc:
             raise RestrictedExecutionError("受限执行超时") from exc
         except OSError as exc:
@@ -1468,14 +1668,18 @@ def _run_restricted(
     return _decode_worker_result(response)
 
 
-def execute_factor_code(code: str, history, timeout: int = 15):
+def execute_factor_code(code: str, history, timeout: int = 15, *, strict_runtime_policy=None):
     """在受限子进程运行因子函数并返回普通 ``pd.Series``。"""
     return _run_restricted(
         code,
         mode="factor",
         target_name="factor_func",
-        payload={"history": history},
+        payload={
+            "history": history,
+            "state_contract": "STATELESS_VERIFIED" if strict_runtime_policy is not None else None,
+        },
         timeout=timeout,
+        strict_runtime_policy=strict_runtime_policy,
     )
 
 
@@ -1491,8 +1695,17 @@ def execute_strategy_code(
     state: dict | None = None,
     return_state: bool = False,
     timeout: int = 20,
+    strict_runtime_policy=None,
+    state_contract: str | None = None,
+    selection_limit: int = 10,
 ):
     """在受限子进程用显式构造参数实例化并运行完整策略类。"""
+    if state_contract not in (None, "STATELESS_VERIFIED"):
+        raise RestrictedExecutionError("unsupported strategy state contract")
+    if state_contract is not None and strict_runtime_policy is None:
+        raise RestrictedExecutionError("verified stateless contract requires strict OS isolation")
+    if type(selection_limit) is not int or selection_limit < 1:
+        raise RestrictedExecutionError("explicit positive selection limit required")
     normalized_params: dict[str, object] = {}
     for name, value in (constructor_params or {}).items():
         if not isinstance(name, str) or not name.isidentifier() or name.startswith("_"):
@@ -1516,8 +1729,11 @@ def execute_strategy_code(
             "cash": cash,
             "constructor_params": normalized_params,
             "state": state or {},
+            "state_contract": state_contract,
+            "selection_limit": selection_limit,
         },
         timeout=timeout,
+        strict_runtime_policy=strict_runtime_policy,
     )
     if return_state:
         return target, updated_state

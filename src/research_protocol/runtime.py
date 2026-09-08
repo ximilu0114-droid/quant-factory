@@ -7,9 +7,13 @@ payload work or touching market data.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import secrets
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import TypeVar
@@ -21,6 +25,8 @@ from .io import PathLike, from_yaml
 from .paths import default_protocol_path
 from .types import ResearchProtocol
 from .validation import assert_research_ready, assert_valid_protocol
+
+_RESEARCH_AUTHORIZATION_SECRET = secrets.token_bytes(32)
 
 
 class RunMode(str, Enum):
@@ -58,10 +64,12 @@ class RunAuthorization:
     # Exact protocol fields seen by preflight, including an unsealed DEMO draft.
     # This is provenance only and never upgrades a draft to a sealed protocol.
     protocol_provenance_hash: str = ""
+    _research_identity_json: str = field(default="", repr=False)
+    _research_signature: str = field(default="", repr=False, compare=False)
 
     def to_dict(self) -> dict[str, object]:
         """Return the mandatory manifest fragment used by every artifact."""
-        return {
+        result: dict[str, object] = {
             "run_id": self.run_id,
             "requested_run_mode": self.mode,
             "credibility": self.label,
@@ -75,6 +83,62 @@ class RunAuthorization:
             "data_boundary": {"locked_oos_start": self.locked_oos_start},
             "blocked_reasons": [],
         }
+        if self._research_identity_json:
+            result["research_data_certification"] = json.loads(self._research_identity_json)
+            result["authorization_scope"] = "DEV_DATA_ONLY"
+            result["promotion_blockers"] = [
+                "campaign_cross_family_trial_budget_not_certified",
+                "strategy_decision_cutoff_binding_not_certified",
+                "candidate_lifecycle_and_locked_oos_not_authorized",
+            ]
+        return result
+
+
+def _issue_research_authorization(
+    authorization: RunAuthorization, identity: dict[str, object]
+) -> RunAuthorization:
+    """Bind a verifier-issued data scope to this exact process-local authorization."""
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    bound = replace(authorization, _research_identity_json=encoded)
+    signature = hmac.new(
+        _RESEARCH_AUTHORIZATION_SECRET,
+        _research_authorization_bytes(bound),
+        hashlib.sha256,
+    ).hexdigest()
+    return replace(bound, _research_signature=signature)
+
+
+def _research_authorization_bytes(authorization: RunAuthorization) -> bytes:
+    return json.dumps(
+        authorization.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def verify_research_run_authorization(authorization: RunAuthorization) -> dict[str, object]:
+    """Reject constructed, altered, expired, or process-external research grants."""
+    if not isinstance(authorization, RunAuthorization):
+        raise RunBlockedError("研究数据权限必须来自已验证 RunAuthorization")
+    if authorization.label != "RESEARCH" or authorization.mode != RunMode.RESEARCH.value:
+        raise RunBlockedError("不是已认证的 RESEARCH 数据授权")
+    try:
+        expected = hmac.new(
+            _RESEARCH_AUTHORIZATION_SECRET,
+            _research_authorization_bytes(authorization),
+            hashlib.sha256,
+        ).hexdigest()
+        if not authorization._research_signature or not hmac.compare_digest(
+            authorization._research_signature, expected
+        ):
+            raise ValueError("capability signature")
+        identity = json.loads(authorization._research_identity_json)
+        expires_at = datetime.fromisoformat(identity["expires_at"])
+        if expires_at.tzinfo is None or expires_at <= datetime.now(UTC):
+            raise ValueError("expired capability")
+        if identity["evidence_class"] != "PRODUCTION":
+            raise ValueError("non-production evidence")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RunBlockedError("RESEARCH 数据授权未签发、内容被替换或已过期") from exc
+    return identity
 
 
 class RunBlockedError(RuntimeError):
@@ -117,10 +181,9 @@ def authorize_run(
     run_mode = _coerce_mode(mode)
     run_purpose = _coerce_purpose(purpose)
 
-    # These checks intentionally precede protocol I/O. M0 has no accredited
-    # research entry point, so a library caller must not self-grant that status
-    # merely by passing ``research_capable=True``. The flag remains an explicit
-    # denial switch for later phases; it is not an authorization credential.
+    # Ordinary entry points cannot self-grant research authority through a
+    # boolean. The separate owner-signed, certificate-bound data authorization
+    # path is the only issuer; these checks remain before protocol I/O.
     if run_mode is RunMode.RESEARCH:
         if not research_capable:
             raise RunBlockedError("该入口尚未支持 RESEARCH 运行")
@@ -220,10 +283,10 @@ def _assert_date_range_does_not_touch_locked_oos(
     if is_tbd(raw_oos_start):
         return
     locked_oos_start = _parse_date(raw_oos_start, "locked_oos_window.locked_oos_start")
-    for field, requested in (("start", requested_start), ("end", requested_end)):
+    for field_name, requested in (("start", requested_start), ("end", requested_end)):
         if requested is not None and requested >= locked_oos_start:
             raise RunBlockedError(
-                f"{field}={requested.isoformat()} 触及锁定 OOS 起点 "
+                f"{field_name}={requested.isoformat()} 触及锁定 OOS 起点 "
                 f"{locked_oos_start.isoformat()}；禁止自动裁切"
             )
 

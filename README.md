@@ -7,9 +7,9 @@
 
 <p>
   <img alt="Python 3.11" src="https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white">
-  <img alt="Tests 1153 passed" src="https://img.shields.io/badge/tests-1153%20passed-00C896?logo=pytest&logoColor=white">
+  <img alt="Regression suite" src="https://img.shields.io/badge/tests-regression%20suite-00C896?logo=pytest&logoColor=white">
   <img alt="Local only" src="https://img.shields.io/badge/runtime-local--only-5B8FF9?logo=fastapi&logoColor=white">
-  <img alt="Engineering gates M0 to M7 passed" src="https://img.shields.io/badge/engineering-M0--M7%20passed-00A6A6">
+  <img alt="Core engineering contracts tested" src="https://img.shields.io/badge/engineering-core%20contracts%20tested-00A6A6">
   <img alt="Research status demo unverified" src="https://img.shields.io/badge/research-DEMO%20%2F%20UNVERIFIED-F0A202">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-8A63D2"></a>
 </p>
@@ -27,13 +27,18 @@
 <p align="center">
   <img src="docs/assets/quantfactory-workbench.png" alt="QuantFactory 本机研究工作台" width="100%">
   <br>
-  <sub>本机研究工作台；操作入口已开放，研究结论仍由证据门禁决定。</sub>
+  <sub>本机 DEMO 与证据管理工作台；正式研究执行尚未开放。</sub>
 </p>
 
 > [!IMPORTANT]
 > QuantFactory 当前是**单用户、本机运行的研究平台**。它不连接券商、不发送真实订单，
-> Web UI 开放快照发布、协议封存、DEMO 生成/回测、M6/M7、签名晋级、Locked 请求/回执和导出审批。现有快照和结果均为
+> Web UI 提供思路生成、回测、固定轮数 AI 优化和一键数据处理。正式研究证据工具保留在 CLI/SDK。现有快照和结果均为
 > `DEMO / UNVERIFIED`，不能解读为收益承诺或实盘可用证明。
+> 数据认证与执行批准分开核验；签名固定批次、连续账户、完整历史 M7 及晋级证据适配已有工程实现，实际历史数据来源与研究独立性仍未认证。
+
+2026-09-08 新增了[独立性验签与固定批次晋级复核](docs/CERTIFIED_PROMOTION.md)：验真完整
+研究历史、冻结排序第一名、复核 Locked 回执并归档全部原始账本。自写候选通过开发筛选，
+但真实历史来源证据及独立 Locked 结果仍缺失，不能作为正式研究合格策略。
 
 ## Quickstart
 
@@ -48,23 +53,15 @@ conda run -n quant_factory python -B -m cli.web serve \
   --host 127.0.0.1 --port 8000 --open
 ```
 
-快照若由另一个本机审计账本发布，启动时必须显式绑定原账本；平台不会猜测或
-伪造发布凭证：
+打开「策略」，输入思路后点击「生成并回测」，也可以直接让 AI 自己生成；
+回测完成后选择优化轮数，点击「开始自动优化」。数据、成本、股票池和执行校验由后台处理，
+无需填写研究审批表。已有 MiniMax 凭据会自动使用，真实模型失败不会伪装成 mock。
 
-```bash
-conda run -n quant_factory python -B -m cli.web serve \
-  --data-audit-ledger logs/<original-data-audit>.sqlite3
-```
+「数据」集中提供检查数据、更新行情、停止更新；历史成分发现、行情采集和发布自动完成。
+「结果」可重新打开已完成的回测。详细运行规则见 [简化 Web 操作](docs/SIMPLE_WEB.md)。
+每次尝试仍留在原始总账中，AI 只收到训练期反馈；完成固定轮数后才检查保留时段，
+不会把检查结果回灌给 AI 或据此自动宣称研究合格。
 
-已有快照时，打开「AI 工厂」、「日频回测」或「M6 优化」，显式选择快照、
-股票池/历史指数成分、日期、资金和执行参数即可运行。策略文本、快照和完整成本参数
-会进入幂等任务哈希；回测保存真实 HTML 收益报告。M6 只评估预声明的不可变候选，
-产物固定为 `EXPERIMENTAL`，包含收益曲线/HTML 对比报告，并可把完整家族交给 M7。
-旧版 M6 运行如缺少 `candidate_traces.json` 或封存报告，须用当前版本重跑；
-M7 选择器会将这些历史运行标记为不兼容并禁止选择。
-股票池可在 Web 中上传，但每次运行仍必须显式选择。运行环境页支持 API Key
-只写更新（永不回显）；候选晋级采用浏览器本地 Ed25519 签名。Locked OOS 的请求和回执可在
-Web 管理，但 Locked 原始数据只允许独立 evaluator 读取。
 
 ### 2. 发布数据并跑第一次回测
 
@@ -148,18 +145,40 @@ flowchart LR
 
 | 阶段 | 状态 | 当前结论 |
 |---|---|---|
-| M0–M4 | Engineering gate passed | 协议、数据、仿真、指标、实验隔离和 locked 数据边界已失败关闭。 |
-| M5–M7 | Engineering gate passed | AI 生成、受约束优化、反过拟合与容量链路已实现；唯一 locked OOS 评估器已实现，但尚未对真实候选执行。 |
+| M0–M4 | Covered engineering contracts passed | 协议、数据、仿真、指标、签名跨家族总账、单候选执行合同和曝光隔离已有工程验证；真实数据认证与正式 M6/M7 批次证据适配仍未完成。 |
+| M5–M7 | Covered engineering contracts passed | AI 生成、家族内受约束优化、反过拟合与容量链路已有实现；唯一 locked OOS 评估器尚未对真实候选执行。 |
 | M8 | Optional capability | 本机 Web 已覆盖数据发布、协议、生成/回测、M6/M7、签名晋级、Locked 交接、导出审批和安全设置；可选前向观察不作为导出前置条件。 |
-| M9 | Foundation complete | 可重放导出、签名审批和撤销已实现；等待一个真实 research campaign 通过上游门禁。 |
+| M9 | Engineering foundation | 可重放导出、签名审批和撤销已实现；上游工程缺口与真实 campaign 证据仍阻断交付。 |
 
-当前仓库已通过 **1,153 项回归测试**。这代表工程门禁完成度，不代表已经产生研究级策略。
-正式结论必须绑定已封存协议、被接受的数据能力、唯一 locked OOS 和角色分离签名。
+2026-09-05 的[准确性审计](docs/CORRECTNESS_AUDIT.md)在原有 1,153 项测试全部通过后，仍复现并
+修复了回测、策略输入和试验计数缺陷。请以该审计与实际验证输出评估完成度。
+当前真实快照仍未取得研究资格；正式结论必须绑定已封存协议、已验证的数据能力、唯一
+locked OOS 和角色分离签名，不能从“工程测试通过”直接推导。
+
+严格数据认证及签名授权的操作步骤见 [研究流程](docs/RESEARCH_WORKFLOW.md)。该入口核验原始事实
+和授权范围；数据权限不等于策略晋级，普通 DEMO 入口仍不能自行切换到正式研究。
+2026-09-06 新增独立签名的 `cli.research execute-backtest`：实际隔离三种策略形态，
+原子核对 campaign 完整历史并占用试验、注入认证公司行动、重算账本风险。完整合成场景已有
+成交及现金/送转权益。新增 `execute-batch` 将固定候选、完整训练/验证窗口、执行预算及
+评分规则绑定到同一签名，每项完成即持久化账本，失败不会退还试验额度。
+
+持仓期限可由策略决定：`CHRONOLOGICAL_DAILY_NAV` 以逐日已确定净值评分，验证只计连续
+回放的验证段；逐折 OOS 延续真实持仓和待成交订单，不强制期末平仓。签名批次 v2 现支持显式
+连续账户起点与完整历史账本前缀核对；v3 支持从冻结候选准备、签署、执行和复核完整 M7 成本/容量压力网格。
+`prepare-stress-batch → execute-batch → batch-statistics` 已接入既有 M7 聚合评估。
+真实来源认证、研究独立性、持久记忆合同和最终晋级仍需各自证据。
+面向使用者的摘要只展示费用后收益、日胜率、最大回撤及验证状态，完整证据留存可查。
+两条原始 MiniMax 候选的执行故障已修复，固定重放的验证收益分别为 +3.4421% 和 -1.7565%；
+两者均被原标准淘汰，未交付合格策略。原失败记录完整保留，未据此再调参或读取 Locked。
+执行决策与实际结果见 [代理执行记录](docs/DELEGATED_EXECUTION_POLICY.md)。
 
 ## Research Workflow
 
+以下是目标晋级路径，并非当前已经开放的正式研究执行流程。数据认证、执行合同和
+campaign 独立性必须有实际证据；操作步骤见研究流程与 [campaign 总账流程](docs/CAMPAIGN_WORKFLOW.md)。
+
 ```text
-协议草案/封存 → 数据计划/快照发布 → 策略生成 → 日频回测 → M6/M7
+协议草案/封存 → 快照发布与来源认证 → 执行合同与试验累计 → 策略生成 → 日频回测 → M6/M7
              → 候选冻结与角色签名 → 唯一 locked OOS → 策略证据包 → 导出审批
 ```
 
@@ -188,6 +207,11 @@ scripts/             reproducible engineering and replay checks
 |---|---|
 | [`PLAN.md`](docs/PLAN.md) | 权威阶段路线、研究门禁与后续工作 |
 | [`STAGE_STATUS.md`](docs/STAGE_STATUS.md) | M0–M9 的完成状态与剩余 blocker |
+| [`DAILY_PAPER.md`](docs/DAILY_PAPER.md) | 每日操作：交易日 09:00 工作台更新、启用方法与模拟回放 |
+| [`CORRECTNESS_AUDIT.md`](docs/CORRECTNESS_AUDIT.md) | 2026-09-05 准确性、防未来信息与过拟合审计 |
+| [`RESEARCH_WORKFLOW.md`](docs/RESEARCH_WORKFLOW.md) | 原始证据核验与签名数据授权操作 |
+| [`CERTIFIED_BATCH_EXECUTION.md`](docs/CERTIFIED_BATCH_EXECUTION.md) | 固定目录批次、不可退还的执行预算和逐项证据保存 |
+| [`DELEGATED_EXECUTION_POLICY.md`](docs/DELEGATED_EXECUTION_POLICY.md) | 本轮代理执行口径与真实候选运行结果 |
 | [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 组件边界、数据流和信任边界 |
 | [`CORE_INTERFACE_V1.md`](docs/CORE_INTERFACE_V1.md) | 回测、优化、Web 共用的冻结执行合同 |
 | [`PARITY.md`](docs/PARITY.md) | 与外部平台进行逐日账户对账的方法 |

@@ -279,11 +279,13 @@ def test_iterate_registry_counts_baseline_and_failed_candidate(
     assert result.family_id is not None
     attempts = registry.attempts(result.family_id)
     assert [event.status for event in attempts] == [
+        ExperimentStatus.STARTED,
         ExperimentStatus.SUCCESS,
+        ExperimentStatus.STARTED,
         ExperimentStatus.VALIDATION_ERROR,
     ]
-    assert attempts[1].payload["raw_response"] == _BAD_FUNC_CODE
-    assert attempts[1].payload["prompt"]
+    assert attempts[3].payload["raw_response"] == _BAD_FUNC_CODE
+    assert attempts[3].payload["prompt"]
 
 
 def test_iterate_forwards_same_point_in_time_universe_to_baseline_and_candidate(

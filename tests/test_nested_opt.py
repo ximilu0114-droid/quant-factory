@@ -9,7 +9,7 @@ import pytest
 
 from src.backtest.costs import CostConfig
 from src.backtest.runner import Strategy
-from src.data_access import DateWindow, DevDataSession
+from src.data_access import AccessPurpose, DateWindow, DevDataSession
 from src.data_layer.market_calendar import SealedMarketCalendar
 from src.experiments import ExperimentRegistry, TemporalStrategyContract, WalkForwardDesignError
 from src.optimization.nested_opt import (
@@ -35,7 +35,9 @@ def _session(first: date, last: date) -> DevDataSession:
     object.__setattr__(
         session,
         "context",
-        SimpleNamespace(snapshot_id="sealed-snapshot", protocol_hash="a" * 64),
+        SimpleNamespace(
+            snapshot_id="sealed-snapshot", protocol_hash="a" * 64, purpose=AccessPurpose.DEMO
+        ),
     )
     return session
 
@@ -191,7 +193,7 @@ def test_nested_grid_registry_binds_schedule_candidates_and_oos(
     family = next(item for item in registry.families() if item.family_id == result.family_id)
     assert family.definition["schedule"]["schedule_hash"] == result.schedule.schedule_hash
     attempts = registry.attempts(result.family_id)
-    assert len(attempts) == len(result.schedule.folds) * 5
+    assert len(attempts) == len(result.schedule.folds) * 8
     assert any(event.stage.endswith(".oos") for event in attempts)
     assert registry.verify() == len(attempts) + 1
 

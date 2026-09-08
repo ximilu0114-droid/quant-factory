@@ -1,5 +1,24 @@
 """Immutable experiment identity, isolation proof, and attempt accounting."""
 
+from .campaign import (
+    CampaignBudgetExhaustedError,
+    CampaignError,
+    CampaignLedgerAuthority,
+    CampaignLedgerEvent,
+    CampaignRevision,
+    CampaignSnapshot,
+    CampaignTrialClaim,
+    LockedExposureReceipt,
+    LockedExposureRequest,
+    ResearchCampaign,
+    SignedCampaignDocument,
+    campaign_document_from_dict,
+    locked_exposure_receipt_from_dict,
+    research_campaign_from_dict,
+    sign_campaign_document,
+    signed_campaign_document_from_dict,
+    verify_signed_campaign_document,
+)
 from .isolation import (
     IsolationProofError,
     PreFreezeIsolationProof,
@@ -18,6 +37,7 @@ from .nested_walk_forward import (
     evaluate_nested_walk_forward,
 )
 from .registry import (
+    ExperimentBudgetExhaustedError,
     ExperimentEvent,
     ExperimentFamily,
     ExperimentIntegrityError,
@@ -27,6 +47,14 @@ from .registry import (
 )
 
 __all__ = [
+    "CampaignBudgetExhaustedError",
+    "CampaignError",
+    "CampaignLedgerAuthority",
+    "CampaignLedgerEvent",
+    "CampaignRevision",
+    "CampaignSnapshot",
+    "CampaignTrialClaim",
+    "ExperimentBudgetExhaustedError",
     "ExperimentEvent",
     "ExperimentFamily",
     "ExperimentIntegrityError",
@@ -35,6 +63,8 @@ __all__ = [
     "ExperimentStatus",
     "FoldSelectionResult",
     "IsolationProofError",
+    "LockedExposureReceipt",
+    "LockedExposureRequest",
     "M4EngineeringReport",
     "M4GateError",
     "NestedWalkForwardFold",
@@ -42,10 +72,18 @@ __all__ = [
     "NestedWalkForwardSchedule",
     "NoEligibleCandidateError",
     "PreFreezeIsolationProof",
+    "ResearchCampaign",
+    "SignedCampaignDocument",
     "TemporalStrategyContract",
     "WalkForwardDesignError",
     "build_nested_walk_forward_schedule",
     "build_prefreeze_isolation_proof",
+    "campaign_document_from_dict",
     "evaluate_m4_engineering_gate",
     "evaluate_nested_walk_forward",
+    "locked_exposure_receipt_from_dict",
+    "research_campaign_from_dict",
+    "sign_campaign_document",
+    "signed_campaign_document_from_dict",
+    "verify_signed_campaign_document",
 ]

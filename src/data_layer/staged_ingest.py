@@ -26,11 +26,12 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import numpy as np
 import pandas as pd
@@ -289,7 +290,7 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 class _EnvironmentTushareRequestClient:
     """Token-hiding HTTPS adapter used only after the ingest plan is authorized."""
 
-    __slots__ = ("__base_url", "__limiter", "__route_name", "__token")
+    __slots__ = ("__base_url", "__limiter", "__proxy_mode", "__route_name", "__token")
 
     def __init__(
         self,
@@ -298,14 +299,30 @@ class _EnvironmentTushareRequestClient:
         base_url: str,
         route_name: str,
         limiter: _AccountRateLimiter,
+        proxy_mode: str = "system",
     ) -> None:
+        _validate_proxy_mode(proxy_mode)
         self.__token = token
         self.__base_url = base_url
         self.__route_name = route_name
         self.__limiter = limiter
+        self.__proxy_mode = proxy_mode
 
     def __repr__(self) -> str:
         return "<scoped Tushare request client: credentials redacted>"
+
+    @property
+    def transport_identity(self) -> Mapping[str, object]:
+        """Expose the selected non-secret route, never credentials or clients."""
+        return MappingProxyType(
+            {
+                "https_base_url": self.__base_url,
+                "proxy_mode": self.__proxy_mode,
+                "tls_certificate_verification": True,
+                "redirects_allowed": False,
+                "automatic_route_fallback": False,
+            }
+        )
 
     def request(
         self,
@@ -325,9 +342,11 @@ class _EnvironmentTushareRequestClient:
             "params": request_params,
             "fields": fields,
         }
+        # No retry/fallback changes transport. An explicit direct client only
+        # bypasses proxies for its own requests and retains verified HTTPS.
+        transport = {"proxy_mode": "direct"} if self.__proxy_mode == "direct" else {}
         body, status_code, content_type = _post_tushare_json(
-            f"{self.__base_url}/{endpoint.value}",
-            payload,
+            f"{self.__base_url}/{endpoint.value}", payload, **transport
         )
         if self.__token.encode("utf-8") in body:
             raise StagedIngestError("Tushare response 异常回显凭据，拒绝封存")
@@ -566,13 +585,15 @@ def publish_tushare_dev_snapshot_from_environment(
     locked_oos_start: date | str | None,
     index_codes: Iterable[str] = (),
     benchmark_codes: Iterable[str] = (),
+    proxy_mode: str = "system",
 ) -> PublishedDevSnapshot:
     """Use the process environment through a token-hiding scoped adapter."""
+    _validate_proxy_mode(proxy_mode)
     return publish_tushare_dev_snapshot(
         context=context,
         snapshot_store=snapshot_store,
         staging_parent=staging_parent,
-        client_factory=_open_environment_client,
+        client_factory=partial(_open_environment_client, proxy_mode=proxy_mode),
         window=window,
         pool=pool,
         tables=tables,
@@ -718,7 +739,8 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _open_environment_client() -> TushareRequestClient:
+def _open_environment_client(*, proxy_mode: str = "system") -> TushareRequestClient:
+    _validate_proxy_mode(proxy_mode)
     token = os.getenv("TUSHARE_TOKEN", "").strip()
     if not token:
         raise StagedIngestError("TUSHARE_TOKEN 未在进程环境中配置")
@@ -748,6 +770,7 @@ def _open_environment_client() -> TushareRequestClient:
         base_url=base_url,
         route_name=route_name,
         limiter=limiter,
+        proxy_mode=proxy_mode,
     )
     token = ""
     return client
@@ -773,11 +796,19 @@ def _normalize_tushare_api_url(value: object) -> tuple[str, str]:
     return f"https://{parsed.hostname}/dataapi", route_name
 
 
+def _validate_proxy_mode(proxy_mode: str) -> None:
+    if proxy_mode not in {"system", "direct"}:
+        raise StagedIngestError("Tushare proxy_mode 必须显式为 system 或 direct")
+
+
 def _post_tushare_json(
     url: str,
     payload: Mapping[str, object],
+    *,
+    proxy_mode: str = "system",
 ) -> tuple[bytes, int, str]:
     """POST once without redirects or transparent content decoding."""
+    _validate_proxy_mode(proxy_mode)
     encoded = json.dumps(
         dict(payload),
         ensure_ascii=False,
@@ -796,7 +827,10 @@ def _post_tushare_json(
         },
         method="POST",
     )
-    opener = build_opener(_NoRedirectHandler())
+    handlers = [_NoRedirectHandler()]
+    if proxy_mode == "direct":
+        handlers.append(ProxyHandler({}))
+    opener = build_opener(*handlers)
     with opener.open(request, timeout=_HTTP_TIMEOUT_SECONDS) as response:
         status_code = int(response.getcode())
         final_url = response.geturl()
@@ -1167,6 +1201,8 @@ def _capture_plan(
         if provider_response is not None:
             request_metadata["provider_response"] = _provider_response_metadata(provider_response)
             provider_response_body_count += 1
+        if isinstance(client, _EnvironmentTushareRequestClient):
+            request_metadata["transport"] = dict(client.transport_identity)
         if empty_schema_materialized:
             request_metadata["provider_empty_schema"] = {
                 "reported_columns": [],

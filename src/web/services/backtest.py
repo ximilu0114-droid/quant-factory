@@ -117,6 +117,7 @@ async def _run_strategy_backtest(
     strategy_display_name: str | None = None,
     strategy_params: dict[str, Any] | None = None,
     strategy_artifact_hash: str | None = None,
+    prepared_corporate_actions=None,
 ) -> dict:
     """Run and persist one generated strategy through the shared daily kernel."""
     session = require_dev_data_session(data_session, operation="strategy backtest")
@@ -153,6 +154,31 @@ async def _run_strategy_backtest(
         close_cost=0.0013,
         unknown_st_policy=unknown_st_policy,
     )
+    action_kwargs = {}
+    if prepared_corporate_actions is not None:
+        from src.backtest.corporate_action_events import FreshAccountCorporateActionInitialization
+
+        dates = __import__("pandas").DatetimeIndex(ex.quote_df.index.get_level_values("datetime"))
+        sessions = dates[
+            (dates >= __import__("pandas").Timestamp(start))
+            & (dates <= __import__("pandas").Timestamp(end))
+        ]
+        if sessions.empty:
+            raise ValueError("所选时段没有可执行交易日")
+        start = sessions.min().strftime("%Y-%m-%d")
+        corporate_actions = "explicit"
+        action_kwargs = {
+            "explicit_corporate_actions": prepared_corporate_actions.require_complete_instructions(),
+            "dev_factor_revisions": prepared_corporate_actions.revisions,
+            "dev_suspended_action_references": prepared_corporate_actions.suspended_references,
+            "explicit_account_initialization": FreshAccountCorporateActionInitialization(
+                account_start=sessions.min(),
+                initial_cash=init_cash,
+                corporate_action_schedule_hash=prepared_corporate_actions.to_dict()[
+                    "schedule_hash"
+                ],
+            ),
+        }
     runner = DailyBacktestRunner(
         exchange=ex,
         strategy=strategy,
@@ -164,6 +190,7 @@ async def _run_strategy_backtest(
         corporate_action_mode=corporate_actions,  # type: ignore[arg-type]
         max_stale_mark_sessions=max_stale_mark_sessions,
         point_in_time_universe=point_in_time_universe,
+        **action_kwargs,
     )
     result = await asyncio.to_thread(runner.run)
 
@@ -214,14 +241,20 @@ async def _run_strategy_backtest(
         point_in_time_universe=point_in_time_universe,
         strategy_artifact_hash=strategy_artifact_hash,
         strategy_display_name=strategy_display_name,
+        corporate_action_preparation=(
+            prepared_corporate_actions.to_dict() if prepared_corporate_actions is not None else None
+        ),
     )
     rel = str(out_dir.relative_to(REPORTS_DIR))
+    from src.optimization.studio_analysis import training_diagnostics
+
     return {
         "run_id": out_dir.name,
         "report_dir": rel,
         "report_url": f"/reports/{rel}",
         "metrics": metrics_dict,
         "display_name": strategy_display_name or strategy_name,
+        "diagnostics": training_diagnostics(result.daily, metrics_dict),
     }
 
 
@@ -248,6 +281,7 @@ def _save_run(
     point_in_time_universe: PointInTimeIndexUniverse | None = None,
     strategy_artifact_hash: str | None = None,
     strategy_display_name: str | None = None,
+    corporate_action_preparation: dict | None = None,
 ) -> Path:
     """把回测结果完整保存到 reports/backtest/<strategy>/<range>/<run_id>/。"""
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", strategy) is None:
@@ -280,6 +314,8 @@ def _save_run(
         "cost_config": asdict(cost_cfg),
         "data_snapshot": data_identity,
     }
+    if corporate_action_preparation is not None:
+        run_config["corporate_action_preparation"] = corporate_action_preparation
     config_hash = hashlib.sha256(
         json.dumps(run_config, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     ).hexdigest()[:12]
@@ -335,6 +371,8 @@ def _save_run(
         "volume_reference": cost_cfg.volume_reference,
         "volume_participation": cost_cfg.volume_participation,
     }
+    if corporate_action_preparation is not None:
+        summary["blocked_reasons"].append("分红按提供商现金字段情景记账，未计个人账户递延红利税")
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False, default=str),
         encoding="utf-8",

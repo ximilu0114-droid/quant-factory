@@ -11,20 +11,186 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
 from src.data_access import DataPlane, DateWindow, DevDataSession
 from src.data_access.types import is_sha256
-from src.experiments import ExperimentRegistry, ExperimentStatus
+from src.experiments import (
+    ExperimentBudgetExhaustedError,
+    ExperimentRegistry,
+    ExperimentStatus,
+)
+from src.utils.redaction import redact_secrets
 
 
 class OptimizationContractError(ValueError):
     """The optimization definition is incomplete or would weaken isolation."""
+
+
+_ERROR_REASON_LIMIT = 768
+_ERROR_STAGES = frozenset({"evaluation", "train", "validation", "control"})
+_ERROR_CODES = frozenset(
+    {
+        "EVALUATION_CANCELLED",
+        "EVALUATION_TIMEOUT",
+        "EVALUATION_MEMORY_ERROR",
+        "EVALUATION_PERMISSION_ERROR",
+        "EVALUATION_FILE_NOT_FOUND",
+        "EVALUATION_CONTRACT_ERROR",
+        "EVALUATION_TYPE_ERROR",
+        "EVALUATION_VALUE_ERROR",
+        "EVALUATION_OS_ERROR",
+        "EVALUATION_RUNTIME_ERROR",
+        "EVALUATION_FAILED",
+    }
+)
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)([\"']?(?:tushare_token|minimax_api_key|api[_ -]?key|access[_ -]?token|"
+    r"token|secret|password|authorization)[\"']?\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\]}]+)"
+)
+_BARE_SECRET_LABEL = re.compile(r"(?i)\b(?:secret|token|api[_-]?key)[_-][A-Za-z0-9_-]+")
+
+
+def _error_code(error: BaseException) -> str:
+    if not isinstance(error, Exception):
+        return "EVALUATION_CANCELLED"
+    for category, code in (
+        (TimeoutError, "EVALUATION_TIMEOUT"),
+        (MemoryError, "EVALUATION_MEMORY_ERROR"),
+        (PermissionError, "EVALUATION_PERMISSION_ERROR"),
+        (FileNotFoundError, "EVALUATION_FILE_NOT_FOUND"),
+        (OptimizationContractError, "EVALUATION_CONTRACT_ERROR"),
+        (TypeError, "EVALUATION_TYPE_ERROR"),
+        (ValueError, "EVALUATION_VALUE_ERROR"),
+        (OSError, "EVALUATION_OS_ERROR"),
+        (RuntimeError, "EVALUATION_RUNTIME_ERROR"),
+    ):
+        if isinstance(error, category):
+            return code
+    return "EVALUATION_FAILED"
+
+
+def _failure_stage(error: BaseException, contract) -> str:
+    """Read only allowlisted metadata or exact trusted M6 window arguments."""
+    try:
+        metadata = BaseException.__getattribute__(error, "__dict__")
+        stage = metadata.get("evaluation_stage", metadata.get("stage"))
+        if type(stage) is str and stage in _ERROR_STAGES:
+            return stage
+        trace = BaseException.__getattribute__(error, "__traceback__")
+        trusted_file = str(Path(__file__).with_name("m6.py"))
+        for _ in range(64):
+            if trace is None:
+                break
+            frame = trace.tb_frame
+            if (
+                frame.f_code.co_filename == trusted_file
+                and frame.f_code.co_name == "_run_strategy_slice"
+            ):
+                start, end = frame.f_locals.get("start"), frame.f_locals.get("end")
+                if type(start) is str and type(end) is str:
+                    for name in ("train", "validation"):
+                        window = getattr(contract, name + "_window")
+                        if (start, end) == (window.start.isoformat(), window.end.isoformat()):
+                            return name
+            trace = trace.tb_next
+    except BaseException:  # noqa: BLE001 - introspection cannot replace the original exception
+        return "evaluation"
+    return "evaluation"
+
+
+def _redacted_error_text(value: str, additional_secrets: Sequence[str]) -> str:
+    known = tuple(
+        secret
+        for name, secret in os.environ.items()
+        if re.search(r"(?i)(?:token|key|secret|password)", name) and secret
+    ) + tuple(additional_secrets)
+    # Replace complete known values before truncation, including short test or
+    # locally configured credentials that the shared redactor intentionally skips.
+    for secret in sorted(set(known), key=len, reverse=True):
+        value = value.replace(secret, "<redacted>")
+    value = redact_secrets(value)
+    value = _CREDENTIAL_ASSIGNMENT.sub(r"\1<redacted>", value)
+    value = _BARE_SECRET_LABEL.sub("<redacted>", value)
+    value = re.sub(r"(https?://)[^/\s@]+@", r"\1<redacted>@", value)
+    # Quotes, line controls and malformed Unicode must remain JSON/terminal safe.
+    text = value.encode("utf-8", errors="replace").decode("utf-8")
+    return " ".join(
+        "".join(character if character.isprintable() else " " for character in text).split()
+    )
+
+
+def _failure_diagnostic(error: BaseException, contract, additional_secrets=()) -> Mapping:
+    code = _error_code(error)
+    stage = _failure_stage(error, contract)
+    error_type = "Exception"
+    try:
+        name = type.__getattribute__(type(error), "__name__")
+        error_type = re.sub(r"[^A-Za-z0-9_]", "_", _redacted_error_text(name, additional_secrets))[
+            :96
+        ]
+        error_type = error_type or "Exception"
+    except BaseException:  # noqa: BLE001 - failed redaction never exposes an unsafe class name
+        error_type = "Exception"
+    unavailable = False
+    try:
+        reason = _redacted_error_text(str(error), additional_secrets)
+    except BaseException:  # noqa: BLE001 - preserve the original failure, including cancellation
+        reason = "Exception text could not be rendered safely."
+        unavailable = True
+    truncated = len(reason) > _ERROR_REASON_LIMIT
+    reason = reason[: _ERROR_REASON_LIMIT - 1] + "…" if truncated else reason
+    return MappingProxyType(
+        {
+            "schema_version": "quantfactory.optimization-failure.v1",
+            "code": code,
+            "error_type": error_type,
+            "stage": stage,
+            "reason": reason,
+            "reason_truncated": truncated,
+            "reason_unavailable": unavailable,
+        }
+    )
+
+
+def _validated_failure_diagnostic(value: object) -> Mapping:
+    keys = {
+        "schema_version",
+        "code",
+        "error_type",
+        "stage",
+        "reason",
+        "reason_truncated",
+        "reason_unavailable",
+    }
+    if not isinstance(value, Mapping) or set(value) != keys:
+        raise OptimizationContractError("error diagnostic 字段集非法")
+    if (
+        value["schema_version"] != "quantfactory.optimization-failure.v1"
+        or type(value["code"]) is not str
+        or value["code"] not in _ERROR_CODES
+        or type(value["stage"]) is not str
+        or value["stage"] not in _ERROR_STAGES
+        or type(value["error_type"]) is not str
+        or re.fullmatch(r"[A-Za-z0-9_]{1,96}", value["error_type"]) is None
+        or type(value["reason"]) is not str
+        or len(value["reason"]) > _ERROR_REASON_LIMIT
+        or type(value["reason_truncated"]) is not bool
+        or type(value["reason_unavailable"]) is not bool
+    ):
+        raise OptimizationContractError("error diagnostic 类型或边界非法")
+    if any(not character.isprintable() for character in value["reason"]):
+        raise OptimizationContractError("error diagnostic 包含非法控制字符")
+    return MappingProxyType(dict(value))
 
 
 class CandidateKind(str, Enum):
@@ -402,9 +568,19 @@ class CandidateOutcome:
     objective_value: float | None
     failed_constraints: tuple[str, ...]
     reason_code: str | None
+    error: Mapping[str, object] | None = None
+
+    def __post_init__(self) -> None:
+        if self.error is not None:
+            if self.status != ExperimentStatus.ERROR.value or self.reason_code not in (
+                "evaluation_error",
+                "evaluation_cancelled",
+            ):
+                raise OptimizationContractError("error diagnostic 只能绑定 evaluation 失败")
+            object.__setattr__(self, "error", _validated_failure_diagnostic(self.error))
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload = {
             "candidate_id": self.candidate_id,
             "attempt_number": self.attempt_number,
             "status": self.status,
@@ -414,6 +590,9 @@ class CandidateOutcome:
             "failed_constraints": list(self.failed_constraints),
             "reason_code": self.reason_code,
         }
+        if self.error is not None:
+            payload["error"] = dict(self.error)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,14 +606,31 @@ class OptimizationResult:
     result_hash: str
     data_snapshot: Mapping[str, object]
     run_contract: OptimizationRunContract
+    campaign_identity: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         if not is_sha256(self.family_id) or not is_sha256(self.result_hash):
             raise OptimizationContractError("optimization result hash 非法")
         object.__setattr__(self, "data_snapshot", _freeze(dict(self.data_snapshot)))
+        if self.campaign_identity is not None:
+            identity = dict(self.campaign_identity)
+            if (
+                set(identity)
+                != {
+                    "campaign_id",
+                    "campaign_hash",
+                    "revision_hash",
+                    "authority_hash",
+                    "analysis_policy_hash",
+                }
+                or not isinstance(identity["campaign_id"], str)
+                or any(not is_sha256(identity[key]) for key in identity if key != "campaign_id")
+            ):
+                raise OptimizationContractError("campaign_identity 字段或 hash 非法")
+            object.__setattr__(self, "campaign_identity", _freeze(identity))
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload = {
             "schema_version": "quantfactory.bounded-optimization-result.v1",
             "family_id": self.family_id,
             "status": self.status.value,
@@ -448,6 +644,9 @@ class OptimizationResult:
             "frozen": False,
             "promotion_allowed": False,
         }
+        if self.campaign_identity is not None:
+            payload["campaign_identity"] = _thaw(self.campaign_identity)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,11 +686,11 @@ def optimization_result_from_dict(payload: Mapping[str, object]) -> Optimization
         "data_snapshot",
         "run_contract",
     }
-    optional = {"frozen", "promotion_allowed"}
+    optional = {"frozen", "promotion_allowed", "campaign_identity"}
     if (
         not isinstance(payload, Mapping)
         or not required <= set(payload)
-        or set(payload) - required > optional
+        or not set(payload) - required <= optional
     ):
         raise OptimizationContractError("optimization result 字段集非法")
     if payload.get("schema_version") != "quantfactory.bounded-optimization-result.v1":
@@ -535,7 +734,11 @@ def optimization_result_from_dict(payload: Mapping[str, object]) -> Optimization
             "failed_constraints",
             "reason_code",
         }
-        if not isinstance(raw, Mapping) or set(raw) != fields:
+        if (
+            not isinstance(raw, Mapping)
+            or not fields <= set(raw)
+            or not set(raw) - fields <= {"error"}
+        ):
             raise OptimizationContractError("candidate outcome 字段集非法")
         candidate_id = raw["candidate_id"]
         attempt = raw["attempt_number"]
@@ -569,6 +772,7 @@ def optimization_result_from_dict(payload: Mapping[str, object]) -> Optimization
                 objective_value=objective,
                 failed_constraints=tuple(failed),
                 reason_code=reason,
+                error=raw.get("error"),
             )
         )
     if len({item.candidate_id for item in outcomes}) != len(outcomes):
@@ -625,6 +829,7 @@ def optimization_result_from_dict(payload: Mapping[str, object]) -> Optimization
         result_hash=payload["result_hash"],  # type: ignore[arg-type]
         data_snapshot=normalized_snapshot,
         run_contract=contract,
+        campaign_identity=payload.get("campaign_identity"),
     )
     expected_hash = _hash(
         _result_payload(
@@ -636,6 +841,7 @@ def optimization_result_from_dict(payload: Mapping[str, object]) -> Optimization
             stopped_reason=result.stopped_reason,
             data_snapshot=normalized_snapshot,
             contract=result.run_contract,
+            campaign_identity=result.campaign_identity,
         )
     )
     if result.result_hash != expected_hash:
@@ -653,6 +859,7 @@ def _validate_data_contract(
 ) -> dict[str, object]:
     if not isinstance(data_session, DevDataSession):
         raise OptimizationContractError("统一优化必须使用显式 DevDataSession")
+    data_session.assert_strategy_execution_allowed()
     if data_session.context.plane is not DataPlane.DEV:
         raise OptimizationContractError("统一优化不得接收 LOCKED data plane")
     if not data_session.window.contains(contract.train_window) or not data_session.window.contains(
@@ -688,8 +895,9 @@ def _result_payload(
     stopped_reason: str,
     data_snapshot: Mapping[str, object],
     contract: OptimizationRunContract,
+    campaign_identity: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    return {
+    payload = {
         "schema_version": "quantfactory.bounded-optimization-result.v1",
         "family_id": family_id,
         "status": status.value,
@@ -700,6 +908,9 @@ def _result_payload(
         "data_snapshot": dict(data_snapshot),
         "run_contract": contract.to_dict(),
     }
+    if campaign_identity is not None:
+        payload["campaign_identity"] = _thaw(campaign_identity)
+    return payload
 
 
 def run_bounded_optimization(
@@ -714,13 +925,22 @@ def run_bounded_optimization(
     budget: OptimizationBudget,
     experiment_registry: ExperimentRegistry,
     experiment_context: Mapping[str, Any] | object | None = None,
+    campaign_revision_hash: str | None = None,
     control: ControlCallback | None = None,
+    additional_redaction_secrets: Sequence[str] = (),
 ) -> OptimizationResult:
     """Evaluate a predeclared family and recommend one validation-qualified candidate."""
     if not isinstance(experiment_registry, ExperimentRegistry):
         raise OptimizationContractError("M6 必须使用 append-only ExperimentRegistry")
     if not callable(evaluator):
         raise OptimizationContractError("evaluator 必须可调用")
+    if (
+        isinstance(additional_redaction_secrets, (str, bytes))
+        or not isinstance(additional_redaction_secrets, (tuple, list))
+        or any(type(value) is not str or not value for value in additional_redaction_secrets)
+    ):
+        raise OptimizationContractError("additional_redaction_secrets 必须为非空字符串序列")
+    redaction_secrets = tuple(additional_redaction_secrets)
     family_candidates = tuple(candidates)
     if not family_candidates:
         raise OptimizationContractError("candidates 不得为空")
@@ -733,7 +953,29 @@ def run_bounded_optimization(
     if len({(item.metric, item.operator) for item in constraint_tuple}) != len(constraint_tuple):
         raise OptimizationContractError("硬约束不得重复")
     relation_tuple = tuple(parameter_relations)
+    from src.experiments.campaign import CampaignBudgetExhaustedError
+    from src.optimization.campaign_binding import verify_campaign_binding
+
+    revision = verify_campaign_binding(
+        experiment_registry,
+        campaign_revision_hash,
+        data_session=data_session,
+        window=DateWindow(run_contract.train_window.start, run_contract.validation_window.end),
+    )
     data_identity = _validate_data_contract(data_session, run_contract)
+    if revision is not None and (
+        run_contract.benchmark.get("index_code", run_contract.benchmark.get("code"))
+        != revision.campaign.benchmark_id
+        or run_contract.benchmark.get("return_basis") != revision.campaign.benchmark_return_basis
+    ):
+        raise OptimizationContractError("campaign benchmark 与 run contract 不一致")
+    if revision is not None:
+        universe = run_contract.strategy_family.get("universe")
+        if (
+            not isinstance(universe, Mapping)
+            or universe.get("universe_id") != revision.campaign.universe_id
+        ):
+            raise OptimizationContractError("campaign universe 与 run contract 不一致")
     context = data_session.context if experiment_context is None else experiment_context
     definition = {
         "schema_version": "quantfactory.bounded-optimization-family.v1",
@@ -754,6 +996,18 @@ def run_bounded_optimization(
         context=context,
         experiment_type="bounded_parameter_code_optimization",
         definition=definition,
+        campaign_revision_hash=campaign_revision_hash,
+    )
+    campaign_identity = (
+        {
+            "campaign_id": revision.campaign.campaign_id,
+            "campaign_hash": revision.campaign.content_hash,
+            "revision_hash": revision.content_hash,
+            "authority_hash": revision.authority_hash,
+            "analysis_policy_hash": revision.campaign.analysis_policy_hash,
+        }
+        if revision is not None
+        else None
     )
 
     start = time.monotonic()
@@ -784,6 +1038,21 @@ def run_bounded_optimization(
             break
 
         candidate = family_candidates[candidate_index]
+        try:
+            experiment_registry.claim_attempt(
+                context=context,
+                family_id=family.family_id,
+                attempt_number=attempt_number,
+                stage="candidate",
+                payload={"candidate_id": candidate.candidate_id},
+                max_family_size=budget.max_family_size,
+            )
+        except CampaignBudgetExhaustedError:
+            stopped_reason = "campaign_budget_exhausted"
+            break
+        except ExperimentBudgetExhaustedError:
+            stopped_reason = "family_budget_exhausted"
+            break
         decision = control(candidate) if control is not None else HumanControlDecision("continue")
         if not isinstance(decision, HumanControlDecision):
             raise OptimizationContractError("control 必须返回 HumanControlDecision")
@@ -884,8 +1153,10 @@ def run_bounded_optimization(
             )
             if not isinstance(evaluation, CandidateEvaluation):
                 raise OptimizationContractError("evaluator 必须返回 CandidateEvaluation")
-        except Exception as exc:  # noqa: BLE001 - every failure is counted without raw text
+        except BaseException as exc:  # diagnostics never refund claims or swallow cancellation
             failure_count += 1
+            cancelled = not isinstance(exc, Exception)
+            diagnostic = _failure_diagnostic(exc, run_contract, redaction_secrets)
             outcome = CandidateOutcome(
                 candidate_id=candidate.candidate_id,
                 attempt_number=attempt_number,
@@ -894,17 +1165,24 @@ def run_bounded_optimization(
                 validation_metrics={},
                 objective_value=None,
                 failed_constraints=(),
-                reason_code="evaluation_error",
+                reason_code="evaluation_cancelled" if cancelled else "evaluation_error",
+                error=diagnostic,
             )
             outcomes.append(outcome)
-            experiment_registry.record_attempt(
-                context=context,
-                family_id=family.family_id,
-                attempt_number=attempt_number,
-                stage="candidate",
-                status=ExperimentStatus.ERROR,
-                payload={**outcome.to_dict(), "error_type": type(exc).__name__},
-            )
+            try:
+                experiment_registry.record_attempt(
+                    context=context,
+                    family_id=family.family_id,
+                    attempt_number=attempt_number,
+                    stage="candidate",
+                    status=ExperimentStatus.ERROR,
+                    payload={**outcome.to_dict(), "error_type": diagnostic["error_type"]},
+                )
+            except BaseException:
+                if not cancelled:
+                    raise
+            if cancelled:
+                raise
             continue
 
         if time.monotonic() - start > budget.max_wallclock_seconds:
@@ -1031,6 +1309,7 @@ def run_bounded_optimization(
         stopped_reason=stopped_reason,
         data_snapshot=data_identity,
         contract=run_contract,
+        campaign_identity=campaign_identity,
     )
     return OptimizationResult(
         family_id=family.family_id,
@@ -1042,6 +1321,7 @@ def run_bounded_optimization(
         result_hash=_hash(payload),
         data_snapshot=data_identity,
         run_contract=run_contract,
+        campaign_identity=campaign_identity,
     )
 
 

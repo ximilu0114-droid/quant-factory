@@ -289,6 +289,52 @@ def _workspace_names(parent: Path) -> list[str]:
     return sorted(item.name for item in parent.iterdir() if item.name.startswith(".ingest-"))
 
 
+def test_real_client_transport_is_bound_to_new_provenance_without_changing_body_schema(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_post(url, payload, *, proxy_mode):
+        assert url.startswith("https://api.waditu.com/dataapi/")
+        assert proxy_mode == "direct"
+        endpoint = TushareEndpoint(payload["api_name"])
+        params = {**payload["params"], "fields": payload["fields"]}
+        frame = (
+            _calendar_frame(params)
+            if endpoint == TushareEndpoint.TRADE_CAL
+            else _daily_frame(params)
+        )
+        body = json.dumps(
+            {"code": 0, "data": {"fields": list(frame.columns), "items": frame.values.tolist()}}
+        ).encode()
+        return body, 200, "application/json"
+
+    monkeypatch.setattr(staged_ingest, "_post_tushare_json", fake_post)
+    monkeypatch.setattr(staged_ingest._AccountRateLimiter, "wait", lambda _: None)
+    client = staged_ingest._EnvironmentTushareRequestClient(
+        token="synthetic-token-not-real",
+        base_url="https://api.waditu.com/dataapi",
+        route_name="http://api.waditu.com/dataapi",
+        limiter=staged_ingest._AccountRateLimiter(tmp_path / "rate.state"),
+        proxy_mode="direct",
+    )
+    published = _publish(tmp_path=tmp_path, client=client)
+    entries = [entry for entry in published.manifest.entries if entry.root_id == "raw"]
+    assert len(entries) == 2
+    for entry in entries:
+        assert dict(entry.request["transport"]) == dict(client.transport_identity)
+        assert set(entry.request["provider_response"]) == {
+            "format",
+            "storage",
+            "metadata_key",
+            "body_sha256",
+            "body_size",
+            "http_status",
+            "content_type",
+            "request_hash",
+        }
+    # Full immutable manifest and existing raw-body validators already ran in publication.
+    assert "synthetic-token-not-real" not in str(published.manifest.to_dict())
+
+
 def test_publish_minimal_snapshot_keeps_one_response_per_request_provenance_and_cleans_workspace(
     tmp_path: Path,
 ) -> None:

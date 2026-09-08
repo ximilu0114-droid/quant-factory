@@ -1,114 +1,76 @@
 # QuantFactory ResearchProtocol (PLAN §7 M0)
 # name: default
-# version: 0.0.0 (unsealed draft)
-# content_hash: ""
-# created_at: ""
-# author: ""
+# version: 0.0.0
+# content_hash:
+# parent_content_hash:
+# created_at:
+# author:
 #
-# 此文件是 ResearchProtocol 的"出生证明"。普通 DEMO 回测的 start/end
-# 每次运行自行选择，不设置 locked OOS；只有正式研究批次才需要预先填写
-# 完整 train/valid/locked 分区。封存后分区不可修改，换窗口必须新建或 clone
-# 批次。回测内核已按 ADR-0001 确认为 self_built；其余研究范围和数值门禁
-# 仍未决，因此本协议 is_decided() = False。
-# 已被开发过程见过的 legacy 历史数据永远只能用于 DEMO，不能追溯标为
-# untouched OOS 或封存快照。
-#
-# TBD-USER 决策项（每个正式研究批次在封存前填写）：
-#   1. asset_scope            A 股资产范围与排除规则
-#   2. default_universe       兼容字段名；实义为本批次股票池
-#   3. benchmark              本批次基准（代码 + 是否全收益指数）
-#   4. single_name_weight_cap 单票权重上限（0~1）
-#   5. turnover_cap           日 / 年换手上限
-#   6. liquidity_floor        最低日成交额 + 最大成交参与率
-#   7. locked_oos_window      该正式批次完整 train/valid/locked 分区 + 最低有效样本量
-# Web 范围已确认为 local_only，不再是未决研究参数。
-#
-# 维护建议：修改本文件后用 ``cli.protocol`` 重写并重算 hash；不要
-# 手改 content_hash / version 字段。
-
-# ============= 正式研究批次 TBD-USER 决策 =============
-
-backtest_kernel: self_built        # ADR-0001；Qlib 仅负责数据/特征层
-asset_scope: TBD-USER              # 例：A 股普通股/排除哪些板块
-default_universe: TBD-USER         # 兼容字段名；非平台默认值
-
+# Immutable record: do not edit a sealed file in place. Create a child version
+# through ``python -m cli.protocol revise`` so version and hashes remain auditable.
+ai_locked_oos_blocked: true
+asset_scope: TBD-USER
+author: ''
+backtest_kernel: self_built
 benchmark:
-  code: TBD-USER                   # 例 "000300.SH"（沪深300）
-  total_return: TBD-USER           # True=全收益指数, False=价格指数
-  risk_free_code: TBD-USER         # 例 "ZERO" 或无风险收益率序列
-
+  code: TBD-USER
+  risk_free_code: TBD-USER
+  total_return: TBD-USER
 capital_policy:
-  initial_capital_source: per_run_explicit  # 每次模拟显式记录，不询问全局 AUM
   capacity_sweep_required: true
-gross_exposure_cap: TBD-USER        # 总仓位上限（0~1）
-
-single_name_weight_cap: TBD-USER    # 0~1
-
-turnover_cap:
-  daily_max: TBD-USER               # 0~1
-  annual_max: TBD-USER              # 0~1
-
-liquidity_floor:
-  min_avg_daily_amount: TBD-USER    # 元
-  max_participation_rate: TBD-USER  # 0~1
-
-locked_oos_window:                  # 仅正式研究批次填写，封存后不可改
-  train_start: TBD-USER
-  train_end: TBD-USER
-  valid_end: TBD-USER
-  locked_oos_start: TBD-USER
-  locked_oos_end: TBD-USER
-  min_effective_n: TBD-USER
-
-web_deployment_scope: local_only  # 已确认：仅本机回环访问
-
-# ============= 已硬性确认的约束（PLAN §1.2 / §7 M0） =============
-
-name: default
-version: 0.0.0
-content_hash: ""
-parent_content_hash: ""
-created_at: ""
-author: ""
-
-tushare_credit_limit: 2100         # 积分上限（白名单强制）
-no_short: true                      # 无做空
-no_leverage: true                   # 无杠杆
-ai_locked_oos_blocked: true         # AI 不得接触锁定测试集
-shadow_no_real_orders: true         # 影子验证不下单
-
-# ============= 已硬性确认的具体规则 =============
-
-cost:                               # PLAN §6.3 成本模型；1 bp = 0.01%
+  initial_capital_source: per_run_explicit
+content_hash: ''
+cost:
   commission_bps: TBD-USER
   commission_min: TBD-USER
-  stamp_tax_bps: TBD-USER
-  transfer_fee_bps: TBD-USER
-  slippage_bps: TBD-USER
   impact_enabled: TBD-USER
+  slippage_bps: TBD-USER
+  stamp_tax_bps: TBD-USER
   stress_multiplier: TBD-USER
-
-execution:                          # PLAN §7 M2 时序
-  signal_decision_time: TBD-USER
+  transfer_fee_bps: TBD-USER
+created_at: ''
+default_universe: TBD-USER
+execution:
   execution_time: TBD-USER
+  signal_decision_time: TBD-USER
   strategy_timing_source: strategy_artifact
-
-trial_budget:                       # PLAN §7 M6 试验预算
-  max_candidates: TBD-USER
-  max_wallclock_seconds: TBD-USER
-  max_family_size: TBD-USER
-
-promotion_gate:                     # PLAN §7 M7 晋级硬门禁
-  min_wf_robustness: TBD-USER
-  min_cpcv_ci_low: TBD-USER
-  max_holm_p_adjusted: TBD-USER
-  min_param_plateau: TBD-USER
-  min_locked_oos_effective_n: TBD-USER
-  significance_alpha: TBD-USER
-  min_statistical_power: TBD-USER
-
-human_approval:                     # 人工审批与项目责任边界
-  freeze_requires_signature: true
+gross_exposure_cap: TBD-USER
+human_approval:
   export_requires_signature: true
+  external_fidelity_validation_required: false
+  freeze_requires_signature: true
   internal_forward_observation_required: false
-  external_fidelity_validation_required: false  # 实盘/外部忠实度验证属于项目外 owner 流程
+liquidity_floor:
+  max_participation_rate: TBD-USER
+  min_avg_daily_amount: TBD-USER
+locked_oos_window:
+  locked_oos_end: TBD-USER
+  locked_oos_start: TBD-USER
+  min_effective_n: TBD-USER
+  train_end: TBD-USER
+  train_start: TBD-USER
+  valid_end: TBD-USER
+name: default
+no_leverage: true
+no_short: true
+parent_content_hash: ''
+promotion_gate:
+  max_holm_p_adjusted: TBD-USER
+  min_cpcv_ci_low: TBD-USER
+  min_locked_oos_effective_n: TBD-USER
+  min_param_plateau: TBD-USER
+  min_statistical_power: TBD-USER
+  min_wf_robustness: TBD-USER
+  significance_alpha: TBD-USER
+shadow_no_real_orders: true
+single_name_weight_cap: TBD-USER
+trial_budget:
+  max_candidates: TBD-USER
+  max_family_size: TBD-USER
+  max_wallclock_seconds: TBD-USER
+turnover_cap:
+  annual_max: TBD-USER
+  daily_max: TBD-USER
+tushare_credit_limit: 2100
+version: 0.0.0
+web_deployment_scope: local_only

@@ -195,6 +195,8 @@ async def parameter_plateau(
         data_session: 由上层授权并覆盖回测区间的 DEV 数据会话
         seed: 随机种子
     """
+    if isinstance(data_session, DevDataSession):
+        data_session.assert_strategy_execution_allowed()
     if not specs:
         raise ValueError("specs 不能为空")
     if not pool:

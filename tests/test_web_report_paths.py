@@ -190,7 +190,8 @@ def test_report_inventory_includes_m6_html_and_validation_metrics(
     assert payload["inventory"]["m7_runs"] == 0
     assert payload["runs"][0]["kind"] == "m6"
     assert payload["runs"][0]["total_return"] == 0.12
-    assert payload["runs"][0]["m7_evidence_complete"] is True
+    # A set of sealed files without authenticated family executions cannot enter M7.
+    assert payload["runs"][0]["m7_evidence_complete"] is False
     assert asyncio.run(reports.find_html("optimize/m6_orchestrated/run-1")) == str(
         m6 / "report.html"
     )

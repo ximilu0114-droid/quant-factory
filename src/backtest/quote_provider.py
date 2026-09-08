@@ -71,6 +71,7 @@ class FileQuoteProvider:
     ) -> None:
         if not isinstance(data_session, DevDataSession):
             raise DataAccessDenied("FileQuoteProvider 缺少 DEV data session")
+        data_session.assert_strategy_execution_allowed()
         requested_window = DateWindow(
             pd.Timestamp(start_time).date(),
             pd.Timestamp(end_time).date(),
@@ -155,6 +156,7 @@ class FileQuoteProvider:
 
     def build_quote_df(self) -> pd.DataFrame:
         """构造 Qlib 期望的 quote_df，并在整个读取期间锁定数据源。"""
+        self.data_session.assert_strategy_execution_allowed()
         verified_root = self.data_session.qlib_root()
         if verified_root != self.provider_uri:
             raise DataAccessDenied("Qlib root 与已授权 session 不一致")

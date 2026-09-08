@@ -21,6 +21,15 @@ from .io import (
     write_draft,
 )
 from .paths import PROTOCOLS_DIR, default_protocol_path, ensure_dirs, protocol_path
+from .research_authorization import (
+    ResearchRunRequest,
+    SignedResearchRunRequest,
+    authorize_research_run,
+    research_run_request_from_dict,
+    sign_research_run_request,
+    signed_research_run_request_from_dict,
+    verify_signed_research_run_request,
+)
 from .runtime import (
     RunAuthorization,
     RunBlockedError,
@@ -28,6 +37,7 @@ from .runtime import (
     RunPurpose,
     authorize_run,
     execute_authorized,
+    verify_research_run_authorization,
 )
 from .types import (
     TBD_USER_FIELDS,
@@ -70,10 +80,12 @@ __all__ = [
     "ProtocolValidationError",
     "ProtocolVersionError",
     "ResearchProtocol",
+    "ResearchRunRequest",
     "RunAuthorization",
     "RunBlockedError",
     "RunMode",
     "RunPurpose",
+    "SignedResearchRunRequest",
     "TrialBudget",
     "TurnoverCap",
     "ValidationIssue",
@@ -81,6 +93,7 @@ __all__ = [
     "assert_research_ready",
     "assert_valid_protocol",
     "assign_version",
+    "authorize_research_run",
     "authorize_run",
     "bump_version",
     "compute_content_hash",
@@ -94,7 +107,12 @@ __all__ = [
     "protocol_from_dict",
     "protocol_path",
     "read_yaml_mapping",
+    "research_run_request_from_dict",
+    "sign_research_run_request",
+    "signed_research_run_request_from_dict",
     "to_yaml",
     "validate_protocol",
+    "verify_research_run_authorization",
+    "verify_signed_research_run_request",
     "write_draft",
 ]

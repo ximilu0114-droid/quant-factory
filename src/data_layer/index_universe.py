@@ -14,7 +14,7 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 
-from src.data_access import DataAccessDenied, DevDataSession
+from src.data_access import DataAccessDenied, DateWindow, DevDataSession
 
 _A_SHARE_CODE_RE = re.compile(r"^[0-9]{6}\.(SH|SZ|BJ)$")
 _INDEX_CODE_RE = re.compile(r"^[A-Z0-9]{3,16}\.[A-Z0-9]{2,8}$")
@@ -72,6 +72,7 @@ class PointInTimeIndexUniverse:
 
     index_code: str
     snapshots: tuple[IndexConstituentSnapshot, ...]
+    authorized_window: DateWindow | None = None
 
     def __post_init__(self) -> None:
         index_code = str(self.index_code).strip().upper()
@@ -88,6 +89,12 @@ class PointInTimeIndexUniverse:
         observed_months = sorted({_month_ordinal(item.effective_date) for item in snapshots})
         if any(current - previous > 1 for previous, current in pairwise(observed_months)):
             raise IndexUniverseError("指数成分日程缺少连续月度快照")
+        window = self.authorized_window
+        if window is not None:
+            if not isinstance(window, DateWindow):
+                raise TypeError("authorized_window 必须是 DateWindow")
+            if snapshots[-1].effective_date.date() > window.end:
+                raise IndexUniverseError("指数成分日程越出 data session 授权窗口")
         object.__setattr__(self, "index_code", index_code)
         object.__setattr__(self, "snapshots", snapshots)
 
@@ -154,6 +161,9 @@ class PointInTimeIndexUniverse:
             ),
             "research_ready": self.research_ready,
             "research_blockers": list(self.research_blockers),
+            "authorized_window": (
+                self.authorized_window.to_dict() if self.authorized_window is not None else None
+            ),
         }
 
     def assert_research_ready(self) -> None:
@@ -164,6 +174,10 @@ class PointInTimeIndexUniverse:
     def snapshot_on(self, day: str | pd.Timestamp) -> IndexConstituentSnapshot:
         """Return the latest constituent snapshot effective on or before ``day``."""
         requested = _normalize_day(day, "day")
+        if self.authorized_window is not None and not (
+            self.authorized_window.start <= requested.date() <= self.authorized_window.end
+        ):
+            raise IndexUniverseError("指数成分查询越出 data session 授权窗口")
         eligible = [item for item in self.snapshots if item.effective_date <= requested]
         if not eligible:
             raise IndexUniverseError(
@@ -268,6 +282,18 @@ def load_point_in_time_index_universe(
     if selected.empty:
         raise IndexUniverseError(f"所选 DEV snapshot 不含 {normalized_index} 的成分")
 
+    # Shards may span the entire DEV snapshot while this session is narrowed to
+    # a training fold. Expose only membership usable inside that fold, retaining
+    # the latest prior snapshot solely to seed its first effective membership.
+    window = data_session.window
+    eligible_dates = selected["trade_date"].le(pd.Timestamp(window.start))
+    first_date = (
+        selected.loc[eligible_dates, "trade_date"].max()
+        if eligible_dates.any()
+        else pd.Timestamp(window.start)
+    )
+    selected = selected.loc[selected["trade_date"].between(first_date, pd.Timestamp(window.end))]
+
     snapshots = tuple(
         IndexConstituentSnapshot(
             effective_date=trade_date,
@@ -275,7 +301,11 @@ def load_point_in_time_index_universe(
         )
         for trade_date, group in selected.groupby("trade_date", sort=True)
     )
-    return PointInTimeIndexUniverse(index_code=normalized_index, snapshots=snapshots)
+    return PointInTimeIndexUniverse(
+        index_code=normalized_index,
+        snapshots=snapshots,
+        authorized_window=window,
+    )
 
 
 def _validate_monthly_request_coverage(shards: tuple[object, ...]) -> None:

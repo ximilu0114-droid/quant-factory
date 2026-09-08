@@ -379,7 +379,7 @@ def strategy_artifact_from_dict(payload: Mapping[str, object]) -> StrategyArtifa
     _validate_parameter_contract(
         artifact.form,
         artifact.code,
-        dict(artifact.contract.parameter_constraints),
+        _thaw_json(artifact.contract.parameter_constraints),
         max_lookback=artifact.contract.max_signal_lookback_sessions,
         selection_count=artifact.contract.selection_count,
     )

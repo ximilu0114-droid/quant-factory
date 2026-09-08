@@ -4,27 +4,34 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#071019" />
-  <title>QuantFactory — 研究工作流</title>
+  <title>QuantFactory — 策略实验室</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/vendor/phosphor/regular/style.css" />
   <link rel="stylesheet" href="/static/style.css?v=20260828-ai-factory2" />
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+  <link rel="stylesheet" href="/static/daily.css?v=20260908-daily" />
+  <link rel="stylesheet" href="/static/studio.css?v=20260908-9" />
 </head>
 <body>
   <div class="app">
     <aside class="sidebar" aria-label="应用导航">
-      <a href="#workflow" class="brand" aria-label="QuantFactory 工作流">QF</a>
+      <a href="#studio" class="brand" aria-label="QuantFactory 工作流">QF</a>
 
       <nav class="nav" aria-label="主要功能">
-        <a href="#workflow" class="nav-item" data-panel="workflow" aria-label="研究工作流" title="研究工作流">
-          <i class="ph ph-stack-simple" aria-hidden="true"></i><span class="nav-label">工作流</span>
+        <a href="#studio" class="nav-item" data-panel="studio" aria-label="策略实验室" title="策略实验室">
+          <i class="ph ph-stack-simple" aria-hidden="true"></i><span class="nav-label">策略</span>
         </a>
-        <button class="nav-item rail-menu-toggle" id="rail-menu-toggle" type="button" aria-label="研究工具" aria-expanded="false" title="研究工具">
+        <button class="nav-item rail-menu-toggle hidden" id="rail-menu-toggle" type="button" aria-label="研究工具" aria-expanded="false" title="研究工具">
           <i class="ph ph-flask" aria-hidden="true"></i><span class="nav-label">研究工具</span>
         </button>
-        <a href="#workbench" class="nav-item" data-panel="workbench" aria-label="作业监督" title="作业监督">
+        <a href="#optimize" class="nav-item" data-panel="optimize" aria-label="AI 优化" title="AI 优化"><i class="ph ph-sliders-horizontal" aria-hidden="true"></i><span class="nav-label">AI 优化</span></a>
+        <a href="#data" class="nav-item" data-panel="data" aria-label="数据" title="数据"><i class="ph ph-database" aria-hidden="true"></i><span class="nav-label">数据</span></a>
+        <a href="#daily" class="nav-item" data-panel="daily" aria-label="每日操作" title="每日操作">
+          <i class="ph ph-sun-horizon" aria-hidden="true"></i><span class="nav-label">每日操作</span>
+        </a>
+        <a href="#workbench" class="nav-item hidden" data-panel="workbench" aria-label="作业监督" title="作业监督">
           <i class="ph ph-activity" aria-hidden="true"></i><span class="nav-label">监督台</span>
         </a>
         <a href="#reports" class="nav-item" data-panel="reports" aria-label="回测结果与证据" title="回测结果与证据">
@@ -66,15 +73,17 @@
           <div class="topbar-title" id="topbar-title">加载中…</div>
         </div>
         <div class="topbar-right">
-          <span class="mode-badge" id="mode-badge">DEMO INTERACTIVE</span>
+          <span class="mode-badge" id="mode-badge">历史回测</span>
           <time class="ts" id="ts-now"></time>
         </div>
       </header>
 
       <div class="content" id="content">
-        <section class="panel workflow-panel" id="panel-workflow"></section>
+        <section class="panel" id="panel-studio"></section>
+        <section class="panel workflow-panel hidden" id="panel-workflow"></section>
         <section class="panel hidden" id="panel-protocol"></section>
         <section class="panel hidden" id="panel-workbench"></section>
+        <section class="panel hidden" id="panel-daily"></section>
         <section class="panel hidden" id="panel-data"></section>
         <section class="panel hidden" id="panel-universe"></section>
         <section class="panel hidden" id="panel-generate"></section>
@@ -102,6 +111,8 @@
     </aside>
   </div>
 
-  <script src="/static/app.js?v=20260828-ai-factory2"></script>
+  <script src="/static/app.js?v=20260908-studio-4"></script>
+  <script src="/static/daily.js?v=20260908-daily"></script>
+  <script src="/static/studio.js?v=20260908-9"></script>
 </body>
 </html>

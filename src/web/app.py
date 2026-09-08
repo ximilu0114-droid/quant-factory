@@ -52,6 +52,10 @@ _SAFE_WEB_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _LOCAL_MUTATION_ROUTES = frozenset(
     {
         ("POST", "/api/generate"),
+        ("POST", "/api/studio/run"),
+        ("POST", "/api/studio/retry-validation"),
+        ("POST", "/api/studio/data/check"),
+        ("POST", "/api/studio/data/refresh"),
         ("POST", "/api/backtest"),
         ("POST", "/api/optimize/artifact-family"),
         ("POST", "/api/anti-overfit/m7"),
@@ -66,6 +70,8 @@ _LOCAL_MUTATION_ROUTES = frozenset(
         ("POST", "/api/locked-oos/requests/validate"),
         ("POST", "/api/locked-oos/chains/import"),
         ("PUT", "/api/settings"),
+        ("PUT", "/api/daily/configuration"),
+        ("POST", "/api/daily/run"),
     }
 )
 _PROTOCOL_MUTATION_PATH_RE = re.compile(
@@ -118,8 +124,14 @@ async def lifespan(app: FastAPI):
     if recovered:
         logger.warning(f"Web 启动恢复了 {len(recovered)} 个失联作业为 interrupted")
     logger.info("QuantFactory Web 启动")
-    yield
-    logger.info("QuantFactory Web 关闭")
+    from src.web.services import daily
+
+    daily_task = asyncio.create_task(daily.scheduler())
+    try:
+        yield
+    finally:
+        await daily.stop_scheduler(daily_task)
+        logger.info("QuantFactory Web 关闭")
 
 
 # ============= App 工厂 =============

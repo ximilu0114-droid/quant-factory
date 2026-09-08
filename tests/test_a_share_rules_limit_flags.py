@@ -177,6 +177,41 @@ def test_market_data_states_distinguish_lifecycle_from_unknown_missing_quote() -
     assert bool(result.loc[(days[2], "000001.SZ"), "limit_buy"])
 
 
+def test_lifecycle_boundaries_override_residual_valid_price_fields() -> None:
+    days = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+    quotes = _quotes(
+        [
+            {
+                "datetime": day,
+                "instrument": "000001.SZ",
+                "$open": 10.0,
+                "$close": 10.0,
+                "$pre_close": 10.0,
+                "$up_limit": 11.0,
+                "$down_limit": 9.0,
+            }
+            for day in days
+        ]
+    )
+    stock_basic = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"],
+            "list_date": ["20240103"],
+            "delist_date": ["20240104"],
+        }
+    )
+
+    result = compute_limit_flags(quotes, stock_basic=stock_basic, trading_calendar=days)
+
+    assert result["market_state_code"].tolist() == [
+        int(MarketDataState.NOT_LISTED),
+        int(MarketDataState.ACTIVE),
+        int(MarketDataState.DELISTED),
+    ]
+    assert result["limit_buy"].tolist() == [True, False, True]
+    assert result["limit_sell"].tolist() == [True, False, True]
+
+
 def test_explicit_suspension_is_known_without_guessing_missing_rows() -> None:
     days = pd.to_datetime(["2024-01-02", "2024-01-03"])
     quotes = _quotes(

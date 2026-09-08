@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
+from src.data_access import DateWindow, DevDataSession
 from src.evaluation.metrics import MetricsReport, compute_metrics
 from src.experiments.registry import ExperimentRegistry, ExperimentStatus
 
@@ -39,14 +40,15 @@ class TemporalStrategyContract:
 
     max_signal_lookback_sessions: int
     label_span_sessions: int
-    max_holding_sessions: int
+    max_holding_sessions: int | None
     execution_delay_sessions: int
+    validation_mode: str = "PURGED_FINITE_HORIZON"
+    state_contract: str | None = None
 
     def __post_init__(self) -> None:
         for field in (
             "max_signal_lookback_sessions",
             "label_span_sessions",
-            "max_holding_sessions",
             "execution_delay_sessions",
         ):
             value = getattr(self, field)
@@ -56,10 +58,28 @@ class TemporalStrategyContract:
             raise WalkForwardDesignError("max_signal_lookback_sessions 必须 >= 1")
         if self.label_span_sessions < 0:
             raise WalkForwardDesignError("label_span_sessions 不得为负数")
-        if self.max_holding_sessions < 1:
-            raise WalkForwardDesignError("max_holding_sessions 必须 >= 1")
+        if self.max_holding_sessions is not None and (
+            isinstance(self.max_holding_sessions, bool)
+            or not isinstance(self.max_holding_sessions, int)
+            or self.max_holding_sessions < 1
+        ):
+            raise WalkForwardDesignError("max_holding_sessions 必须 >= 1 或显式 None")
         if self.execution_delay_sessions < 1:
             raise WalkForwardDesignError("execution_delay_sessions 必须 >= 1")
+        if self.validation_mode == "PURGED_FINITE_HORIZON":
+            if self.max_holding_sessions is None or self.state_contract is not None:
+                raise WalkForwardDesignError(
+                    "finite horizon 需要 max_holding_sessions 且禁止隐式状态契约"
+                )
+        elif self.validation_mode == "CHRONOLOGICAL_DAILY_NAV":
+            if self.label_span_sessions != 0 or self.execution_delay_sessions != 1:
+                raise WalkForwardDesignError("daily NAV 当前仅支持无监督标签及 close/next_open")
+            if self.state_contract != "STATELESS_VERIFIED":
+                raise WalkForwardDesignError(
+                    "daily NAV 必须使用 STATELESS_VERIFIED；持久记忆未认证"
+                )
+        else:
+            raise WalkForwardDesignError("未知 validation_mode")
 
     @property
     def warmup_sessions(self) -> int:
@@ -67,6 +87,11 @@ class TemporalStrategyContract:
 
     @property
     def information_horizon_sessions(self) -> int:
+        if self.validation_mode == "CHRONOLOGICAL_DAILY_NAV":
+            # A NAV observation is finalized at its own close; no future exit
+            # price or trade outcome belongs to this observation.
+            return self.execution_delay_sessions
+        assert self.max_holding_sessions is not None
         return (
             max(self.label_span_sessions, self.max_holding_sessions) + self.execution_delay_sessions
         )
@@ -79,8 +104,8 @@ class TemporalStrategyContract:
     def embargo_sessions(self) -> int:
         return self.information_horizon_sessions
 
-    def to_dict(self) -> dict[str, int | str]:
-        return {
+    def to_dict(self) -> dict[str, object]:
+        body: dict[str, object] = {
             "max_signal_lookback_sessions": self.max_signal_lookback_sessions,
             "label_span_sessions": self.label_span_sessions,
             "max_holding_sessions": self.max_holding_sessions,
@@ -90,6 +115,21 @@ class TemporalStrategyContract:
             "embargo_sessions": self.embargo_sessions,
             "derivation": "max(label_span,max_holding)+execution_delay",
         }
+        if self.validation_mode == "CHRONOLOGICAL_DAILY_NAV":
+            body.update(
+                schema_version="quantfactory.temporal-daily-nav.v1",
+                validation_mode=self.validation_mode,
+                state_contract=self.state_contract,
+                derivation="close-finalized-NAV; execution_delay only; holding is not a label",
+                score_basis="DAILY_MARK_TO_MARKET_NAV_WITHOUT_FUTURE_TRADE_OUTCOMES",
+                validation_initialization="REPLAY_CANDIDATE_FROM_FOLD_TRAIN_START",
+                oos_initialization="ONE_NEW_CASH_ACCOUNT_AT_FIRST_OOS_SESSION",
+                oos_continuity="CARRY_HOLDINGS_RECEIVABLES_SETTLEMENT_AND_PENDING_ORDERS",
+                candidate_activation="FIRST_OOS_CLOSE; PRIOR_PENDING_ORDERS_EXECUTE_UNCHANGED",
+                strategy_memory="FRESH_STATELESS_WORKER; SCHEDULER_RESETS_ON_CANDIDATE_CHANGE",
+                terminal_positions="MARK_AT_CLOSE; NEVER_FORCE_LIQUIDATE",
+            )
+        return body
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +262,8 @@ def build_nested_walk_forward_schedule(
         raise WalkForwardDesignError("step_sessions 必须是正整数")
     if step < oos_sessions:
         raise WalkForwardDesignError("step_sessions 小于 oos_sessions 会造成 OOS 重叠")
+    if contract.validation_mode == "CHRONOLOGICAL_DAILY_NAV" and step != oos_sessions:
+        raise WalkForwardDesignError("daily NAV 的连续 OOS 账户要求 step_sessions == oos_sessions")
 
     warmup = contract.warmup_sessions
     purge = contract.purge_sessions
@@ -341,13 +383,58 @@ def evaluate_nested_walk_forward(
     experiment_registry: ExperimentRegistry | None = None,
     experiment_context: Mapping[str, Any] | object | None = None,
     family_id: str | None = None,
+    campaign_revision_hash: str | None = None,
+    data_session: DevDataSession | None = None,
+    daily_nav_execution: object | None = None,
 ) -> NestedWalkForwardResult:
     """Select per fold on validation, freeze, then evaluate exactly one OOS candidate."""
+    if schedule.contract.validation_mode == "CHRONOLOGICAL_DAILY_NAV":
+        from src.optimization.nested_opt import _ChronologicalDailyNAVExecution
+
+        if (
+            type(daily_nav_execution) is not _ChronologicalDailyNAVExecution
+            or daily_nav_execution.schedule is not schedule
+            or score_candidate != daily_nav_execution.score_candidate
+            or run_oos != daily_nav_execution.run_oos
+        ):
+            raise WalkForwardDesignError("daily NAV 需要平台持有的连续回放器，禁止任意评分回调")
+    elif daily_nav_execution is not None:
+        raise WalkForwardDesignError("finite horizon 不接受 daily NAV 回放器")
     candidates = _validated_candidate_ids(candidate_ids)
     if direction not in ("maximize", "minimize"):
         raise WalkForwardDesignError("direction 必须是 maximize 或 minimize")
     if experiment_registry is not None and (experiment_context is None or family_id is None):
         raise WalkForwardDesignError("registry 记录需要 experiment_context/family_id")
+    revision = None
+    if experiment_registry is not None and family_id is not None:
+        revision = experiment_registry.assert_family_campaign(family_id, campaign_revision_hash)
+    elif campaign_revision_hash is not None:
+        raise WalkForwardDesignError("campaign requires registry/family_id")
+    if revision is not None:
+        if not isinstance(data_session, DevDataSession):
+            raise WalkForwardDesignError("campaign requires a sealed DEV data session")
+        data_session.assert_strategy_execution_allowed()
+        sessions = tuple(
+            session
+            for fold in schedule.folds
+            for group in (fold.train, fold.validation, fold.oos)
+            for session in group
+        )
+        if (
+            data_session.to_manifest_dict().get("manifest_hash")
+            not in revision.campaign.snapshot_lineage
+            or data_session.context.protocol_hash != revision.protocol_hash
+            or not revision.campaign.development_window.contains(data_session.window)
+            or not revision.campaign.development_window.contains(
+                data_session.physical_snapshot_window()
+            )
+            or not data_session.window.contains(
+                DateWindow(min(sessions).date(), max(sessions).date())
+            )
+        ):
+            raise WalkForwardDesignError(
+                "campaign data lineage/protocol/development window mismatch"
+            )
     results: list[FoldSelectionResult] = []
     stitched_parts: list[pd.Series] = []
     candidate_number = {candidate_id: index for index, candidate_id in enumerate(candidates)}
@@ -356,6 +443,15 @@ def evaluate_nested_walk_forward(
         train_scores: dict[str, float | None] = {}
         validation_scores: dict[str, float | None] = {}
         for candidate_id in candidates:
+            if experiment_registry is not None:
+                assert experiment_context is not None and family_id is not None
+                experiment_registry.claim_attempt(
+                    context=experiment_context,
+                    family_id=family_id,
+                    attempt_number=candidate_number[candidate_id],
+                    stage=f"wf.{fold.index}.evaluation",
+                    payload={"fold_index": fold.index, "candidate_id": candidate_id},
+                )
             error_type: str | None = None
             try:
                 train_score = _finite_score(score_candidate(candidate_id, fold.train, "train"))
@@ -423,6 +519,15 @@ def evaluate_nested_walk_forward(
                         "selection_direction": direction,
                     },
                 )
+        if experiment_registry is not None:
+            assert experiment_context is not None and family_id is not None
+            experiment_registry.claim_attempt(
+                context=experiment_context,
+                family_id=family_id,
+                attempt_number=candidate_number[selected_id],
+                stage=f"wf.{fold.index}.oos",
+                payload={"fold_index": fold.index, "candidate_id": selected_id},
+            )
         try:
             oos_returns = _validated_oos_returns(
                 run_oos(selected_id, fold.oos),

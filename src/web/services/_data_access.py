@@ -16,6 +16,7 @@ def require_dev_data_session(
     # Revalidate both signed, inode-bound root permits before callers may even
     # resolve a pool or invoke an expensive compute path.
     try:
+        data_session.assert_strategy_execution_allowed()
         data_session.raw_root()
         data_session.qlib_root()
     except DataAccessDenied:

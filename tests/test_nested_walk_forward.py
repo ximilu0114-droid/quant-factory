@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from src.experiments import (
+    ExperimentIntegrityError,
     ExperimentRegistry,
     ExperimentStatus,
     NoEligibleCandidateError,
@@ -15,6 +16,40 @@ from src.experiments import (
     build_nested_walk_forward_schedule,
     evaluate_nested_walk_forward,
 )
+
+
+def test_same_run_retry_cannot_reopen_train_validation_or_oos(tmp_path: Path) -> None:
+    schedule = _schedule(sessions=19)
+    registry = ExperimentRegistry(tmp_path / "registry.sqlite3")
+    context = {"run_id": "wf-retry"}
+    family = registry.register_family(
+        context=context,
+        experiment_type="nested_walk_forward",
+        definition={"schedule_hash": schedule.schedule_hash},
+    )
+    calls = []
+
+    def score(_candidate, _sessions, stage):
+        calls.append(stage)
+        return 1.0
+
+    def oos(_candidate, sessions):
+        calls.append("oos")
+        return pd.Series(0.01, index=sessions)
+
+    kwargs = {
+        "candidate_ids": ["a"],
+        "score_candidate": score,
+        "run_oos": oos,
+        "experiment_registry": registry,
+        "experiment_context": context,
+        "family_id": family.family_id,
+    }
+    evaluate_nested_walk_forward(schedule, **kwargs)
+    initial_calls = list(calls)
+    with pytest.raises(ExperimentIntegrityError):
+        evaluate_nested_walk_forward(schedule, **kwargs)
+    assert calls == initial_calls
 
 
 def _contract(**overrides: int) -> TemporalStrategyContract:
@@ -251,7 +286,7 @@ def test_registry_records_every_selection_and_only_selected_oos(tmp_path: Path) 
     )
 
     attempts = registry.attempts(family.family_id)
-    assert len(attempts) == len(schedule.folds) * 5
+    assert len(attempts) == len(schedule.folds) * 8
     for fold in schedule.folds:
         selection = [event for event in attempts if event.stage == f"wf.{fold.index}.selection"]
         oos = [event for event in attempts if event.stage == f"wf.{fold.index}.oos"]

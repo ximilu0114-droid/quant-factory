@@ -38,6 +38,11 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class DailyTrackingRequest(_StrictModel):
+    report_id: str | None = Field(default=None, max_length=512)
+    enabled: bool
+
+
 class DataSnapshotRequest(_StrictModel):
     """One explicit, unified Tushare capture/conversion/publication request."""
 
@@ -365,6 +370,19 @@ class DemoGenerateRequest(DemoRunContext):
     backend: Literal["mock", "openai", "anthropic", "deepseek", "qwen", "minimax"]
     top_n: int = Field(default=5, gt=0, le=100)
     auto_backtest: bool = True
+
+
+class StudioRequest(_StrictModel):
+    """Simple owner input; execution and data policy are resolved on the server."""
+
+    idea: str = Field(default="", max_length=4000)
+    rounds: int = Field(default=0, ge=0, le=50, strict=True)
+    source_job_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    optimization_mode: Literal["auto", "parameters", "logic"] = "auto"
+
+
+class StudioValidationRetryRequest(_StrictModel):
+    source_job_id: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 OptimizationMetric = Literal[

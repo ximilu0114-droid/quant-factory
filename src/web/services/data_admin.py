@@ -7,8 +7,10 @@ import json
 import os
 import sys
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
 
@@ -305,3 +307,40 @@ async def publish(
 
 
 __all__ = ["DataAdminError", "options", "plan", "publish"]
+
+
+async def refresh(*, idempotency_key: str):
+    """One-click refresh via the same bounded, auditable ingestion pipeline."""
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    end = (now.date() - timedelta(days=1)).isoformat()
+    from src.web.services.studio import _profile
+
+    profile = _profile()
+    start = now.date() - timedelta(days=1096)
+    if profile.get("start"):
+        start = min(start, datetime.fromisoformat(profile["start"]).date() - timedelta(days=365))
+    snapshot_id = f"studio-csi300-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:24]}"
+    spec = TerminableProcessSpec(
+        argv=(
+            str(Path(sys.executable).resolve()),
+            "-B",
+            "-m",
+            "cli.studio_data",
+            "--snapshot-id",
+            snapshot_id,
+            "--end",
+            end,
+            "--start",
+            start.isoformat(),
+        ),
+        cwd=PROJECT_ROOT.resolve(),
+        termination_grace_seconds=10,
+        max_output_bytes=2 * 1024 * 1024,
+        environment=_process_environment(),
+    )
+    return await run_subprocess_as_job(
+        "studio.data_refresh",
+        spec,
+        idempotency_key=idempotency_key,
+        request_hash=_request_hash({"snapshot_id": snapshot_id, "end": end}),
+    )

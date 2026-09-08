@@ -40,6 +40,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from src.backtest.a_share_rules import MarketDataState, get_board
 from src.backtest.corporate_action_events import (
     ExplicitCorporateActionInstruction,
+    FreshAccountCorporateActionInitialization,
     hash_explicit_corporate_action_schedule,
 )
 from src.backtest.costs import (
@@ -52,9 +53,21 @@ from src.backtest.costs import (
     get_transfer_fee,
     volume_capped_quantity,
 )
+from src.backtest.factor_revisions import (
+    FactorRevisionError,
+    FactorRevisionInstruction,
+    _matches_quote,
+    hash_factor_revision_schedule,
+    verify_factor_revision_quotes,
+)
 from src.backtest.settlement import (
     A_SHARE_EQUITY_T1_MODEL_ID,
     AShareEquityT1SettlementModel,
+)
+from src.backtest.suspended_action_references import (
+    DevSuspendedActionReference,
+    SuspendedActionReferenceError,
+    hash_suspended_action_reference_schedule,
 )
 from src.data_layer.index_universe import (
     IndexConstituentSnapshot,
@@ -626,9 +639,12 @@ class DailyBacktestRunner:
             "none",
         ] = "strict",
         explicit_corporate_actions: tuple[ExplicitCorporateActionInstruction, ...] = (),
+        explicit_account_initialization: FreshAccountCorporateActionInitialization | None = None,
         strict_target_validation: bool = True,
         max_stale_mark_sessions: int | None = 20,
         point_in_time_universe: PointInTimeIndexUniverse | None = None,
+        dev_factor_revisions: tuple[FactorRevisionInstruction, ...] = (),
+        dev_suspended_action_references: tuple[DevSuspendedActionReference, ...] = (),
     ) -> None:
         if (
             isinstance(init_cash, bool)
@@ -682,11 +698,50 @@ class DailyBacktestRunner:
         if len(action_keys) != len(set(action_keys)):
             raise ValueError("同一证券/登记日/除权日只能有一条已消歧的指令")
         self.explicit_corporate_actions = explicit_corporate_actions
+        self.dev_suspended_action_references = dev_suspended_action_references
+        self.dev_suspended_action_reference_schedule_hash = (
+            hash_suspended_action_reference_schedule(dev_suspended_action_references)
+        )
+        if dev_suspended_action_references and self.corporate_action_mode != "explicit":
+            raise SuspendedActionReferenceError("DEV suspended references require explicit mode")
+        self._dev_suspended_references_by_id = {
+            item.action_id: item for item in dev_suspended_action_references
+        }
+        if any(
+            not any(reference.matches_action(action) for action in explicit_corporate_actions)
+            for reference in dev_suspended_action_references
+        ):
+            raise SuspendedActionReferenceError("DEV suspended reference differs from exact action")
+        self._dev_suspended_marks_applied: set[str] = set()
+        self.dev_factor_revisions = dev_factor_revisions
+        self.dev_factor_revision_schedule_hash = hash_factor_revision_schedule(dev_factor_revisions)
+        if dev_factor_revisions and self.corporate_action_mode != "explicit":
+            raise FactorRevisionError("DEV factor revisions require explicit corporate-action mode")
+        self._dev_factor_revisions_by_key = {
+            (item.code, item.session): item for item in dev_factor_revisions
+        }
+        if any(
+            (item.code, item.ex_date) in self._dev_factor_revisions_by_key
+            for item in explicit_corporate_actions
+        ):
+            raise FactorRevisionError(
+                "a source revision cannot replace a same-day economic corporate action"
+            )
         self.corporate_action_schedule_hash = (
             hash_explicit_corporate_action_schedule(explicit_corporate_actions)
             if self.corporate_action_mode == "explicit"
             else ""
         )
+        if explicit_account_initialization is not None and (
+            type(explicit_account_initialization) is not FreshAccountCorporateActionInitialization
+            or self.corporate_action_mode != "explicit"
+            or explicit_account_initialization.account_start != self.start_date
+            or explicit_account_initialization.initial_cash != normalized_init_cash
+            or explicit_account_initialization.corporate_action_schedule_hash
+            != self.corporate_action_schedule_hash
+        ):
+            raise ValueError("显式新账户初始化与起始日/现金/完整公司行动日程不一致")
+        self.explicit_account_initialization = explicit_account_initialization
         history_codes = set(self.exchange.quote_df.index.get_level_values("instrument").astype(str))
         missing_action_codes = sorted(
             {item.code for item in explicit_corporate_actions} - history_codes
@@ -888,12 +943,6 @@ class DailyBacktestRunner:
             if self._has_marked_exposure(code):
                 raise RuntimeError(f"{day.date()} {code} 持仓/应收的市场状态非法") from exc
             market_state = None
-        close = row.get("$close", np.nan)
-        if self._valid_number(close):
-            value = float(close)
-            self._last_valid_close[code] = value
-            self._last_valid_close_date[code] = day
-            return value
         if self._has_marked_exposure(code) and market_state in {
             MarketDataState.NOT_LISTED,
             MarketDataState.DELISTED,
@@ -903,6 +952,12 @@ class DailyBacktestRunner:
                 f"{day.date()} {code} 持仓/应收状态为{label}；"
                 "缺少终止上市/转板/清算处置事件，禁止沿用旧价估值"
             )
+        close = row.get("$close", np.nan)
+        if self._valid_number(close):
+            value = float(close)
+            self._last_valid_close[code] = value
+            self._last_valid_close_date[code] = day
+            return value
         if self._has_marked_exposure(code) and market_state is MarketDataState.INVALID_NO_CLOSE:
             raise RuntimeError(
                 f"{day.date()} {code} 持仓/应收当天有有效开盘价但缺少有效收盘价；"
@@ -922,7 +977,20 @@ class DailyBacktestRunner:
                     "无法继续按旧价格估值，请接入退市/停牌估值事件，或显式调高 "
                     "max_stale_mark_sessions"
                 )
-        return self._last_valid_close.get(code, 0.0)
+        value = self._last_valid_close.get(code, 0.0)
+        deductions = [
+            float(item.reference_cash_per_share)
+            for item in self.dev_suspended_action_references
+            if item.code == code
+            and item.action_id in self._dev_suspended_marks_applied
+            and item.last_trade_session == last_day
+            and item.ex_date <= day
+        ]
+        if deductions:
+            value -= math.fsum(deductions)
+            if not self._valid_number(value):
+                raise SuspendedActionReferenceError("suspended reference implies invalid mark")
+        return value
 
     def _adjust_buy_quantity(self, code: str, quantity: float) -> int:
         """按证券板块约束买入申报数量。"""
@@ -1560,6 +1628,53 @@ class DailyBacktestRunner:
                 self.holdings.get(instruction.code, 0.0)
             )
 
+    def _initialize_fresh_account_entitlements(self, first_session: pd.Timestamp) -> None:
+        """Record zero historical ownership only for an explicitly new cash account."""
+        initialization = self.explicit_account_initialization
+        if initialization is None:
+            return
+        if first_session != initialization.account_start:
+            raise RuntimeError("显式新账户起始日必须是实际首个执行会话")
+        if (
+            self.cash != initialization.initial_cash
+            or self.holdings
+            or self.cost_basis
+            or self.corporate_action_receivable != 0
+            or self.corporate_action_stock_receivable
+            or self._explicit_action_entitlements
+            or self._explicit_cash_receivables
+            or self._explicit_stock_receivables
+            or self._pending_orders
+            or self.daily_records
+            or self.trades
+            or self.orders
+            or self.corporate_actions
+        ):
+            raise RuntimeError("显式零权益初始化只允许未运行的新建空仓账户")
+        for instruction in sorted(self.explicit_corporate_actions, key=lambda item: item.action_id):
+            if instruction.record_date >= first_session:
+                continue
+            self._explicit_action_entitlements[instruction.action_id] = 0.0
+            # Recognition happened before this new account existed. Retain
+            # pending payment/delivery dates, but their owned quantity is zero.
+            if instruction.ex_date < first_session:
+                if (
+                    instruction.cash_available_session is not None
+                    and instruction.cash_available_session >= first_session
+                ):
+                    self._explicit_cash_receivables[instruction.action_id] = 0.0
+                if (
+                    instruction.stock_sellable_session is not None
+                    and instruction.stock_sellable_session >= first_session
+                ):
+                    self._explicit_stock_receivables[instruction.action_id] = 0.0
+            self._append_explicit_action_record(
+                day=first_session,
+                instruction=instruction,
+                event_type="prestart_zero_entitlement",
+                derivation=initialization.ledger_derivation,
+            )
+
     def _validate_explicit_action_sessions(
         self,
         market_sessions: list[pd.Timestamp],
@@ -1595,6 +1710,7 @@ class DailyBacktestRunner:
         receivable_adjustment: float = 0.0,
         stock_receivable_adjustment: float = 0.0,
         stock_delivery_adjustment: float = 0.0,
+        derivation: str = "explicit_instruction",
     ) -> None:
         self.corporate_actions.append(
             CorporateActionRecord(
@@ -1605,7 +1721,7 @@ class DailyBacktestRunner:
                 current_factor=np.nan,
                 cash_adjustment=float(cash_adjustment),
                 mode="explicit",
-                derivation="explicit_instruction",
+                derivation=derivation,
                 receivable_adjustment=float(receivable_adjustment),
                 action_id=instruction.action_id,
                 event_type=event_type,
@@ -1642,6 +1758,7 @@ class DailyBacktestRunner:
                 pass
 
             if day == instruction.ex_date:
+                self._apply_dev_suspended_action_mark(day, instruction)
                 cash_receivable = entitled * instruction.net_cash_per_share
                 stock_receivable = entitled * instruction.stock_ratio_per_share
                 if instruction.stock_ratio_per_share > 0:
@@ -1711,6 +1828,172 @@ class DailyBacktestRunner:
                     stock_delivery_adjustment=quantity,
                 )
 
+    def _validate_dev_suspended_action_references(self) -> None:
+        if not self.dev_suspended_action_references:
+            return
+        if (
+            hash_suspended_action_reference_schedule(self.dev_suspended_action_references)
+            != self.dev_suspended_action_reference_schedule_hash
+        ):
+            raise SuspendedActionReferenceError("DEV suspended reference schedule changed")
+        session = getattr(self.exchange, "data_session", None)
+        if session is not None:
+            from src.data_access import DevDataSession
+
+            if (
+                type(session) is not DevDataSession
+                or session._verified_research_identity() is not None
+            ):
+                raise SuspendedActionReferenceError(
+                    "DEV suspended references cannot authorize formal research execution"
+                )
+            identity = session.to_manifest_dict()
+            if identity != getattr(self.exchange, "data_manifest", None):
+                raise SuspendedActionReferenceError("DEV suspended exchange data identity changed")
+        else:
+            identity = getattr(self.exchange, "data_manifest", None)
+        if not isinstance(identity, dict) or "research_data_certification" in identity:
+            raise SuspendedActionReferenceError(
+                "explicit unverified DEV snapshot identity required"
+            )
+        days = self._get_trading_days()
+        for item in self.dev_suspended_action_references:
+            if item.snapshot_id != identity.get(
+                "snapshot_id"
+            ) or item.manifest_hash != identity.get("manifest_hash"):
+                raise SuspendedActionReferenceError("DEV suspended reference snapshot differs")
+            if not self.start_date <= item.ex_date <= self.end_date:
+                continue
+            expected = tuple(day for day in days if item.last_trade_session < day <= item.ex_date)
+            if (
+                item.last_trade_session not in self._day_positions
+                or item.ex_date not in self._day_positions
+                or item.suspension_sessions != expected
+            ):
+                raise SuspendedActionReferenceError(
+                    "source suspension must cover every market session"
+                )
+            previous = self._get_quote_at(item.code, item.last_trade_session)
+            if (
+                not _matches_quote(previous.get("$close"), item.previous_close)
+                or self._market_data_state(previous) is not MarketDataState.ACTIVE
+                or not self._valid_number(previous.get("$open"))
+                or not self._valid_number(previous.get("$volume"))
+            ):
+                raise SuspendedActionReferenceError(
+                    "last traded close differs from source reference"
+                )
+            for day in item.suspension_sessions:
+                row = self._get_quote_at(item.code, day)
+                if (
+                    self._market_data_state(row) is not MarketDataState.SUSPENDED
+                    or not isinstance(row.get("market_state_known"), (bool, np.bool_))
+                    or not bool(row["market_state_known"])
+                    or not isinstance(row.get("suspended"), (bool, np.bool_))
+                    or not bool(row["suspended"])
+                    or any(
+                        self._valid_number(row.get(field))
+                        for field in ("$open", "$close", "$high", "$low", "$volume")
+                    )
+                ):
+                    raise SuspendedActionReferenceError(
+                        "source full-day suspension contradicts actual market state or traded bar"
+                    )
+
+    def _apply_dev_suspended_action_mark(
+        self, day: pd.Timestamp, instruction: ExplicitCorporateActionInstruction
+    ) -> None:
+        """Deduct an explicit reference from stale valuation without refreshing its age."""
+        exposure = self._has_marked_exposure(instruction.code) or (
+            self._explicit_action_entitlements[instruction.action_id] > 0
+            and instruction.stock_ratio_per_share > 0
+        )
+        if not exposure or self._valid_number(
+            self._get_quote_at(instruction.code, day).get("$close")
+        ):
+            return
+        reference = self._dev_suspended_references_by_id.get(instruction.action_id)
+        if reference is None:
+            raise RuntimeError(
+                f"{day.date()} {instruction.code} 持仓公司行动缺少当天收盘价；"
+                "必须提供显式停牌除息参考估值，禁止现金入账后沿用未除息旧价"
+            )
+        if instruction.action_id in self._dev_suspended_marks_applied:
+            return
+        if not reference.matches_action(instruction):
+            raise SuspendedActionReferenceError("suspended reference no longer matches action")
+        if self._last_valid_close_date.get(instruction.code) != reference.last_trade_session:
+            raise SuspendedActionReferenceError(
+                "cached stale mark does not use declared last trade"
+            )
+        if not _matches_quote(
+            self._last_valid_close.get(instruction.code), reference.previous_close
+        ):
+            raise SuspendedActionReferenceError("cached stale close differs from source reference")
+        previous = self._mark_price(instruction.code, day)
+        self._dev_suspended_marks_applied.add(instruction.action_id)
+        current = self._mark_price(instruction.code, day)
+        self.corporate_actions.append(
+            CorporateActionRecord(
+                date=day,
+                code=instruction.code,
+                shares=self.holdings.get(instruction.code, 0.0),
+                previous_factor=np.nan,
+                current_factor=np.nan,
+                cash_adjustment=0.0,
+                mode="explicit",
+                previous_close=previous,
+                current_pre_close=current,
+                action_id=instruction.action_id,
+                event_type="dev_suspended_ex_date_mark",
+                source_hash=reference.source_hash,
+                derivation="quantfactory.dev-suspended-action-reference-schedule.v1:"
+                + self.dev_suspended_action_reference_schedule_hash,
+            )
+        )
+
+    def _validate_dev_factor_revisions(self) -> None:
+        if not self.dev_factor_revisions:
+            return
+        if (
+            hash_factor_revision_schedule(self.dev_factor_revisions)
+            != self.dev_factor_revision_schedule_hash
+        ):
+            raise FactorRevisionError("DEV factor revision schedule changed after initialization")
+        data_session = getattr(self.exchange, "data_session", None)
+        if data_session is not None:
+            from src.data_access import DevDataSession
+
+            if (
+                type(data_session) is not DevDataSession
+                or data_session._verified_research_identity() is not None
+            ):
+                raise FactorRevisionError(
+                    "DEV factor revisions cannot authorize formal research execution"
+                )
+            identity = data_session.to_manifest_dict()
+            if identity != getattr(self.exchange, "data_manifest", None):
+                raise FactorRevisionError("DEV revision exchange data identity changed")
+        else:
+            identity = getattr(self.exchange, "data_manifest", None)
+        if not isinstance(identity, dict) or "research_data_certification" in identity:
+            raise FactorRevisionError(
+                "DEV factor revisions require an explicit unverified snapshot identity"
+            )
+        for item in self.dev_factor_revisions:
+            if item.snapshot_id != identity.get(
+                "snapshot_id"
+            ) or item.manifest_hash != identity.get("manifest_hash"):
+                raise FactorRevisionError("DEV factor revision and actual exchange snapshot differ")
+            if not self.start_date <= item.session <= self.end_date:
+                continue
+            verify_factor_revision_quotes(
+                item,
+                previous_session=self._previous_trading_day(item.session),
+                previous_quote=self._get_quote_at(item.code, item.previous_session),
+                current_quote=self._get_quote_at(item.code, item.session),
+            )
+
     def _apply_corporate_actions(self, day: pd.Timestamp) -> None:
         """用前收盘与复权因子变化给隔夜持仓记现金等价调整。
 
@@ -1738,6 +2021,33 @@ class DailyBacktestRunner:
                 continue
             ratio = float(current_factor) / float(previous_factor)
             factor_change = ratio - 1.0
+            revision = self._dev_factor_revisions_by_key.get((code, day))
+            if self.corporate_action_mode == "explicit" and revision is not None:
+                verify_factor_revision_quotes(
+                    revision,
+                    previous_session=previous_day,
+                    previous_quote=previous_quote,
+                    current_quote=current_quote,
+                )
+                self.corporate_actions.append(
+                    CorporateActionRecord(
+                        date=day,
+                        code=code,
+                        shares=float(shares),
+                        previous_factor=float(previous_factor),
+                        current_factor=float(current_factor),
+                        cash_adjustment=0.0,
+                        mode="explicit",
+                        previous_close=float(previous_quote["$close"]),
+                        current_pre_close=float(current_quote["$pre_close"]),
+                        action_id="dev-factor-revision:" + revision.instruction_hash,
+                        event_type="source_factor_revision",
+                        source_hash=revision.source_hash,
+                        derivation="quantfactory.dev-factor-revision-schedule.v1:"
+                        + self.dev_factor_revision_schedule_hash,
+                    )
+                )
+                continue
             if abs(factor_change) <= 1e-7:
                 continue
 
@@ -1763,6 +2073,18 @@ class DailyBacktestRunner:
             has_reliable_pre_close = self._valid_number(previous_close) and self._valid_number(
                 current_pre_close
             )
+            if self.corporate_action_mode == "strict":
+                # A price reconstructed from the same factor cannot independently
+                # prove that the factor change is merely a harmless revision.
+                observed = current_quote.get("pre_close_observed", True)
+                derived = current_quote.get("pre_close_derived", False)
+                has_reliable_pre_close = (
+                    has_reliable_pre_close
+                    and not pd.isna(observed)
+                    and bool(observed)
+                    and not pd.isna(derived)
+                    and not bool(derived)
+                )
             if has_reliable_pre_close:
                 implied_adjustment = float(previous_close) - float(current_pre_close)
                 # 半个价格档位以上才视为真实的除权差异。
@@ -1773,6 +2095,15 @@ class DailyBacktestRunner:
                     # 官方前收明确没有除权价差时，因子变化只是数据修订，不能再
                     # 用因子比例伪造一笔现金流。
                     continue
+
+            # Strict mode cannot reuse DEMO's small-change heuristic to call
+            # an unobserved reference price a harmless factor revision.
+            if self.corporate_action_mode == "strict":
+                raise RuntimeError(
+                    f"{day.strftime('%Y-%m-%d')} {code} 检测到公司行动，但当前只有复权因子，"
+                    "无法区分现金分红、送转和配股；请接入逐事件权益分派数据，"
+                    "或显式选择 factor_receivable 近似"
+                )
 
             if not np.isfinite(cash_per_share):
                 # 没有可靠前收时才使用低置信度回退；0.1% 以下的变化通常是
@@ -1790,13 +2121,6 @@ class DailyBacktestRunner:
             cash_adjustment = float(shares) * float(cash_per_share)
             if not np.isfinite(cash_adjustment):
                 continue
-            if self.corporate_action_mode == "strict":
-                raise RuntimeError(
-                    f"{day.strftime('%Y-%m-%d')} {code} 检测到公司行动，但当前只有复权因子，"
-                    "无法区分现金分红、送转和配股；请接入逐事件权益分派数据，"
-                    "或显式选择 factor_receivable 近似"
-                )
-
             # 缺少逐事件派息日时，不能假设除息日开盘前现金已经到账。将近似
             # 权益记为不可交易应收项，保留 NAV，但不让它为买单融资。
             self.corporate_action_receivable += cash_adjustment
@@ -1895,10 +2219,14 @@ class DailyBacktestRunner:
             "n_holdings": len([s for s in self.holdings.values() if s > 0]),
             "n_stale_mark_holdings": stale_mark_holdings,
             "n_unknown_market_state_holdings": unknown_market_state_holdings,
-            "corporate_action_cash": corporate_action_cash,
-            "corporate_action_receivable_change": corporate_action_receivable_change,
+            # Fix each row's numeric type at its own cutoff. Otherwise a later
+            # dividend upcasts a pandas column and changes earlier ledger bytes.
+            "corporate_action_cash": float(corporate_action_cash),
+            "corporate_action_receivable_change": float(corporate_action_receivable_change),
             "corporate_action_receivable": self.corporate_action_receivable,
-            "corporate_action_stock_receivable_change": (corporate_action_stock_receivable_change),
+            "corporate_action_stock_receivable_change": float(
+                corporate_action_stock_receivable_change
+            ),
             "corporate_action_stock_receivable_shares": math.fsum(
                 self.corporate_action_stock_receivable.values()
             ),
@@ -2132,6 +2460,8 @@ class DailyBacktestRunner:
             self._validate_forward_replay_identity(expected_frozen_decision)
         self._validate_universe_coverage()
         self._validate_factor_data()
+        self._validate_dev_factor_revisions()
+        self._validate_dev_suspended_action_references()
         days = self._get_trading_days()
         self._validate_explicit_action_sessions(days)
         days = [d for d in days if self.start_date <= d <= self.end_date]
@@ -2141,6 +2471,7 @@ class DailyBacktestRunner:
             if close_execution_session is not None:
                 raise ValueError("收盘决策模式缺少信号日行情")
             return self._make_result()
+        self._initialize_fresh_account_entitlements(days[0])
         if (
             close_execution_session is not None
             and days[-1].normalize() != self.end_date.normalize()

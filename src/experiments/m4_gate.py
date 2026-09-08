@@ -159,10 +159,16 @@ def evaluate_m4_engineering_gate(
         evaluation_events = [
             event for event in attempts if event.stage == f"wf.{fold_index}.evaluation"
         ]
+        evaluation_claims = [
+            event for event in attempts if event.stage == f"wf.{fold_index}.evaluation.started"
+        ]
         selection_events = [
             event for event in attempts if event.stage == f"wf.{fold_index}.selection"
         ]
         oos_events = [event for event in attempts if event.stage == f"wf.{fold_index}.oos"]
+        oos_claims = [event for event in attempts if event.stage == f"wf.{fold_index}.oos.started"]
+        if len(evaluation_claims) != len(candidate_ids) or len(oos_claims) != 1:
+            raise M4GateError(f"fold {fold_index} 缺少执行前原子记账")
         if len(evaluation_events) != len(candidate_ids) or len(selection_events) != len(
             candidate_ids
         ):
@@ -173,6 +179,19 @@ def evaluate_m4_engineering_gate(
             raise M4GateError(f"fold {fold_index} 候选身份与结果不一致")
         for event in evaluation_events:
             candidate_id = str(event.payload["candidate_id"])
+            claims = [
+                claim
+                for claim in evaluation_claims
+                if claim.payload.get("candidate_id") == candidate_id
+            ]
+            if (
+                len(claims) != 1
+                or claims[0].status is not ExperimentStatus.STARTED
+                or claims[0].context != event.context
+                or claims[0].attempt_number != event.attempt_number
+                or claims[0].sequence >= event.sequence
+            ):
+                raise M4GateError(f"fold {fold_index} 候选执行前记账与结果不一致")
             if (
                 event.payload.get("train_score") != result.train_scores[candidate_id]
                 or event.payload.get("validation_score") != result.validation_scores[candidate_id]
@@ -207,6 +226,18 @@ def evaluate_m4_engineering_gate(
         if len(oos_events) != 1 or oos_events[0].status is not ExperimentStatus.SUCCESS:
             raise M4GateError(f"fold {fold_index} 必须只运行一次选中候选 OOS")
         oos_event = oos_events[0]
+        oos_claim = oos_claims[0]
+        if (
+            oos_claim.status is not ExperimentStatus.STARTED
+            or oos_claim.payload.get("candidate_id") != result.selected_candidate_id
+            or oos_claim.context != oos_event.context
+            or oos_claim.attempt_number != oos_event.attempt_number
+            or max(event.sequence for event in evaluation_events)
+            >= min(event.sequence for event in selection_events)
+            or max(event.sequence for event in selection_events) >= oos_claim.sequence
+            or oos_claim.sequence >= oos_event.sequence
+        ):
+            raise M4GateError(f"fold {fold_index} OOS 必须在选择完成后先记账再执行")
         if (
             oos_event.payload.get("candidate_id") != result.selected_candidate_id
             or oos_event.payload.get("n_sessions") != len(fold.oos)
@@ -228,7 +259,7 @@ def evaluate_m4_engineering_gate(
         or len(candidate_identity) != len(all_result_candidate_ids)
     ):
         raise M4GateError("实验 family 候选清单与 nested result 不一致")
-    expected_attempt_count = len(fold_by_index) * (2 * len(all_result_candidate_ids) + 1)
+    expected_attempt_count = len(fold_by_index) * (3 * len(all_result_candidate_ids) + 2)
     if len(attempts) != expected_attempt_count:
         raise M4GateError("实验 family 包含未解释或缺失的尝试阶段")
 

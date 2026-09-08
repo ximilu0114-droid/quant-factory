@@ -330,12 +330,21 @@ def test_optimize_grid_registers_every_train_attempt_and_best_validation(
 
     assert result.family_id is not None
     attempts = registry.attempts(result.family_id)
-    assert {(event.attempt_number, event.stage) for event in attempts} == {
+    completed = [event for event in attempts if event.status is not ExperimentStatus.STARTED]
+    assert {(event.attempt_number, event.stage) for event in completed} == {
         (0, "train"),
         (1, "train"),
         (0, "valid"),
     }
-    assert all(event.status is ExperimentStatus.SUCCESS for event in attempts)
+    assert all(event.status is ExperimentStatus.SUCCESS for event in completed)
+    assert [event.status for event in attempts] == [
+        ExperimentStatus.STARTED,
+        ExperimentStatus.SUCCESS,
+        ExperimentStatus.STARTED,
+        ExperimentStatus.SUCCESS,
+        ExperimentStatus.STARTED,
+        ExperimentStatus.SUCCESS,
+    ]
     assert len(result.trials) == 2
 
 

@@ -54,6 +54,7 @@ def test_workflow_endpoint_exposes_operator_tools_without_promoting_current_camp
         "universe",
         "reports",
         "workbench",
+        "daily",
         "settings",
     ]
     assert payload["campaign"]["sealed"] is False
@@ -98,7 +99,7 @@ def test_production_shell_wires_workflow_projection_without_demo_campaign_copy()
     script = script_response.text
     style = style_response.text
     assert 'id="panel-workflow"' in index
-    assert 'href="#workflow"' in index
+    assert 'href="#studio"' in index
     assert 'href="/static/vendor/phosphor/regular/style.css"' in index
     assert "RENDERERS.workflow = async function" in script
     assert 'api.get("/api/workflow")' in script
@@ -108,7 +109,7 @@ def test_production_shell_wires_workflow_projection_without_demo_campaign_copy()
     assert "RENDERERS.governance = async function" in script
     assert "EXPECTED-BLOCKED" in script
     assert "Idempotency-Key" in script
-    assert 'location.hash || "#workflow"' in script
+    assert 'location.hash || "#studio"' in script
     assert "${tag(m7.status" not in script
     assert "M9 正式研究批次" not in index + script
     assert "策略数：128" not in index + script

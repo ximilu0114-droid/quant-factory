@@ -160,24 +160,30 @@ def _strategy_from_artifact(
     selected = validate_strategy_parameters(artifact, parameters)
     contract = artifact.contract
     if artifact.form == "expr":
-        return ExprStrategy(
+        strategy = ExprStrategy(
             artifact.code,
             top_n=contract.selection_count,
             rebalance_every_sessions=contract.rebalance_every_sessions,
         )
-    if artifact.form == "func":
-        return FuncStrategy(
+    elif artifact.form == "func":
+        strategy = FuncStrategy(
             artifact.code,
             top_n=contract.selection_count,
             rebalance_every_sessions=contract.rebalance_every_sessions,
         )
-    return ClassStrategy(
-        artifact.code,
-        class_name=get_strategy_class_name(artifact.code),
-        rebalance_every_sessions=contract.rebalance_every_sessions,
-        selection_count=contract.selection_count,
-        constructor_params=selected,
-    )
+    else:
+        strategy = ClassStrategy(
+            artifact.code,
+            class_name=get_strategy_class_name(artifact.code),
+            rebalance_every_sessions=contract.rebalance_every_sessions,
+            selection_count=contract.selection_count,
+            constructor_params=selected,
+        )
+    # M6/M7 must retain the same input boundary as the single-artifact adapter.
+    # Without this identity _artifact_history_view returns the entire history.
+    strategy.strategy_artifact = artifact
+    strategy.strategy_parameters = selected
+    return strategy
 
 
 def _artifact_strategy_factory(
@@ -337,6 +343,7 @@ def run_strategy_family_optimization(
     benchmark: SealedBenchmarkSeries,
     experiment_registry: ExperimentRegistry,
     experiment_context: Mapping[str, Any] | object | None = None,
+    campaign_revision_hash: str | None = None,
     control: ControlCallback | None = None,
     trace_sink: CurveTraceSink | None = None,
 ) -> OptimizationResult:
@@ -345,6 +352,16 @@ def run_strategy_family_optimization(
         raise TypeError("context 必须是 BacktestContext")
     if context.data_session is None:
         raise OptimizationContractError("M6 需要 sealed DEV data_session")
+    if campaign_revision_hash is not None:
+        from src.optimization.campaign_binding import optimization_universe_identity
+
+        universe = optimization_universe_identity(context.pool, context.point_in_time_universe)
+        if (
+            run_contract.to_dict()["strategy_family"].get("universe") != universe
+            or sorted(context.exchange.codes) != universe["members"]
+            or not set(context.exchange.quote.get_all_stock()) <= set(universe["members"])
+        ):
+            raise OptimizationContractError("campaign universe 与实际 exchange instruments 不一致")
     if not isinstance(benchmark, SealedBenchmarkSeries):
         raise OptimizationContractError("M6 需要 manifest-verified sealed benchmark")
     session_manifest_hash = context.data_session.raw_permit.snapshot_manifest_hash
@@ -413,6 +430,7 @@ def run_strategy_family_optimization(
         budget=budget,
         experiment_registry=experiment_registry,
         experiment_context=experiment_context,
+        campaign_revision_hash=campaign_revision_hash,
         control=control,
     )
 

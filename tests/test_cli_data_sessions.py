@@ -106,10 +106,12 @@ def test_data_check_forwards_preflight_authorization_to_actor_session(monkeypatc
     }
 
 
+@pytest.mark.parametrize("proxy_mode", ["system", "direct"])
 def test_publish_snapshot_cli_validates_then_wires_sealed_ingest(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    proxy_mode: str,
 ) -> None:
     authorization = SimpleNamespace(
         run_id="publish-run",
@@ -130,6 +132,7 @@ def test_publish_snapshot_cli_validates_then_wires_sealed_ingest(
         snapshot_id="snapshot-cli",
         staging_dir=str(tmp_path / "staging"),
         store_dir=str(tmp_path / "snapshots"),
+        proxy_mode=proxy_mode,
     )
 
     def fake_preflight(received, purpose, **kwargs):
@@ -188,6 +191,7 @@ def test_publish_snapshot_cli_validates_then_wires_sealed_ingest(
     assert published["locked_oos_start"] == "2026-09-01"
     assert published["index_codes"] == ()
     assert published["benchmark_codes"] == ()
+    assert published["proxy_mode"] == proxy_mode
     assert captured["store_root"] == tmp_path / "snapshots"
     assert "PUBLISHED" in capsys.readouterr().out
 

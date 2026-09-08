@@ -243,10 +243,16 @@ def _open_data_session(
     actor: str,
 ) -> DevDataSession:
     """Open a run session that includes the CLI-requested warm-up window."""
+    registry = None
+    if any(
+        getattr(args, f"campaign_{name}", None) is not None
+        for name in ("ledger", "authority", "trust_policy", "revision_hash")
+    ):
+        registry = _open_selected_registry(args)
     history_start = (pd.Timestamp(args.start) - pd.Timedelta(days=args.warmup_days)).strftime(
         "%Y-%m-%d"
     )
-    return open_runtime_dev_session(
+    session = open_runtime_dev_session(
         authorization,
         start=history_start,
         end=args.end,
@@ -255,6 +261,16 @@ def _open_data_session(
         snapshot_store_dir=getattr(args, "snapshot_store", DEV_SNAPSHOTS_DIR),
         audit_path=getattr(args, "data_audit_ledger", None),
     )
+    if registry is not None:
+        from src.optimization.campaign_binding import verify_campaign_binding
+
+        verify_campaign_binding(
+            registry,
+            args.campaign_revision_hash,
+            data_session=session,
+            window=DateWindow(args.start, args.end),
+        )
+    return session
 
 
 def _build_context(
@@ -313,6 +329,42 @@ def _make_out_dir(args, sub: str) -> Path:
 
 def _open_experiment_registry() -> ExperimentRegistry:
     return ExperimentRegistry(EXPERIMENT_REGISTRY_PATH)
+
+
+def _open_selected_registry(args) -> ExperimentRegistry:
+    values = {
+        name: getattr(args, f"campaign_{name}", None)
+        for name in ("ledger", "authority", "trust_policy", "revision_hash")
+    }
+    if not any(value is not None for value in values.values()):
+        return _open_experiment_registry()
+    if not all(isinstance(value, str) and value for value in values.values()):
+        raise SystemExit(
+            "[BLOCKED] campaign ledger/authority/trust-policy/revision-hash 必须完整提供"
+        )
+    from cli.campaign import open_campaign_registry
+
+    registry = open_campaign_registry(
+        ledger=values["ledger"], authority=values["authority"], trust_policy=values["trust_policy"]
+    )
+    registry.campaign_revision(values["revision_hash"])
+    return registry
+
+
+def _campaign_manifest(args, registry) -> dict[str, object]:
+    revision_hash = getattr(args, "campaign_revision_hash", None)
+    if revision_hash is None:
+        return {}
+    revision = registry.campaign_revision(revision_hash)
+    return {
+        "campaign_identity": {
+            "campaign_id": revision.campaign.campaign_id,
+            "campaign_hash": revision.campaign.content_hash,
+            "revision_hash": revision.content_hash,
+            "authority_hash": revision.authority_hash,
+            "analysis_policy_hash": revision.campaign.analysis_policy_hash,
+        }
+    }
 
 
 def _experiment_context(data_session: DevDataSession) -> object:
@@ -382,7 +434,7 @@ def cmd_param(args):
         raise SystemExit("--train-end 必须配合 --valid-end 同时使用")
     spec = get_spec(args.strategy)
     context = _build_context(args, authorization)
-    experiment_registry = _open_experiment_registry()
+    experiment_registry = _open_selected_registry(args)
     experiment_context = _experiment_context(context.data_session)
 
     # PLAN §10 P2：把 train/valid 切分信息在启动期就打到 banner
@@ -410,6 +462,7 @@ def cmd_param(args):
         out_dir,
         authorization,
         extra={
+            **_campaign_manifest(args, experiment_registry),
             "data_snapshot": context.data_session.to_manifest_dict(),
             "universe": _universe_manifest(context.point_in_time_universe),
         },
@@ -434,6 +487,7 @@ def cmd_param(args):
             timeout=args.timeout,
             experiment_registry=experiment_registry,
             experiment_context=experiment_context,
+            campaign_revision_hash=getattr(args, "campaign_revision_hash", None),
         )
     elif args.mode == "grid":
         grid = _load_grid(args)
@@ -447,6 +501,7 @@ def cmd_param(args):
             valid_end=args.valid_end or None,
             experiment_registry=experiment_registry,
             experiment_context=experiment_context,
+            campaign_revision_hash=getattr(args, "campaign_revision_hash", None),
         )
     else:
         raise SystemExit(f"未知 mode: {args.mode}")
@@ -531,13 +586,14 @@ def cmd_code_iter(args):
     pool, point_in_time_universe = _resolve_optimization_universe(args, data_session)
     logger.info(f"股票池: {len(pool)} 只")
     cost_cfg = _build_cost_cfg(args)
-    experiment_registry = _open_experiment_registry()
+    experiment_registry = _open_selected_registry(args)
     experiment_context = _experiment_context(data_session)
     out_dir = _make_out_dir(args, f"code_iter_{args.form}")
     write_run_manifest(
         out_dir,
         authorization,
         extra={
+            **_campaign_manifest(args, experiment_registry),
             "data_snapshot": data_session.to_manifest_dict(),
             "universe": _universe_manifest(point_in_time_universe),
         },
@@ -566,6 +622,7 @@ def cmd_code_iter(args):
         unknown_st_policy=args.unknown_st_policy,
         experiment_registry=experiment_registry,
         experiment_context=experiment_context,
+        campaign_revision_hash=getattr(args, "campaign_revision_hash", None),
     )
 
     print("\n=== 代码迭代结果 ===")
@@ -743,6 +800,7 @@ def cmd_orchestrate(args) -> None:
 
     context = _build_context(args, authorization, actor="cli.optimize.orchestrate")
     candidates = []
+    artifacts = []
     if args.grid_json:
         raw_grid = _strict_json(args.grid_json)
         if not isinstance(raw_grid, dict) or any(
@@ -773,7 +831,15 @@ def cmd_orchestrate(args) -> None:
         "unknown_st_policy": args.unknown_st_policy,
         "max_stale_mark_sessions": args.max_stale_mark_sessions,
         "init_cash": args.cash,
+        "warmup_days": args.warmup_days,
     }
+    bound_universe = _universe_manifest(context.point_in_time_universe)
+    if getattr(args, "campaign_revision_hash", None) is not None:
+        from src.optimization.campaign_binding import optimization_universe_identity
+
+        bound_universe = optimization_universe_identity(
+            context.pool, context.point_in_time_universe
+        )
     run_contract = OptimizationRunContract(
         train_window=DateWindow(args.start, args.train_end),
         validation_window=DateWindow(valid_start, args.valid_end),
@@ -785,6 +851,11 @@ def cmd_orchestrate(args) -> None:
                 [item.candidate.candidate_id for item in candidates]
             ),
             "execution_policy": execution_policy,
+            **(
+                {"universe": bound_universe}
+                if getattr(args, "campaign_revision_hash", None)
+                else {}
+            ),
         },
         seed=args.seed,
     )
@@ -797,8 +868,19 @@ def cmd_orchestrate(args) -> None:
     )
     constraints = _load_m6_constraints(args.constraints_json)
     relations = _load_m6_relations(args.relations_json)
-    registry = _open_experiment_registry()
+    registry = _open_selected_registry(args)
     experiment_context = _experiment_context(context.data_session)
+    curve_traces = {}
+    candidate_ids = {item.candidate.candidate_id for item in candidates}
+
+    def capture_curve(candidate_id, stage, trace):
+        if candidate_id not in candidate_ids or stage not in {"train", "validation"}:
+            raise ValueError("M6 curve trace 引用了家族外候选或未知stage")
+        stages = curve_traces.setdefault(candidate_id, {})
+        if stage in stages:
+            raise ValueError("M6 curve trace stage 重复")
+        stages[stage] = dict(trace)
+
     result = run_strategy_family_optimization(
         candidates=candidates,
         context=context,
@@ -810,18 +892,64 @@ def cmd_orchestrate(args) -> None:
         benchmark=benchmark,
         experiment_registry=registry,
         experiment_context=experiment_context,
+        campaign_revision_hash=getattr(args, "campaign_revision_hash", None),
+        trace_sink=capture_curve,
     )
 
     out_dir = _make_out_dir(args, "m6_orchestrated")
+    artifact_by_hash = {artifact.artifact_hash: artifact for artifact in artifacts}
+    catalog = {}
+    for item in candidates:
+        artifact_hash = item.candidate.payload.get("artifact_hash")
+        artifact = artifact_by_hash.get(artifact_hash)
+        catalog[item.candidate.candidate_id] = {
+            "artifact_hash": artifact_hash,
+            "display_name": f"candidate-{item.candidate.candidate_id[:12]}",
+            "form": artifact.form if artifact is not None else "registered_parameters",
+            "model": artifact.model if artifact is not None else None,
+            "parameters": dict(item.candidate.parameters),
+        }
+    traces_payload = {
+        "schema_version": "quantfactory.web-m6-curves.v1",
+        "family_id": result.family_id,
+        "result_hash": result.result_hash,
+        "candidate_ids": sorted(candidate_ids),
+        "traces": {
+            outcome.candidate_id: curve_traces.get(outcome.candidate_id, {})
+            for outcome in result.outcomes
+        },
+    }
+    trace_text = (
+        json.dumps(traces_payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+        + "\n"
+    )
+    trace_hash = hashlib.sha256(trace_text.encode("utf-8")).hexdigest()
+    for name, payload in (
+        ("candidate_manifest.json", catalog),
+        ("candidate_traces.json", traces_payload),
+    ):
+        with (out_dir / name).open("x", encoding="utf-8") as stream:
+            if name == "candidate_traces.json":
+                stream.write(trace_text)
+            else:
+                json.dump(payload, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write("\n")
     write_run_manifest(
         out_dir,
         authorization,
         credibility="EXPERIMENTAL",
         extra={
+            **_campaign_manifest(args, registry),
             "data_snapshot": context.data_session.to_manifest_dict(),
-            "universe": _universe_manifest(context.point_in_time_universe),
+            "universe": bound_universe,
             "family_id": result.family_id,
             "execution_policy": execution_policy,
+            "curve_evidence": {
+                "path": "candidate_traces.json",
+                "content_hash": trace_hash,
+                "normalization": "first_observation_equals_1.0",
+                "stages": ["train", "validation"],
+            },
         },
     )
     result_path = out_dir / "optimization_result.json"
@@ -868,7 +996,8 @@ def cmd_orchestrate(args) -> None:
             "budget": budget.to_dict(),
             "execution_policy": execution_policy,
             "benchmark": benchmark.diagnostics(),
-            "universe": _universe_manifest(context.point_in_time_universe),
+            "universe": bound_universe,
+            **_campaign_manifest(args, registry),
             "freeze_hash": frozen.freeze_hash if frozen is not None else None,
         },
         data_snapshot=context.data_session.to_manifest_dict(),
@@ -915,6 +1044,16 @@ def cmd_orchestrate(args) -> None:
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
     add_run_gate_args(parser)
     add_data_snapshot_args(parser)
+    parser.add_argument(
+        "--campaign-ledger", default=None, help="owner authority绑定的全局campaign账本"
+    )
+    parser.add_argument(
+        "--campaign-authority", default=None, help="已签署的campaign ledger authority JSON"
+    )
+    parser.add_argument(
+        "--campaign-trust-policy", default=None, help="现有owner公钥trust policy JSON"
+    )
+    parser.add_argument("--campaign-revision-hash", default=None, help="已注册campaign修订hash")
     universe_group = parser.add_mutually_exclusive_group()
     universe_group.add_argument("--pool", default=None, help="固定股票池 CSV 路径")
     universe_group.add_argument(

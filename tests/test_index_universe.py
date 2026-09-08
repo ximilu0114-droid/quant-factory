@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from src.data_access import DevDataSession
+from src.data_access import DateWindow, DevDataSession
 from src.data_layer.index_universe import (
     IndexConstituentSnapshot,
     IndexUniverseError,
@@ -27,8 +27,12 @@ def _part(path: Path, rows: list[dict[str, object]]) -> Path:
 def _session(
     monkeypatch: pytest.MonkeyPatch,
     parts: tuple[Path, ...],
+    *,
+    start: str = "2024-01-01",
+    end: str = "2024-12-31",
 ) -> DevDataSession:
     session = object.__new__(DevDataSession)
+    object.__setattr__(session, "window", DateWindow(start, end))
     object.__setattr__(
         session,
         "raw_permit",
@@ -74,6 +78,46 @@ def _session(
         lambda _self, table: tuple(shards) if table == "index_weight" else (),
     )
     return session
+
+
+def test_loaded_membership_is_bound_to_the_session_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parts = tuple(
+        _part(
+            tmp_path / f"{month}.parquet",
+            [
+                {
+                    "index_code": "000300.SH",
+                    "con_code": f"00000{month}.SZ",
+                    "trade_date": f"20240{month}02",
+                    "weight": 100.0,
+                }
+            ],
+        )
+        for month in (1, 2, 3)
+    )
+    universe = load_point_in_time_index_universe(
+        _session(monkeypatch, parts, start="2024-02-01", end="2024-02-29"),
+        "000300.SH",
+    )
+
+    # A prior constituent seed remains necessary before the first in-window
+    # effective date, but future membership cannot enter the candidate union.
+    assert universe.members_on("2024-02-01") == frozenset({"000001.SZ"})
+    assert universe.members_on("2024-02-02") == frozenset({"000002.SZ"})
+    assert universe.all_members == frozenset({"000001.SZ", "000002.SZ"})
+    assert universe.last_effective_date == pd.Timestamp("2024-02-02")
+    assert universe.diagnostics()["authorized_window"] == {
+        "start": "2024-02-01",
+        "end": "2024-02-29",
+    }
+    for day in ("2024-01-31", "2024-03-01"):
+        with pytest.raises(IndexUniverseError, match="授权窗口"):
+            universe.members_on(day)
+    with pytest.raises(IndexUniverseError, match="授权窗口"):
+        universe.members_between("2024-02-01", "2024-03-01")
 
 
 def test_membership_uses_only_latest_snapshot_effective_on_the_requested_day(

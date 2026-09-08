@@ -22,6 +22,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from src.backtest.runner import Strategy
+from src.strategy_factory.artifact import StrategyArtifact
 from src.strategy_factory.validator import (
     QLIB_PLACEHOLDER_TO_FIELD,
     RestrictedExecutionError,
@@ -69,6 +70,39 @@ class _RebalanceSchedule:
             return False
         self._last_rebalance_date = current
         return True
+
+    def _artifact_history_view(self, trade_date, history: pd.DataFrame) -> pd.DataFrame:
+        """Bound generated-code input after scheduling on the complete session calendar."""
+        artifact = getattr(self, "strategy_artifact", None)
+        if artifact is None:
+            return history
+        if not isinstance(artifact, StrategyArtifact):
+            raise StrategyExecutionError("strategy_artifact 必须是不可变 StrategyArtifact")
+        if (
+            not isinstance(history, pd.DataFrame)
+            or not isinstance(history.index, pd.MultiIndex)
+            or not {"datetime", "instrument"}.issubset(history.index.names)
+        ):
+            raise StrategyExecutionError("artifact history 必须使用 datetime/instrument 索引")
+        required = artifact.contract.required_fields
+        missing = sorted(set(required) - set(history.columns))
+        if missing:
+            raise StrategyExecutionError(f"artifact history 缺少 required_fields: {missing}")
+
+        current = pd.Timestamp(trade_date).normalize()
+        dates = pd.DatetimeIndex(history.index.get_level_values("datetime"))
+        sessions = dates[dates <= current].unique().sort_values()
+        if sessions.empty or sessions[-1] != current:
+            raise StrategyExecutionError("artifact history 缺少当前信号会话")
+        # A declared lag L (Ref/pct_change/iloc[-1-L]) needs the current close
+        # plus L prior sessions. Never expand gaps or forward-fill missing rows.
+        session_count = artifact.contract.max_signal_lookback_sessions + 1
+        first_session = sessions[max(0, len(sessions) - session_count)]
+        view = history.loc[(dates >= first_session) & (dates <= current), list(required)].copy()
+        # DataFrame attrs can retain full-snapshot metadata through a row/column
+        # slice; generated code receives only its declared price/feature view.
+        view.attrs = {}
+        return view
 
 
 # ============= 公共目标构造 =============
@@ -374,10 +408,12 @@ class ExprStrategy(_RebalanceSchedule, Strategy):
         top_n: int = 5,
         weight_per_stock: float | None = None,
         rebalance_every_sessions: int = 1,
+        strict_runtime_policy=None,
     ):
         # 构造时即验证，避免跑到回测中途才发现表达式非法。
         _parsed_expression(expression)
         self.expression = expression
+        self.strict_runtime_policy = strict_runtime_policy
         self.top_n, self.weight_per_stock = _validate_selection_config(
             top_n,
             weight_per_stock,
@@ -393,7 +429,18 @@ class ExprStrategy(_RebalanceSchedule, Strategy):
     ) -> dict[str, float] | None:
         if not self._rebalance_due(trade_date, history):
             return None
-        signal = _eval_qlib_expression(self.expression, history)
+        history = self._artifact_history_view(trade_date, history)
+        if self.strict_runtime_policy is None:
+            signal = _eval_qlib_expression(self.expression, history)
+        else:
+            from src.strategy_factory.strict_expression import execute_strict_expression
+
+            try:
+                signal = execute_strict_expression(
+                    self.expression, history, policy=self.strict_runtime_policy
+                )
+            except RestrictedExecutionError as exc:
+                raise StrategyExecutionError(str(exc)) from exc
         return _targets_from_signal(
             signal,
             top_n=self.top_n,
@@ -414,6 +461,7 @@ class FuncStrategy(_RebalanceSchedule, Strategy):
         weight_per_stock: float | None = None,
         execution_timeout: int = 15,
         rebalance_every_sessions: int = 1,
+        strict_runtime_policy=None,
     ):
         if not callable(factor_func) and not isinstance(factor_func, str):
             raise TypeError("factor_func 必须是 callable 或源码字符串")
@@ -424,6 +472,11 @@ class FuncStrategy(_RebalanceSchedule, Strategy):
             weight_per_stock,
         )
         self.execution_timeout = execution_timeout
+        self.strict_runtime_policy = strict_runtime_policy
+        if strict_runtime_policy is not None and self.code is None:
+            raise StrategyExecutionError(
+                "strict execution requires immutable source, not a callable"
+            )
         self._configure_rebalance(rebalance_every_sessions)
 
     def generate_target(
@@ -435,12 +488,18 @@ class FuncStrategy(_RebalanceSchedule, Strategy):
     ) -> dict[str, float] | None:
         if not self._rebalance_due(trade_date, history):
             return None
+        history = self._artifact_history_view(trade_date, history)
         if self.code is not None:
             try:
                 signal = execute_factor_code(
                     self.code,
                     history,
                     timeout=self.execution_timeout,
+                    **(
+                        {"strict_runtime_policy": self.strict_runtime_policy}
+                        if self.strict_runtime_policy is not None
+                        else {}
+                    ),
                 )
             except RestrictedExecutionError as exc:
                 raise StrategyExecutionError(str(exc)) from exc
@@ -469,6 +528,8 @@ class ClassStrategy(_RebalanceSchedule, Strategy):
         rebalance_every_sessions: int = 1,
         selection_count: int | None = None,
         constructor_params: Mapping[str, object] | None = None,
+        strict_runtime_policy=None,
+        state_contract: str | None = None,
     ):
         if isinstance(instance_or_code, str):
             self.code = instance_or_code
@@ -483,6 +544,16 @@ class ClassStrategy(_RebalanceSchedule, Strategy):
             self.instance = instance_or_code
             self.state = None
         self.execution_timeout = execution_timeout
+        self.strict_runtime_policy = strict_runtime_policy
+        self.state_contract = state_contract
+        if strict_runtime_policy is not None and self.code is None:
+            raise StrategyExecutionError(
+                "strict execution requires immutable source, not an instance"
+            )
+        if state_contract not in (None, "STATELESS_VERIFIED") or (
+            state_contract is not None and strict_runtime_policy is None
+        ):
+            raise StrategyExecutionError("unsupported or unconfined state contract")
         self.constructor_params = dict(constructor_params or {})
         if selection_count is not None and (
             isinstance(selection_count, bool)
@@ -502,6 +573,7 @@ class ClassStrategy(_RebalanceSchedule, Strategy):
     ) -> dict[str, float] | None:
         if not self._rebalance_due(trade_date, history):
             return None
+        history = self._artifact_history_view(trade_date, history)
         if self.code is not None:
             try:
                 target, updated_state = execute_strategy_code(
@@ -512,9 +584,20 @@ class ClassStrategy(_RebalanceSchedule, Strategy):
                     history=history,
                     cash=cash,
                     constructor_params=self.constructor_params,
-                    state=self.state,
+                    state=None if self.state_contract == "STATELESS_VERIFIED" else self.state,
                     return_state=True,
+                    selection_limit=(
+                        self.selection_count if self.selection_count is not None else 10
+                    ),
                     timeout=self.execution_timeout,
+                    **(
+                        {
+                            "strict_runtime_policy": self.strict_runtime_policy,
+                            "state_contract": self.state_contract,
+                        }
+                        if self.strict_runtime_policy is not None
+                        else {}
+                    ),
                 )
                 self.state = updated_state
             except RestrictedExecutionError as exc:

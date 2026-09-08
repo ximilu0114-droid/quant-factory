@@ -35,6 +35,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
                 "package_id": package.package_id,
                 "manifest_hash": package.manifest_hash,
                 "strategy_artifact_hash": package.strategy_artifact_hash,
+                "campaign_binding_hash": package.manifest["lifecycle_evidence"][
+                    "ENGINEERING_VALID"
+                ].get("campaign_binding_hash"),
                 "execution_contract_hash": package.execution_contract_hash,
                 "known_limitations_hash": package.known_limitations_hash,
                 "clean_replay_report_hash": package.clean_replay_report_hash,

@@ -113,8 +113,15 @@ def _active_return_matrix(
         selected_benchmark = levels.reindex(dates)
         if selected_benchmark.isna().any():
             raise RuntimeError(f"{candidate_id} 对应 benchmark 交易日缺失")
-        strategy_returns = nav.pct_change().dropna()
-        benchmark_returns = selected_benchmark.pct_change().dropna()
+        if any(not math.isfinite(float(value)) or value <= 0 for value in nav) or any(
+            not math.isfinite(float(value)) or value <= 0 for value in selected_benchmark
+        ):
+            raise RuntimeError(f"{candidate_id} NAV/benchmark 必须是有限正值")
+        # Match the exact normalization used by sealed M6 traces before differencing.
+        strategy_returns = (nav / float(nav.iloc[0])).pct_change().dropna()
+        benchmark_returns = (
+            (selected_benchmark / float(selected_benchmark.iloc[0])).pct_change().dropna()
+        )
         active = strategy_returns - benchmark_returns
         if active.empty or any(not math.isfinite(float(value)) for value in active):
             raise RuntimeError(f"{candidate_id} active returns 为空或含非有限值")
@@ -156,6 +163,7 @@ def run_m7_artifact_replay(
     context: BacktestContext,
     benchmark: SealedBenchmarkSeries,
     policy: M7ReplayPolicy,
+    expected_active_returns: pd.DataFrame | None = None,
 ) -> dict[str, object]:
     """Replay a complete M6 family on DEV and aggregate canonical M7 evidence."""
     definitions = tuple(candidates)
@@ -184,6 +192,8 @@ def run_m7_artifact_replay(
         context=context,
         benchmark=benchmark,
     )
+    if expected_active_returns is not None and not active_returns.equals(expected_active_returns):
+        raise ValueError("M7 baseline replay 与封存的完整历史试验曲线不一致；禁止继续统计")
     family = evaluate_oos_candidate_family(
         active_returns,
         family_candidate_count=len(definitions),

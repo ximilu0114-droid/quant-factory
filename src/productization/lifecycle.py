@@ -136,6 +136,40 @@ def required_evidence_keys(stage: CandidateStage | str) -> frozenset[str]:
     return required
 
 
+def campaign_evidence_keys(stage: CandidateStage | str) -> frozenset[str]:
+    """Closed additional claims carried by campaign-aware signed transitions."""
+    keys = {"campaign_binding_hash"}
+    if _stage(stage, "stage") is CandidateStage.LOCKED_OOS_PASS:
+        keys.update(
+            {
+                "campaign_locked_exposure_hash",
+                "campaign_locked_request_hash",
+                "campaign_locked_receipt_hash",
+            }
+        )
+    return frozenset(keys)
+
+
+def validate_evidence_keys(stage: CandidateStage | str, evidence: Mapping[str, str]) -> None:
+    required = required_evidence_keys(stage)
+    if not isinstance(evidence, Mapping) or set(evidence) not in (
+        required,
+        required | campaign_evidence_keys(stage),
+    ):
+        raise LifecycleError(f"{stage} evidence 必须精确包含完整 legacy 或 campaign 合同字段")
+
+
+def _check_campaign_continuity(evidence: Mapping[str, Mapping[str, str]]) -> None:
+    if not evidence:
+        return
+    first = evidence.get(CandidateStage.ENGINEERING_VALID.value, {})
+    binding = first.get("campaign_binding_hash")
+    for stage, claims in evidence.items():
+        validate_evidence_keys(stage, claims)
+        if claims.get("campaign_binding_hash") != binding:
+            raise LifecycleError("campaign binding 不得在生命周期中剥离、添加或替换")
+
+
 def allowed_next_stages(stage: CandidateStage | str) -> frozenset[CandidateStage]:
     """Return the exact non-skippable successors of one lifecycle stage."""
     return _ALLOWED_NEXT_STAGES.get(_stage(stage, "stage"), frozenset())
@@ -234,9 +268,7 @@ class LifecycleTransitionRequest:
         allowed = _ALLOWED_NEXT_STAGES.get(self.from_stage, frozenset())
         if self.to_stage not in allowed:
             raise LifecycleError("candidate lifecycle 禁止跳级/倒退")
-        required = required_evidence_keys(self.to_stage)
-        if not isinstance(self.evidence_hashes, Mapping) or set(self.evidence_hashes) != required:
-            raise LifecycleError(f"{self.to_stage.value} evidence 必须精确包含 {sorted(required)}")
+        validate_evidence_keys(self.to_stage, self.evidence_hashes)
         normalized = {
             key: _sha(value, f"evidence_hashes.{key}")
             for key, value in sorted(self.evidence_hashes.items())
@@ -466,6 +498,7 @@ class CandidateLifecycleState:
     revocation_event_hash: str | None = None
 
     def __post_init__(self) -> None:
+        _check_campaign_continuity(self.evidence_hashes)
         frozen = {
             stage: MappingProxyType(dict(values)) for stage, values in self.evidence_hashes.items()
         }

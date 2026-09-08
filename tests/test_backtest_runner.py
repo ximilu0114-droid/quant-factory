@@ -715,6 +715,22 @@ def test_known_delisted_holding_requires_explicit_terminal_event_immediately():
         runner.run()
 
 
+@pytest.mark.parametrize(
+    ("state", "label"),
+    [(MarketDataState.DELISTED, "已退市"), (MarketDataState.NOT_LISTED, "未上市")],
+)
+def test_lifecycle_holding_cannot_be_valued_using_residual_valid_close(state, label):
+    quotes = make_quotes(
+        ["2024-01-02", "2024-01-03", "2024-01-04"],
+        opens=[10.0, 10.0, 10.0],
+        closes=[10.0, 10.0, 10.0],
+        market_states=[MarketDataState.ACTIVE, MarketDataState.ACTIVE, state],
+    )
+
+    with pytest.raises(RuntimeError, match=f"{label}.*禁止沿用旧价估值"):
+        run_fake(quotes, DateTargets({}, {"AAA": 1.0}), corporate_action_mode="none")
+
+
 def test_point_in_time_history_never_exposes_future_index_members() -> None:
     codes = ("000001.SZ", "000002.SZ")
     quotes = make_multi_quotes(
@@ -1090,6 +1106,42 @@ def test_strict_corporate_action_mode_refuses_factor_only_approximation():
         factors=[1.0, 1.0, 1.1],
         pre_closes=[np.nan, 10.0, 9.09],
     )
+
+    with pytest.raises(RuntimeError, match="无法区分现金分红、送转和配股"):
+        run_fake(
+            quotes,
+            DateTargets({}, {"AAA": 1.0}),
+            corporate_action_mode="strict",
+        )
+
+
+def test_strict_mode_blocks_small_factor_change_without_reference_evidence():
+    quotes = make_quotes(
+        ["2024-01-02", "2024-01-03", "2024-01-04"],
+        opens=[100.0, 100.0, 99.95],
+        closes=[100.0, 100.0, 99.95],
+        factors=[1.0, 1.0, 1.0005],
+        pre_closes=[np.nan, 100.0, np.nan],
+    )
+
+    with pytest.raises(RuntimeError, match="无法区分现金分红、送转和配股"):
+        run_fake(
+            quotes,
+            DateTargets({}, {"AAA": 1.0}),
+            corporate_action_mode="strict",
+        )
+
+
+def test_strict_mode_cannot_use_factor_derived_pre_close_to_disprove_action():
+    quotes = make_quotes(
+        ["2024-01-02", "2024-01-03", "2024-01-04"],
+        opens=[10.0, 10.0, 10.0],
+        closes=[10.0, 10.0, 10.0],
+        factors=[1.0, 1.0, 1.00005],
+        pre_closes=[np.nan, 10.0, 10.0 / 1.00005],
+    )
+    quotes["pre_close_observed"] = [False, True, False]
+    quotes["pre_close_derived"] = [False, False, True]
 
     with pytest.raises(RuntimeError, match="无法区分现金分红、送转和配股"):
         run_fake(

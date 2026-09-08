@@ -219,6 +219,7 @@ def cmd_publish_snapshot(args):
                     "status": "PLAN_ONLY",
                     "network_started": False,
                     "snapshot_created": False,
+                    "proxy_mode": getattr(args, "proxy_mode", "system"),
                     **dict(summary),
                 },
                 sort_dicts=False,
@@ -255,6 +256,7 @@ def cmd_publish_snapshot(args):
             locked_oos_start=authorization.locked_oos_start,
             index_codes=index_codes,
             benchmark_codes=benchmark_codes,
+            proxy_mode=getattr(args, "proxy_mode", "system"),
         )
     except DataAccessDenied as exc:
         raise SystemExit(str(exc)) from None
@@ -262,6 +264,7 @@ def cmd_publish_snapshot(args):
         pformat(
             {
                 "status": "PUBLISHED",
+                "proxy_mode": getattr(args, "proxy_mode", "system"),
                 "snapshot_id": published.manifest.snapshot_id,
                 "manifest_hash": published.manifest_hash,
                 "market_coverage": published.manifest.coverage.to_dict(),
@@ -622,6 +625,12 @@ def main():
     )
     p_publish.add_argument("--store-dir", default=str(DEV_SNAPSHOTS_DIR))
     p_publish.add_argument("--staging-dir", default=str(INGEST_STAGING_DIR))
+    p_publish.add_argument(
+        "--proxy-mode",
+        choices=("system", "direct"),
+        default="system",
+        help="显式选择本次 HTTPS 路由；direct 仅绕过此 client 的代理，仍验 TLS，不自动回退",
+    )
     p_publish.add_argument(
         "--data-audit-ledger",
         default=None,

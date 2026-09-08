@@ -13,7 +13,7 @@ from types import MappingProxyType
 import numpy as np
 import pandas as pd
 
-from src.evaluation.metrics import compute_metrics
+from src.evaluation.metrics import _turnover, _validated_level_series, compute_metrics
 
 _SCORING_PARTITIONS = ("development", "window_oos", "locked_oos", "forward")
 
@@ -148,9 +148,15 @@ def compute_partitioned_metrics(
     """Compute each scored partition independently without inferred date ranges."""
     if not isinstance(nav, pd.Series):
         raise PartitionMetricsError("nav 必须是 pandas.Series")
+    if len(nav) < 2:
+        raise PartitionMetricsError("nav 必须至少包含期初净值和一个收益日")
     nav_dates = _normalized_dates(nav.index, label="nav")
     normalized_nav = nav.copy()
     normalized_nav.index = nav_dates
+    try:
+        normalized_nav = _validated_level_series(normalized_nav, label="nav")
+    except (TypeError, ValueError) as exc:
+        raise PartitionMetricsError(str(exc)) from exc
     if benchmark is not None:
         if not isinstance(benchmark, pd.Series):
             raise PartitionMetricsError("benchmark 必须是 pandas.Series 或 None")
@@ -159,6 +165,10 @@ def compute_partitioned_metrics(
             raise PartitionMetricsError("benchmark 必须与 nav 使用完全相同的交易日历")
         normalized_benchmark = benchmark.copy()
         normalized_benchmark.index = benchmark_dates
+        try:
+            normalized_benchmark = _validated_level_series(normalized_benchmark, label="benchmark")
+        except (TypeError, ValueError) as exc:
+            raise PartitionMetricsError(str(exc)) from exc
     else:
         normalized_benchmark = None
     if isinstance(trading_days_per_year, bool) or not isinstance(trading_days_per_year, int):
@@ -242,10 +252,19 @@ def compute_partitioned_metrics(
         ]
         metrics = compute_metrics(
             selected_nav,
-            trades=selected_trades,
             benchmark=selected_benchmark,
             risk_free_rate=float(risk_free_rate),
             trading_days_per_year=trading_days_per_year,
+        )
+        # Return paths are rebased to 1, while trade amounts remain in account currency.
+        # Retain the existing average-NAV turnover convention using observed balances
+        # on exactly the selected dates plus their opening level; never fill date gaps.
+        account_positions = np.concatenate(([positions[0] - 1], positions))
+        metrics.turnover = _turnover(
+            selected_trades,
+            len(selected_returns),
+            float(normalized_nav.iloc[account_positions].mean()),
+            trading_days_per_year,
         )
         encoded_dates = [item.isoformat() for item in dates]
         return PartitionMetricResult(

@@ -1,13 +1,115 @@
 # QuantFactory Stage Status
 
-> Audited: 2026-08-30. “Engineering gate passed” means the implementation contract is
+> Audited: 2026-09-08. “Engineering gate passed” means the implementation contract is
 > verified; it does not promote a strategy or certify live-trading fidelity.
 
 ## Current Position
 
+Sept 8 final regression: **2,164 passed**, with identical Python source inventories before and after
+the run; one pre-existing Starlette/httpx deprecation warning. Ruff and Black passed (355 files).
+The outside-checkout installed wheel matched all 203 Python source files and exercised isolated
+expression/function/class workers plus the new public-key-only CLIs. Dependencies were shared with
+the conda environment, so this is not a hermetic reproduction claim. Current evidence is in
+`reports/audits/2026-09-08/certified-promotion-phase/checkpoint.json`.
+
+The Sept 8 [certified promotion adapter](CERTIFIED_PROMOTION.md) now checks separately signed
+independence against complete original audit/experiment histories, prepares a fixed global winner,
+re-verifies original batches at lifecycle consumption, and requires all original batch ledgers in
+export archives. `prepare-independence`, `verify-independence`, and `prepare-promotion` are public-key
+CLI entry points. Synthetic fixtures test wiring only; real historical source and evaluator evidence
+are still missing. A new frozen authored DEV candidate passed the unchanged development screen
+(validation +20.13%, drawdown 9.47%); this previously observed interval is not unseen validation,
+and no actual strategy was promoted. Details and actual execution ledgers are linked in that document.
+
+The [2026-09-05 correctness audit](CORRECTNESS_AUDIT.md) found reproducible defects despite
+all 1,153 baseline tests passing. Lifecycle/factor evidence, partition turnover, PIT and artifact
+input boundaries, pre-execution trial accounting, family-wide budgets, and M7 evidence binding
+have been hardened. The stage table below describes existing engineering contracts, not overall
+project completion. Research remains incomplete: current market snapshots are uncertified,
+cross-family research independence and batch M6/M7 execution are not yet certified.
+A separately signed single-backtest executor now binds actual cutoffs, risk measurements,
+corporate actions, atomic history-bound claims and strict OS workers. A fixed-catalogue DEV batch
+adds one signed candidate/window catalogue, predeclared ranking, persistent per-item evidence,
+and a shared non-refundable campaign budget. Completed batches now have a read-only verifier
+that authenticates original signatures, complete claim/terminal history, item ledgers and ranking.
+This read-only facts adapter does not execute strategies or grant promotion authority.
+`cli.research prepare-batch` now expands fixed M6 candidates into a complete unsigned
+catalogue. `batch-statistics` re-verifies original batch evidence, reconciles every campaign
+claim and consumes validation NAV with the same certified source's benchmark for M7 statistics.
+Together with original signed stress batches, it reconstructs each window's aggregate M7 gate;
+statistics itself does not execute stress scenarios or open Locked data.
+Batch statistics now also requires recomputed turnover, liquidity and participation from the
+same certified RAW source, matching each original risk report. Standalone `verify-batch` can
+request this with `--recompute-market-risk`; file-only verification keeps that flag false.
+The separate `CHRONOLOGICAL_DAILY_NAV` DEV path supports strategy-defined exits without a fixed
+holding limit, close-finalized scoring and continuous OOS account/order state. Its replay/score
+boundaries are integrated by the versioned continuous-account batch prefix checks. Stateful strategy
+memory remains unsupported.
+
+The new strict source-evidence/certificate and owner-signed DEV authorization path is documented in
+[RESEARCH_WORKFLOW.md](RESEARCH_WORKFLOW.md). A verified data permission does not promote a strategy
+or enable the ordinary DEMO-only strategy entry points. Existing source-quality reports retain
+their blockers; no legacy snapshot or Locked evaluation was promoted by this audit.
+
+The approved [campaign workflow](CAMPAIGN_WORKFLOW.md) now binds a signed global ledger,
+immutable total budget and M7 analysis policy. Atomic trial claims cover multiple families/runs;
+M7 reconciles every historical execution and rejects incomplete or incomparable curves.
+Campaign Locked requests record permanent exposure before reading objects, including warmup
+and exact physical coverage. These additions remain engineering evidence, not production approval.
+
+The latest engineering integration uses complete synthetic source signatures, an actually published
+snapshot, FileFeatureExchange, isolated generated functions/classes, the real Runner and risk
+reconstruction. A three-session case books nonzero cash and stock entitlements. The campaign
+productization chain now verifies full historical M7 evidence, trial aliases, owner signatures,
+actual persistent Locked receipts and inherited export bindings. Synthetic approvals in those
+tests are not a real promoted campaign. The ordinary DEMO interfaces remain unchanged in authority.
+
+The earlier delegated-execution checkpoint passed 1,846 tests, Ruff, Black (316 files), and an
+outside-checkout installed-wheel smoke covering all three isolated strategy forms and the new CLIs.
+Explicit fresh cash accounts preserve the complete certified company-action schedule while recording
+zero entitlement for ownership dates before account creation; later record dates still use actual holdings.
+Two real TuShare requests succeeded over an explicitly selected direct TLS connection. Two MiniMax
+candidates were generated but both executions failed, without complete performance evidence.
+No profitable qualified strategy was delivered. See [CORRECTNESS_AUDIT.md](CORRECTNESS_AUDIT.md).
+
+The subsequent execution-repair checkpoint passed 2,060 tests and an installed-wheel smoke.
+The same two frozen candidates then completed all four train/validation accounts using an
+explicit evidence-bound DEV company-action schedule, without new AI calls. Both were rejected
+by the unchanged criteria: validation returns were +3.4421% and -1.7565%, respectively.
+This remains DEV evidence; no final personal dividend-tax calculation or historical source
+certification was added. Old execution errors and all subsequent claims remain in the registry.
+
+The 2026-09-07 batch-risk checkpoint passes 2,098 tests (87.88 seconds, one existing dependency
+deprecation warning), Ruff and Black (337 files including the two replay scripts). The wheel's
+192 Python source files match both the build snapshot and the outside-checkout installation.
+All three isolated strategy forms and the batch CLI entry points pass installed smoke checks;
+dependencies are shared with the existing environment, so this is not a hermetic dependency audit.
+Evidence: `reports/audits/2026-09-07/batch-risk-phase/checkpoint.json`.
+
+The subsequent signed-stress checkpoint passes 2,113 tests (106.80 seconds, one existing warning),
+Ruff and Black (343 files). Signed continuous accounts now preserve full replay prefixes, including
+T+1 and dividend entitlements, and score validation against the preceding actual NAV. The signed
+M7 catalogue executes baseline/cost/AUM/participation profiles, reproduces the original complete
+baseline ledger, and feeds read-only per-window perturbation/capacity and existing aggregate gates.
+All pressure executions remain global claims without becoming new candidate hypotheses.
+The actual sealed synthetic source and isolated strategy kernel exercise all six stress profiles.
+This is engineering evidence, not a real-source certificate or a profitable qualified campaign.
+The wheel verifies all 195 Python files against the build and outside-checkout installation,
+and all three isolated strategy forms plus the new CLI options pass. Dependencies are shared.
+Evidence: `reports/audits/2026-09-07/signed-stress-phase/checkpoint.json`.
+
+M8 daily paper workbench (owner-authorized 2026-09-08): the `#daily` page now binds an
+existing immutable-artifact backtest to a frozen paper scenario. The local scheduler
+starts at 09:00 Asia/Shanghai, checks an explicit SSE calendar, publishes a sealed
+prior-close DEV snapshot, validates completeness, replays pending decisions through
+M2, and freezes today's theoretical actions before 09:30. Independent process jobs,
+OS exclusion and append-only records cover duplicate runs and interruption. No strategy
+is selected automatically. This is DEMO observation, separate from `LIVE_FORWARD` and
+all promotion/export gates. Operation and limitations: `docs/DAILY_PAPER.md`.
+
 The old P0–P7 roadmap reached P5 prototype code, but that label overstated research
 readiness. The active M0–M9 roadmap separates implementation from campaign evidence.
-M0–M7 have passed their engineering contracts. M8 is an optional diagnostic capability and no
+M0–M7 have previously passed their covered engineering contracts. M8 is an optional diagnostic capability and no
 longer blocks export; live, forward-performance, and external-fidelity validation are outside
 the project. Every
 research-promotion path remains blocked until the campaign data, benchmark semantics, and
@@ -15,21 +117,27 @@ locked-OOS gates pass.
 
 | Stage | Status | Evidence completed | Remaining hard blocker |
 |---|---|---|---|
-| M0 Protocol/isolation | **ENGINEERING GATE PASSED** | Accepted ADR fixes `DailyBacktestRunner` as the sole kernel; versioned per-campaign protocols, hashes, fail-closed DEMO/RESEARCH gate, append-only access audit, capability-bound DEV reads, no-read locked-vault admin, a signed at-most-once evaluator API, and an independent-host fixed-entry deployment smoke | A real campaign must still supply and seal its own numbers/universe/benchmark and provision its persistent evaluator plus role-separated keys before that campaign can use LOCKED data |
+| M0 Protocol/isolation | **COVERED ENGINEERING CONTRACTS PASSED** | Accepted ADR fixes `DailyBacktestRunner` as the sole kernel; versioned per-campaign protocols, hashes, fail-closed DEMO/RESEARCH gate, append-only access audit, capability-bound DEV reads, no-read locked-vault admin, a signed at-most-once evaluator API, and an independent-host fixed-entry deployment smoke | Production strategy execution still needs authenticated data, execution-contract binding and verified campaign independence; campaign values and persistent evaluator/keys are additional requirements, not the only remaining work |
 | M1 Tushare data/evidence | **ENGINEERING GATE PASSED** | Tushare-only immutable capture, request/body provenance, sealed same-fd reads, SSE calendar, limits, lifecycle, exact `suspend_d` S/R events, PIT index loader, dividend diagnostics, create-only official CSI raw-reference capture/attestation, full security-session quality grid and cross-snapshot diff | Each research campaign still needs a snapshot whose historical availability, `suspend_d`/company-action completeness, benchmark meaning, and provider revision limits are accepted; current snapshots remain `DEMO/UNVERIFIED` |
 | M2 A-share simulator | **ENGINEERING GATE PASSED** | Existing `DailyBacktestRunner` retained; account-level T+1; next-open causality; cost/limit/explicit-suspension/partial-fill paths; exact explicit cash/stock entitlement lifecycle with no inferred tax/date/fractional-share policy; independent NAV identity; schema-v3 schedule-bound ledger; executable 13-scenario gold matrix; optional full-account comparison diagnostics | Research promotion still requires the campaign snapshot to certify suspension completeness, delisting, and corporate-action sources; owner-side external comparisons are outside the project gate |
 | M3 Evidence/reporting | **ENGINEERING GATE PASSED** | Self-verifying bundles with strict M1 quality-report/snapshot/blocker binding; exact-date non-overlapping partition metrics; strict Brinson reconciliation; sealed benchmark/calendar checks; evidence-bound full-session reference comparison; independent accounting, metric and ledger reconstruction; exact execution recipes and one full clean-environment strategy replay; owner-confirmed `000300.SH` price-index/dividend/tolerance semantics | Provider availability/completeness, a campaign-bound benchmark selection, and a formal research-campaign evidence package |
 | M4 Experiment isolation | **ENGINEERING GATE PASSED** | Append-only family/attempt registry with distinct `(run_id, attempt)` counting; exact SSE masks; nested selection and stitched OOS; per-fold candidate/selection/unique-OOS ledger reconciliation; unsafe CPCV disabled; authenticated pre-freeze zero-LOCKED proof; owner-signed request, atomic credential claim, full vault verification, canonical frozen strategy/policy execution through the existing Runner, evaluator-signed receipt, receipt-bound lifecycle evidence, and isolated Linux deployment smoke | Research promotion still requires an owner-sealed formal campaign, a campaign-dedicated persistent evaluator/key deployment, and data/benchmark semantics that do not produce blockers |
 | M5 AI generation | **ENGINEERING GATE PASSED** | Real MiniMax-M3 and explicit mock are distinguishable; immutable `StrategyArtifact`; exact fields/timing/rebalance/holding/parameter contracts; AST + subprocess sandbox; deterministic artifact; request stored only by hash | Promotion still depends on the concrete campaign's M0–M4 evidence; full Python remains the higher-risk experimental form |
-| M6 Automated optimization | **ENGINEERING GATE PASSED** | One bounded parameter/code orchestrator; pre-expansion grid cap; sealed benchmark metrics; complete success/failure accounting; hard constraints; deterministic ranking; pause/reject/explicit freeze controls | Research promotion still depends on the concrete campaign's M0–M4 evidence, campaign-bound benchmark/data acceptance, and an externally isolated pre-freeze proof |
-| M7 Robustness/locked OOS | **ENGINEERING GATE PASSED** | Shared-calendar stationary bootstrap, full-family White-style max-null/DSR, exact streamed CSCV/PBO, bounded serial perturbation replay, AUM×participation×liquidity runner replay, and an identity-bound non-compensating aggregate gate | No candidate has passed M7 research promotion: owner-sealed campaign thresholds, campaign-specific M1 data acceptance, and the one-time independently authorized locked OOS remain mandatory |
+| M6 Automated optimization | **ENGINEERING GATE PASSED** | One bounded parameter/code orchestrator; pre-expansion grid cap; sealed benchmark metrics; complete success/failure accounting; hard constraints; deterministic ranking; pause/reject/explicit freeze controls; fixed unsigned batch expansion, signed continuous-account replay and authenticated batch-to-statistics mapping | Real certified campaign evidence and production promotion binding remain incomplete; research promotion also requires the concrete campaign's M0–M4 evidence, benchmark/data acceptance, and an externally isolated pre-freeze proof |
+| M7 Robustness/locked OOS | **COVERED ENGINEERING CONTRACTS PASSED** | Shared-calendar stationary bootstrap, full-family White-style max-null/DSR, exact streamed CSCV/PBO, bounded serial perturbation replay, AUM×participation×liquidity runner replay, and an identity-bound non-compensating aggregate gate | No candidate has passed M7 research promotion; cross-family accounting is implemented, while research independence, campaign thresholds, authenticated data, execution evidence and one-time independently authorized locked OOS remain required |
 | M8 Local workbench/forward | **OPTIONAL ENGINEERING CAPABILITY** | Local-loopback UI now exposes plan-first atomic Tushare snapshot publication, immutable protocol edit/seal/revision, strict snapshot-bound generation/backtest, canonical M6/M7, candidate freeze, five-role browser-local Ed25519 signing, lifecycle import, path-free Locked request/receipt handoff, export approval/download, recoverable reports, and write-only credential settings | Concrete candidates remain blocked whenever protocol/data/M2–M7/evaluator/export evidence is absent; Locked raw data and approval private keys never enter the Web process; M6/M7 results remain `EXPERIMENTAL` |
 | M9 Export/productization | **ENGINEERING FOUNDATION; WAITING FOR CAMPAIGN** | Role-separated Ed25519 lifecycle with direct `LOCKED_OOS_PASS → EXPORT_APPROVED`; optional forward-evidence path; signed revocation; immutable export candidate; deterministic execution contract; clean strategy replay; an owner-benchmark-approval-bound clean replay now passes with an exact recipe/result fingerprint | A real campaign must pass upstream research gates and locked OOS, then receive owner export approval; export is the project endpoint |
 
-M0/M1 are now closed as platform engineering stages, not as blanket research
-certifications. A draft protocol may keep campaign fields undecided, and a sealed DEV
-snapshot may truthfully retain source-specific blockers. Neither condition reopens the
-engineering stage; both prevent that particular campaign from promotion until resolved.
+M0/M1 have covered engineering contracts, with a new source-certification path added in this
+audit. A draft protocol may keep campaign fields undecided, and a sealed DEV snapshot may
+retain source-specific blockers. The single-candidate execution implementation is available through
+`cli.research execute-backtest` and the fixed-catalogue `cli.research execute-batch`;
+`cli.research verify-batch` independently reconciles completed batch evidence. M6 catalogue
+construction, signed M7 stress execution and explicit continuous-account integration are implemented.
+The new batch reports remain read-only development evidence; a production promotion binding and
+campaign independence must not be inferred from their diagnostic aggregate reports.
+Complete source history and research independence still require concrete external evidence; see
+[DATA_EVIDENCE_FEASIBILITY.md](DATA_EVIDENCE_FEASIBILITY.md).
 
 ## Local Web Capability Audit
 
@@ -40,8 +148,9 @@ packages are create-only or append-only. API keys are write-only and never retur
 remain in a browser-downloaded local bundle; only public keys and signatures reach the server. Locked
 evaluation still executes on an isolated evaluator, while Web creates/verifies the path-free request and
 imports its signed receipt. A visible action can therefore be available while its concrete candidate is
-truthfully blocked. Pre-upgrade M6 directories missing sealed curve evidence remain disabled and must be
-rerun under the current contract.
+truthfully blocked. Pre-upgrade M6 directories missing sealed curve evidence remain disabled.
+Any additional trials must preserve the full registry and remaining budget; deleting history or
+renaming a family cannot establish valid evidence or restore unseen data.
 
 ## Reproducible Real-Data Checkpoints
 
@@ -51,7 +160,7 @@ rerun under the current contract.
   paths. The current report is `ENGINEERING_VALID`; it always reports
   `research_ready=false` until the selected campaign snapshot's source certification exists.
 - `python -B scripts/m4_engineering_smoke.py` builds a temporary append-only family,
-  records 35 attempt stages for two candidates across seven nested folds, stitches exact
+  records execution claims and terminal stages for two candidates across seven nested folds, stitches exact
   OOS returns, proves zero pre-freeze LOCKED attempts, and produces an identity-bound
   `ENGINEERING_VALID` report. It always retains the external-evaluator/vault blockers.
 - `python -B scripts/locked_evaluator_smoke.py` proves that a matching sealed reservation and
@@ -150,9 +259,16 @@ rerun under the current contract.
 
 ## Next Critical Path
 
+Current engineering gaps and acceptance boundaries are listed in
+[CORRECTNESS_AUDIT.md](CORRECTNESS_AUDIT.md). In particular, completing the steps below also
+requires authenticated data certification, production execution-contract binding and a complete
+verified campaign history; supplying protocol numbers alone does not close those gaps.
+
 1. Certify Tushare `suspend_d` completeness and historical index availability; the
    `000300.SH` price-index semantics evidence and owner-selected tolerance are now bound,
-   but provider completeness and historical `available_at` remain unresolved.
+   but provider completeness and historical `available_at` remain unresolved. The full source
+   certification contract also requires revisions, lifecycle, company actions, daily values and
+   physical snapshot reconciliation; the M1 quality report alone does not exhaust that contract.
 2. Freeze one owner-approved research campaign and provision a persistent evaluator plus its
    role-separated keys from the independently smoke-tested fixed entry; only then can
    M0/M4/M6/M7 promotion work proceed.

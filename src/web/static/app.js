@@ -36,18 +36,20 @@ const colorClass = (v) => sign(v);
 // 导航
 // ============================================================
 
-const PANELS = ["workflow", "protocol", "dashboard", "workbench", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "governance", "locked-oos", "reports", "settings"];
+const PANELS = ["studio", "workflow", "protocol", "dashboard", "workbench", "daily", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "governance", "locked-oos", "reports", "settings"];
 const PANEL_TITLES = {
+  studio: "策略实验室",
   workflow: "研究工作流",
   protocol: "研究协议",
   dashboard: "历史总览",
   workbench: "监督工作台",
+  daily: "每日操作",
   data: "数据",
   universe: "股票池",
   generate: "策略生成",
   strategies: "策略库",
   backtest: "日频回测",
-  optimize: "M6 优化",
+  optimize: "AI 优化",
   "anti-overfit": "反过拟合",
   governance: "候选晋级与导出",
   "locked-oos": "Locked OOS",
@@ -58,7 +60,7 @@ const PANEL_TITLES = {
 const TOOL_PANELS = new Set(["protocol", "data", "universe", "generate", "strategies", "backtest", "optimize", "anti-overfit", "governance", "locked-oos"]);
 const MUTATION_CONTROLS = ["universe-upload-btn", "gen-btn", "bt-btn", "opt-run-btn", "m7-run-btn"];
 
-let currentPanel = "workflow";
+let currentPanel = "studio";
 let wsCurrent = null;
 let workflowState = null;
 let dashboardChartBox = null;
@@ -71,7 +73,8 @@ window.addEventListener("resize", () => {
 }, { passive: true });
 
 function showPanel(name) {
-  if (!PANELS.includes(name)) name = "workflow";
+  if (["workflow", "protocol", "workbench", "universe", "generate", "strategies", "backtest", "anti-overfit", "governance", "locked-oos", "dashboard"].includes(name)) name = "studio";
+  if (!PANELS.includes(name)) name = "studio";
   currentPanel = name;
   $$(".panel").forEach(p => p.classList.add("hidden"));
   const panel = $(`#panel-${name}`);
@@ -83,6 +86,11 @@ function showPanel(name) {
     ? (workflowState?.campaign?.label || "加载研究批次…")
     : PANEL_TITLES[name];
   $("#topbar-back").classList.toggle("invisible", name === "workflow");
+  if (name === "studio") {
+    $("#topbar-kicker").textContent = "QUANTFACTORY";
+    $("#mode-badge").textContent = "历史回测";
+    $("#topbar-back").classList.add("invisible");
+  }
   closeRailMenu();
   // 调用对应渲染器
   const fn = RENDERERS[name];
@@ -137,7 +145,7 @@ $$('#rail-menu [data-panel]').forEach((item) => {
   });
 });
 
-$("#topbar-back")?.addEventListener("click", () => navigatePanel("workflow"));
+$("#topbar-back")?.addEventListener("click", () => navigatePanel("studio"));
 document.addEventListener("click", (event) => {
   if (!event.target.closest("#rail-menu") && !event.target.closest("#rail-menu-toggle")) {
     closeRailMenu();
@@ -438,7 +446,7 @@ function setStatus(kind, text) {
 }
 
 async function applyReadOnlyBoundary(root, panelName) {
-  if (!root) return;
+  if (!root || ["studio", "optimize", "data", "reports"].includes(panelName)) return;
   if (!workflowState) {
     try { await ensureWorkflow(); } catch (error) { /* Fail closed below. */ }
   }
@@ -1667,6 +1675,7 @@ RENDERERS.workbench = async function () {
   const root = $("#panel-workbench");
   root.innerHTML = `
     <h1 class="page-title">监督工作台</h1>
+    <div class="card mb-3"><div class="flex-between"><div><strong>每日操作</strong><p class="muted">交易日 09:00 更新操作清单，并核对上一交易日的模拟成交。</p></div><button class="btn btn-primary" id="workbench-daily">查看每日操作</button></div></div>
     <p class="page-sub">持久作业身份、状态链和结果摘要（本机只读）</p>
     <div class="alert warn mb-3">前向观察仅为可选诊断，不阻塞导出；这里不会启动、取消或批准任务，线程式作业的 cancel_requested 也不代表底层已终止。</div>
     <div class="grid mb-3" style="grid-template-columns: minmax(460px, 1.2fr) minmax(360px, 1fr); gap: 16px;">
@@ -1684,6 +1693,7 @@ RENDERERS.workbench = async function () {
     </div>
   `;
   $("#workbench-refresh").onclick = () => RENDERERS.workbench();
+  $("#workbench-daily").onclick = () => navigatePanel("daily");
   try {
     const payload = await api.get("/api/jobs");
     renderWorkbenchJobs(payload.jobs || []);
@@ -3252,7 +3262,7 @@ async function populateM7RunSelect() {
     const reports = await api.get("/api/reports");
     const runs = (reports.runs || []).filter(item => item.kind === "m6");
     select.innerHTML = `<option value="">请选择 M6 运行</option>` + runs.map(item =>
-      `<option value="${esc(item.name)}" ${item.m7_evidence_complete ? "" : "disabled"}>${esc(item.display_name || item.name)} · ${esc(fmtDateTime(item.mtime_iso))}${item.m7_evidence_complete ? "" : " · 旧版证据，需重跑 M6"}</option>`
+      `<option value="${esc(item.name)}" title="${esc(item.m7_evidence_reason || "")}" ${item.m7_evidence_complete ? "" : "disabled"}>${esc(item.display_name || item.name)} · ${esc(fmtDateTime(item.mtime_iso))}${item.m7_evidence_complete ? "" : " · 家族证据未通过核验"}</option>`
     ).join("");
     const compatibleRuns = runs.filter(item => item.m7_evidence_complete);
     const pending = sessionStorage.getItem("qf.m7.handoff");
@@ -3261,7 +3271,7 @@ async function populateM7RunSelect() {
       await loadM7Handoff(pending);
     } else if (!compatibleRuns.length) {
       sessionStorage.removeItem("qf.m7.handoff");
-      $("#m7-handoff-summary").innerHTML = `<div class="alert warn">当前只有旧版 M6 运行。请回到“M6 有界优化”用当前版本重跑一次，生成完整曲线证据后再交接。</div>`;
+      $("#m7-handoff-summary").innerHTML = `<div class="alert warn">当前没有通过完整家族核验的 M6 运行。请查看运行的阻断原因；补齐证据时须保留已有试验记录与预算，不能清空历史重新计数。</div>`;
     }
   } catch (error) {
     select.innerHTML = `<option value="">M6 列表加载失败</option>`;
@@ -3700,5 +3710,7 @@ function tick() {
 setInterval(tick, 1000);
 tick();
 
-const initial = (location.hash || "#workflow").replace(/^#/, "");
-showPanel(initial);
+window.addEventListener("DOMContentLoaded", () => {
+  const initial = (location.hash || "#studio").replace(/^#/, "");
+  showPanel(initial === "workflow" ? "studio" : initial);
+});

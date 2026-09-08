@@ -71,6 +71,7 @@ class FileFeatureExchange(Exchange):
     ) -> None:
         if not isinstance(data_session, DevDataSession):
             raise DataAccessDenied("FileFeatureExchange 缺少 DEV data session")
+        data_session.assert_strategy_execution_allowed()
         # Preserve the exact RAW/Qlib lineage for event-ledger reconciliation.
         # Consumers must compare this session identity instead of combining a
         # quote DataFrame with company actions from another snapshot.

@@ -20,7 +20,9 @@ from src.evaluation.evidence import (
     seal_evidence_bundle,
     verify_evidence_bundle,
 )
+from src.experiments import ExperimentRegistry, ExperimentStatus
 from src.optimization.m6 import UnifiedStrategyCandidate, build_artifact_candidates
+from src.optimization.orchestrator import optimization_result_from_dict
 from src.optimization.param_opt import BacktestContext
 from src.research_protocol import RunAuthorization
 from src.strategy_factory.artifact import StrategyArtifact
@@ -87,6 +89,7 @@ class M6Handoff:
     recommended_candidate_id: str
     validation_observations: int
     evidence_manifest_hash: str
+    family_history_hash: str
     blockers: tuple[str, ...]
 
     @property
@@ -132,6 +135,7 @@ class M6Handoff:
             "baseline_aum": execution["init_cash"],
             "baseline_volume_participation": costs.get("volume_participation"),
             "evidence_manifest_hash": self.evidence_manifest_hash,
+            "family_history_hash": self.family_history_hash,
             "blockers": list(self.blockers),
             "locked_oos_access": "NOT_INJECTED",
             "threshold_policy": "OWNER_MUST_SUPPLY_ALL",
@@ -189,6 +193,143 @@ def _complete_curve_family(
     return len(expected_dates)
 
 
+def _verify_family_history(
+    result: Mapping[str, object],
+    candidates: tuple[UnifiedStrategyCandidate, ...],
+    authorization_run_id: object,
+) -> str:
+    """Require this bundle to account for every claimed trial in its actual family."""
+    try:
+        snapshot = ExperimentRegistry(
+            optimize_svc.EXPERIMENT_REGISTRY_PATH, read_only=True
+        ).verified_snapshot()
+    except Exception as exc:
+        raise M7HandoffError(f"M6 家族账本无法验证: {redact_secrets(exc)}") from exc
+    family = next(
+        (item for item in snapshot.families if item.family_id == result.get("family_id")), None
+    )
+    if family is None or family.experiment_type != "bounded_parameter_code_optimization":
+        raise M7HandoffError("M6 家族账本缺少匹配的不可变 family")
+    registered_candidates = family.definition.get("candidates")
+    expected_candidates = [item.candidate.to_dict() for item in candidates]
+    if (
+        not isinstance(registered_candidates, list)
+        or len(registered_candidates) != len(expected_candidates)
+        or any(item not in registered_candidates for item in expected_candidates)
+        or family.definition.get("data_snapshot") != result.get("data_snapshot")
+        or family.definition.get("run_contract") != result.get("run_contract")
+    ):
+        raise M7HandoffError("M6 家族账本定义与封存候选/数据/执行合同不一致")
+    events = [
+        item
+        for item in snapshot.events
+        if item.family_id == family.family_id and item.event_type == "attempt"
+    ]
+    if (
+        not isinstance(authorization_run_id, str)
+        or not events
+        or any(item.context.get("run_id") != authorization_run_id for item in events)
+    ):
+        raise M7HandoffError("M6 家族存在未解释的其他运行或中断尝试，不能冒充完整家族")
+    outcomes = result["outcomes"]
+    assert isinstance(outcomes, list)
+    attempt_ids = {item.attempt_number for item in events}
+    if len(attempt_ids) != len(outcomes):
+        raise M7HandoffError("M6 家族存在未解释尝试，不能只用最后一轮候选做统计")
+    seen: set[int] = set()
+    ranked = result["ranked_candidate_ids"]
+    assert isinstance(ranked, list)
+    terminal_sequences = [item.sequence for item in events if item.stage == "candidate"]
+    for outcome in outcomes:
+        assert isinstance(outcome, Mapping)
+        number = outcome.get("attempt_number")
+        if isinstance(number, bool) or not isinstance(number, int) or number in seen:
+            raise M7HandoffError("M6 家族 outcome 缺少唯一 attempt_number")
+        seen.add(number)
+        trial = [item for item in events if item.attempt_number == number]
+        starts = [item for item in trial if item.stage == "candidate.started"]
+        terminals = [item for item in trial if item.stage == "candidate"]
+        selections = [item for item in trial if item.stage == "selection"]
+        freezes = [item for item in trial if item.stage == "human.freeze"]
+        if (
+            len(starts) != 1
+            or len(terminals) != 1
+            or starts[0].status is not ExperimentStatus.STARTED
+            or terminals[0].status not in {ExperimentStatus.SUCCESS, ExperimentStatus.REJECTED}
+            or outcome.get("status") != terminals[0].status.value
+            or starts[0].sequence >= terminals[0].sequence
+            or starts[0].context != terminals[0].context
+            or any(
+                item.payload.get("candidate_id") != outcome.get("candidate_id") for item in trial
+            )
+            or any(
+                item.stage
+                not in {
+                    "candidate.started",
+                    "candidate",
+                    "control.annotation",
+                    "selection",
+                    "human.freeze",
+                }
+                for item in trial
+            )
+            or any(terminals[0].payload.get(key) != value for key, value in outcome.items())
+        ):
+            raise M7HandoffError("M6 家族执行前记账/终态与完整候选结果不一致，须重新形成证据")
+        candidate_id = str(outcome["candidate_id"])
+        if terminals[0].status is ExperimentStatus.SUCCESS:
+            if candidate_id not in ranked or len(selections) != 1:
+                raise M7HandoffError("M6 家族缺少成功候选的唯一排名记录")
+            selection = selections[0]
+            expected_status = (
+                ExperimentStatus.ACCEPTED
+                if candidate_id == result["recommended_candidate_id"]
+                else ExperimentStatus.REJECTED
+            )
+            if (
+                selection.status is not expected_status
+                or selection.payload.get("rank") != ranked.index(candidate_id) + 1
+                or selection.payload.get("objective_value") != outcome.get("objective_value")
+                or selection.payload.get("objective") != family.definition.get("objective")
+                or selection.sequence <= max(terminal_sequences)
+            ):
+                raise M7HandoffError("M6 家族排名/推荐与先评估后选择的记录不一致")
+        elif candidate_id in ranked or selections or freezes:
+            raise M7HandoffError("M6 被硬约束拒绝的候选不能进入排名或冻结")
+        for event in trial:
+            if event.stage == "control.annotation" and (
+                event.status is not ExperimentStatus.SUCCESS
+                or not starts[0].sequence < event.sequence < terminals[0].sequence
+            ):
+                raise M7HandoffError("M6 家族人工注释顺序或状态不一致")
+        for event in freezes:
+            payload = event.payload
+            body = {
+                key: value
+                for key, value in payload.items()
+                if key not in {"freeze_hash", "frozen", "promotion_allowed"}
+            }
+            freeze_hash = hashlib.sha256(
+                json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            if (
+                event.status is not ExperimentStatus.FROZEN
+                or event.sequence <= selections[0].sequence
+                or payload.get("family_id") != family.family_id
+                or payload.get("optimization_result_hash") != result["result_hash"]
+                or payload.get("freeze_hash") != freeze_hash
+                or payload.get("frozen") is not True
+                or payload.get("promotion_allowed") is not False
+            ):
+                raise M7HandoffError("M6 家族人工冻结未绑定当前结果")
+    return hashlib.sha256(
+        json.dumps(
+            [family.created_event_hash, *[item.event_hash for item in events]],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
 def load_m6_handoff(run_id: str) -> M6Handoff:
     """Authenticate one direct-child M6 evidence bundle and rebuild its family."""
     if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id:
@@ -209,6 +350,14 @@ def load_m6_handoff(run_id: str) -> M6Handoff:
         raise M7HandoffError("M6 缺少 M7 handoff 证据: " + ", ".join(missing))
 
     result = _verified_json(bundle, "optimization_result.json")
+    if result.get("campaign_identity") is not None:
+        raise M7HandoffError(
+            "此 M6 已绑定跨运行 campaign；请使用 campaign M7 完整历史入口，不能按单个 family 统计"
+        )
+    try:
+        optimization_result_from_dict(result)
+    except (TypeError, ValueError) as exc:
+        raise M7HandoffError(f"M6 结果合同或内容哈希校验失败: {redact_secrets(exc)}") from exc
     catalog_raw = _verified_json(bundle, "candidate_manifest.json")
     run_manifest = _verified_json(bundle, "run_manifest.json")
     traces = _verified_json(bundle, "candidate_traces.json")
@@ -235,7 +384,11 @@ def load_m6_handoff(run_id: str) -> M6Handoff:
         for item in outcomes
         if isinstance(item, Mapping) and isinstance(item.get("candidate_id"), str)
     ]
-    if len(outcome_ids) != len(outcomes) or set(outcome_ids) != set(catalog):
+    if (
+        len(outcome_ids) != len(outcomes)
+        or len(set(outcome_ids)) != len(outcome_ids)
+        or set(outcome_ids) != set(catalog)
+    ):
         raise M7HandoffError("M6 没有记录完整候选家族的评估结果")
     trace_ids = traces.get("candidate_ids")
     if not isinstance(trace_ids, list) or set(trace_ids) != set(catalog):
@@ -285,6 +438,9 @@ def load_m6_handoff(run_id: str) -> M6Handoff:
         raise M7HandoffError(f"M6 候选家族无法重建: {redact_secrets(exc)}") from exc
     if {item.candidate.candidate_id for item in candidates} != set(catalog):
         raise M7HandoffError("重建候选 ID 与封存的 M6 家族不一致")
+    if run_manifest.get("run_id") != bundle.manifest.get("run_id"):
+        raise M7HandoffError("M6 run/evidence 的授权运行身份不一致")
+    family_history_hash = _verify_family_history(result, candidates, run_manifest.get("run_id"))
 
     contract = _mapping(result.get("run_contract"), "run_contract")
     train = _mapping(contract.get("train_window"), "train_window")
@@ -338,6 +494,7 @@ def load_m6_handoff(run_id: str) -> M6Handoff:
         recommended_candidate_id=recommended,
         validation_observations=validation_observations,
         evidence_manifest_hash=bundle.manifest_hash,
+        family_history_hash=family_history_hash,
         blockers=blockers,
     )
 
@@ -356,6 +513,12 @@ async def run(
     authorization: RunAuthorization,
 ) -> dict[str, object]:
     """Replay an authenticated handoff using only explicitly supplied M7 policy."""
+    refreshed = await asyncio.to_thread(load_m6_handoff, handoff.run_id)
+    if (
+        refreshed.evidence_manifest_hash != handoff.evidence_manifest_hash
+        or refreshed.family_history_hash != handoff.family_history_hash
+    ):
+        raise M7HandoffError("M6 家族证据在 M7 执行前已变化")
     session = require_dev_data_session(data_session, operation="M7 artifact family replay")
     contract = _mapping(handoff.result["run_contract"], "run_contract")
     execution = _mapping(handoff.run_manifest["execution_policy"], "execution_policy")
@@ -451,6 +614,12 @@ async def run(
         benchmark=benchmark,
         policy=policy,
     )
+    refreshed = await asyncio.to_thread(load_m6_handoff, handoff.run_id)
+    if (
+        refreshed.evidence_manifest_hash != handoff.evidence_manifest_hash
+        or refreshed.family_history_hash != handoff.family_history_hash
+    ):
+        raise M7HandoffError("M6 家族证据在 M7 执行中已变化，不能封存统计结论")
     await job.send_progress(expected_replays, expected_replays, label="M7 证据聚合完成")
     payload: dict[str, object] = {
         "schema_version": "quantfactory.web-m7-artifact-replay.v1",
@@ -462,6 +631,7 @@ async def run(
             "family_id": handoff.result["family_id"],
             "result_hash": handoff.result["result_hash"],
             "evidence_manifest_hash": handoff.evidence_manifest_hash,
+            "family_history_hash": handoff.family_history_hash,
         },
         "run_config": {
             **scenario,

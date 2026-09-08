@@ -396,6 +396,7 @@ def iterate_strategy(
     point_in_time_universe: PointInTimeIndexUniverse | None = None,
     experiment_registry: ExperimentRegistry | None = None,
     experiment_context: Mapping[str, Any] | object | None = None,
+    campaign_revision_hash: str | None = None,
 ) -> CodeIterResult:
     """对一段已通过校验的策略代码做 N 轮 LLM 迭代改进。
 
@@ -413,6 +414,19 @@ def iterate_strategy(
         signal_price / corporate_actions / unknown_st_policy: 传给 runner
         data_session: 由调用方授权的 DEV 数据会话；真实回测缺失时关闭失败
     """
+    if isinstance(data_session, DevDataSession):
+        data_session.assert_strategy_execution_allowed()
+    from src.data_access import DateWindow
+    from src.optimization.campaign_binding import verify_campaign_binding
+
+    verify_campaign_binding(
+        experiment_registry,
+        campaign_revision_hash,
+        data_session=data_session,
+        window=DateWindow(start, end),
+        pool=pool,
+        point_in_time_universe=point_in_time_universe,
+    )
     if not initial_code.strip():
         raise ValueError("initial_code 不能为空")
     if n_rounds <= 0:
@@ -433,6 +447,7 @@ def iterate_strategy(
         family = experiment_registry.register_family(
             context=experiment_context,
             experiment_type="code_iteration",
+            campaign_revision_hash=campaign_revision_hash,
             definition=_experiment_definition(
                 initial_code=initial_code,
                 form=form,
@@ -462,6 +477,14 @@ def iterate_strategy(
     rounds: list[IterationRecord] = []
 
     # 0. 跑一次"初版"做基线
+    if experiment_registry is not None:
+        experiment_registry.claim_attempt(
+            context=experiment_context,
+            family_id=family_id,
+            attempt_number=0,
+            stage="baseline",
+            payload={"code_hash": _code_hash(initial_code)},
+        )
     try:
         baseline_strategy = _make_strategy(form, initial_code, top_n)
         baseline = _backtest_once(
@@ -532,6 +555,14 @@ def iterate_strategy(
     )
 
     for round_idx in range(1, n_rounds + 1):
+        if experiment_registry is not None:
+            experiment_registry.claim_attempt(
+                context=experiment_context,
+                family_id=family_id,
+                attempt_number=round_idx,
+                stage="candidate",
+                payload={"parent_code_hash": _code_hash(current_code)},
+            )
         prompt = _build_prompt(form, user_request, current_code, current_metrics)
         try:
             resp = client.chat(

@@ -33,6 +33,13 @@ from src.data_access.fs_safety import (
     UnsafeFilesystemBoundary,
     assert_trusted_directory_ancestors,
 )
+from src.experiments.campaign import (
+    LockedExposureReceipt,
+    LockedExposureRequest,
+    SignedCampaignDocument,
+    signed_campaign_document_from_dict,
+)
+from src.experiments.registry import ExperimentRegistry
 
 from .contracts import (
     LockedEvaluationContractError,
@@ -95,12 +102,50 @@ class LockedEvaluationStatus:
 class LockedEvaluationDataset:
     """Manifest-scoped byte reader available only inside one evaluator callback."""
 
-    def __init__(self, *, root: Path, manifest: LockedManifest) -> None:
+    def __init__(
+        self, *, root: Path, manifest: LockedManifest, claimed_window: DateWindow | None = None
+    ) -> None:
         self._root = _resolve_sealed_vault_root(root)
         self._root_identity = _directory_identity(self._root)
         self._manifest = manifest
         self._entries = MappingProxyType({entry.relative_path: entry for entry in manifest.entries})
+        if claimed_window is not None:
+            self._verify_claimed_metadata(claimed_window)
         self.verify_all()
+
+    def _verify_claimed_metadata(self, window: DateWindow) -> None:
+        from src.data_access.snapshot import (
+            MAX_SNAPSHOT_MANIFEST_BYTES,
+            SNAPSHOT_MANIFEST_NAME,
+            _manifest_from_dict,
+            _reject_duplicate_json_object,
+        )
+
+        entry = self._entries.get(SNAPSHOT_MANIFEST_NAME)
+        if entry is None or entry.size_bytes > MAX_SNAPSHOT_MANIFEST_BYTES:
+            raise LockedEvaluatorError("campaign Locked 缺少有界 snapshot manifest")
+        payload = json.loads(
+            self.read_bytes(SNAPSHOT_MANIFEST_NAME),
+            object_pairs_hook=_reject_duplicate_json_object,
+        )
+        embedded = _manifest_from_dict(payload)
+        if payload != embedded.to_dict():
+            raise LockedEvaluatorError("campaign embedded manifest 非规范或 hash 不符")
+        if embedded.snapshot_id != self._manifest.snapshot_id or embedded.coverage != window:
+            raise LockedEvaluatorError("campaign snapshot 必须精确覆盖已 claim 的物理窗口")
+        expected = {SNAPSHOT_MANIFEST_NAME}
+        for item in embedded.entries:
+            if not window.contains(item.event_time):
+                raise LockedEvaluatorError("campaign snapshot object 超出已 claim 窗口")
+            relative = f"objects/{item.root_id}/{item.relative_path}"
+            expected.add(relative)
+            locked = self._entries.get(relative)
+            if locked is None or (
+                locked.content_hash != item.content_hash or locked.size_bytes != item.size_bytes
+            ):
+                raise LockedEvaluatorError("campaign embedded object 与封存 manifest 不一致")
+        if set(self._entries) != expected:
+            raise LockedEvaluatorError("campaign vault 不得包含未声明的额外对象")
 
     @property
     def manifest_hash(self) -> str:
@@ -151,7 +196,12 @@ EvaluationAdapter = Callable[
 
 
 class LockedEvaluatorService:
-    """Persist signed requests and consume each credential before any LOCKED read."""
+    """Consume campaign exposure before reads and retain legacy one-use evaluations.
+
+    Campaign requests bind a global signed claim and use only the frozen adapter.
+    Legacy requests retain their original registration checks and cannot establish
+    cross-campaign independence or emit campaign exposure evidence.
+    """
 
     def __init__(
         self,
@@ -161,6 +211,7 @@ class LockedEvaluatorService:
         evaluator_key_id: str,
         evaluator_private_key: Ed25519PrivateKey,
         evaluator_environment_hash: str,
+        campaign_registry: ExperimentRegistry | None = None,
     ) -> None:
         if not isinstance(audit, AuditLedger):
             raise TypeError("audit 必须是 AuditLedger")
@@ -168,6 +219,9 @@ class LockedEvaluatorService:
             raise TypeError("trust_policy 必须是 LockedEvaluationTrustPolicy")
         if not isinstance(evaluator_private_key, Ed25519PrivateKey):
             raise TypeError("evaluator_private_key 必须是 Ed25519PrivateKey")
+        if campaign_registry is not None and not isinstance(campaign_registry, ExperimentRegistry):
+            raise TypeError("campaign_registry 必须是 ExperimentRegistry")
+        self._campaign_registry = campaign_registry
         self._audit = audit
         self._trust_policy = trust_policy
         self._evaluator_key_id = _identifier(evaluator_key_id, "evaluator_key_id")
@@ -205,6 +259,7 @@ class LockedEvaluatorService:
         signed_request: SignedLockedEvaluationRequest,
         manifest: LockedManifest,
         vault_root: str | Path,
+        campaign_exposure: SignedCampaignDocument | None = None,
     ) -> LockedEvaluationStatus:
         """Verify and persist an owner-authorized request without exposing a data path."""
         try:
@@ -256,13 +311,23 @@ class LockedEvaluatorService:
             manifest=manifest,
         )
         try:
-            dataset = LockedEvaluationDataset(root=Path(vault_root), manifest=manifest)
+            self._validate_campaign_binding(request, campaign_exposure)
+        except LockedEvaluatorError as exc:
+            self._deny(context, "locked.eval.register", exc.reason, request)
+        try:
+            if request.campaign_exposure_request_hash is not None:
+                # Register only directory identity and caller-provided signed metadata.
+                # Even the embedded manifest is not opened before the global claim.
+                root = _resolve_sealed_vault_root(Path(vault_root))
+                root_device, root_inode, root_mode = _directory_identity(root)
+            else:
+                dataset = LockedEvaluationDataset(root=Path(vault_root), manifest=manifest)
+                root = dataset._root
+                root_device, root_inode, root_mode = dataset._root_identity
         except (LockedEvaluatorError, OSError, UnsafeFilesystemBoundary, ValueError) as exc:
             self._deny(
                 context, "locked.eval.register", f"locked vault 封存校验失败: {exc}", request
             )
-        root = dataset._root
-        root_device, root_inode, root_mode = dataset._root_identity
         registered_at = now.isoformat(timespec="microseconds")
         signed_json = _canonical_json(signed_request.to_dict())
         manifest_json = _canonical_json(manifest.to_dict())
@@ -309,6 +374,12 @@ class LockedEvaluatorService:
                         registered_at,
                     ),
                 )
+                if campaign_exposure is not None:
+                    connection.execute(
+                        """INSERT INTO locked_evaluation_campaign_requests
+                        (request_hash, signed_exposure_json) VALUES (?, ?)""",
+                        (request.request_hash, _canonical_json(campaign_exposure.to_dict())),
+                    )
                 self._audit._append_in_transaction(
                     connection,
                     context=context,
@@ -393,10 +464,23 @@ class LockedEvaluatorService:
             request_hash=request_hash,
             credential=credential,
         )
+        campaign_claim: LockedExposureReceipt | None = None
         try:
+            if request.campaign_exposure_request_hash is not None:
+                campaign_claim = self._claim_campaign_exposure(context, request, evaluator)
+            root = _resolve_sealed_vault_root(Path(row["vault_root"]))
+            if _directory_identity(root) != (
+                int(row["root_device"]),
+                int(row["root_inode"]),
+                int(row["root_mode"]),
+            ):
+                raise LockedEvaluatorError("locked vault root 与注册身份不一致")
             dataset = LockedEvaluationDataset(
-                root=Path(row["vault_root"]),
+                root=root,
                 manifest=manifest,
+                claimed_window=(
+                    campaign_claim.signed_request.document.window if campaign_claim else None
+                ),
             )
             if dataset._root_identity != (
                 int(row["root_device"]),
@@ -407,7 +491,11 @@ class LockedEvaluatorService:
             outcome = evaluator(dataset, request)
             if not isinstance(outcome, LockedEvaluationOutcome):
                 raise LockedEvaluationContractError("evaluator 必须返回 LockedEvaluationOutcome")
+            if any(key.startswith("campaign_") for key in outcome.evidence_hashes):
+                raise LockedEvaluatorError("campaign evidence 只能来自全局曝光 claim")
             dataset.verify_all()
+            if campaign_claim is not None:
+                outcome = self._bind_campaign_outcome(outcome, campaign_claim)
         # The adapter is the untrusted execution boundary: every ordinary failure must
         # consume the claim and become signed fail-closed evidence.
         except Exception as exc:  # noqa: BLE001
@@ -424,11 +512,100 @@ class LockedEvaluatorService:
                 },
                 blockers=("evaluation_execution_failed",),
             )
+            if campaign_claim is not None:
+                outcome = self._bind_campaign_outcome(outcome, campaign_claim)
         return self._finalize(
             context=context,
             request=request,
             outcome=outcome,
             consumption_hash=consumption_hash,
+        )
+
+    def _validate_campaign_binding(
+        self, request: LockedEvaluationRequest, signed: SignedCampaignDocument | None
+    ) -> None:
+        expected = request.campaign_exposure_request_hash
+        if expected is None:
+            if signed is not None:
+                raise LockedEvaluatorError("campaign exposure 必须预先绑定 owner-signed request")
+            return
+        if self._campaign_registry is None:
+            raise LockedEvaluatorError("campaign request 缺少可信全局 registry")
+        if not isinstance(signed, SignedCampaignDocument) or not isinstance(
+            signed.document, LockedExposureRequest
+        ):
+            raise LockedEvaluatorError("campaign request 缺少 signed Locked exposure")
+        if signed.document.content_hash != expected:
+            raise LockedEvaluatorError("campaign exposure 与 owner-signed request 不一致")
+        if not signed.document.window.contains(request.window):
+            raise LockedEvaluatorError("campaign exposure 不含完整评分窗口")
+
+    def _claim_campaign_exposure(
+        self,
+        context: RunDataContext,
+        request: LockedEvaluationRequest,
+        evaluator: EvaluationAdapter,
+    ) -> LockedExposureReceipt:
+        from .strategy_adapter import LockedStrategyBacktestEvaluator
+
+        if type(evaluator) is not LockedStrategyBacktestEvaluator:
+            raise LockedEvaluatorError("campaign Locked 仅允许冻结策略执行器")
+        with self._audit._transaction() as connection:
+            self._audit._verify_connection(connection)
+            row = connection.execute(
+                "SELECT signed_exposure_json FROM locked_evaluation_campaign_requests "
+                "WHERE request_hash = ?",
+                (request.request_hash,),
+            ).fetchone()
+        if row is None:
+            raise LockedEvaluatorError("campaign signed exposure 持久绑定缺失")
+        signed = signed_campaign_document_from_dict(json.loads(row["signed_exposure_json"]))
+        self._validate_campaign_binding(request, signed)
+        evaluator.validate_campaign_request(request, signed.document)
+        assert self._campaign_registry is not None
+        revision = self._campaign_registry.campaign_revision(signed.document.campaign_revision_hash)
+        if revision.protocol_hash != request.protocol_hash:
+            raise LockedEvaluatorError("campaign revision 与 evaluation protocol 不一致")
+        # This commits in the global registry before any dataset construction. A
+        # subsequent local-audit failure or interruption never releases seen dates.
+        receipt = self._campaign_registry.claim_locked_exposure(signed)
+        self._campaign_registry.verify_locked_exposure_receipt(receipt)
+        with self._audit._transaction() as connection:
+            self._audit._verify_connection(connection)
+            connection.execute(
+                """INSERT INTO locked_evaluation_campaign_claims
+                (request_hash, receipt_json) VALUES (?, ?)""",
+                (request.request_hash, _canonical_json(receipt.to_dict())),
+            )
+            self._audit._append_in_transaction(
+                connection,
+                context=context,
+                action="locked.eval.campaign_exposure",
+                decision=AuditDecision.ALLOW,
+                reason="global Locked exposure permanently claimed before dataset access",
+                details={
+                    **_audit_identity(request),
+                    "campaign_locked_exposure": receipt.event_hash,
+                    "campaign_locked_request": signed.document.content_hash,
+                    "ledger_id": receipt.ledger_id,
+                    "sequence": receipt.sequence,
+                },
+            )
+        return receipt
+
+    @staticmethod
+    def _bind_campaign_outcome(
+        outcome: LockedEvaluationOutcome, receipt: LockedExposureReceipt
+    ) -> LockedEvaluationOutcome:
+        return LockedEvaluationOutcome(
+            status=outcome.status,
+            metrics=outcome.metrics,
+            evidence_hashes={
+                **outcome.evidence_hashes,
+                "campaign_locked_exposure": receipt.event_hash,
+                "campaign_locked_request": receipt.signed_request.document.content_hash,
+            },
+            blockers=outcome.blockers,
         )
 
     def evaluate_frozen_strategy(
@@ -931,6 +1108,18 @@ class LockedEvaluatorService:
                 completion_audit_event_hash TEXT NOT NULL UNIQUE
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS locked_evaluation_campaign_requests (
+                request_hash TEXT PRIMARY KEY REFERENCES locked_evaluation_requests(request_hash),
+                signed_exposure_json TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS locked_evaluation_campaign_claims (
+                request_hash TEXT PRIMARY KEY REFERENCES locked_evaluation_claims(request_hash),
+                receipt_json TEXT NOT NULL
+            )
+            """,
         )
         for statement in statements:
             connection.execute(statement)
@@ -939,6 +1128,8 @@ class LockedEvaluatorService:
             "locked_evaluation_claims",
             "locked_evaluation_claim_events",
             "locked_evaluation_results",
+            "locked_evaluation_campaign_requests",
+            "locked_evaluation_campaign_claims",
         ):
             connection.execute(f"""
                 CREATE TRIGGER IF NOT EXISTS {table}_no_update

@@ -157,7 +157,9 @@ def generate_strategy(
                 active_prompt,
                 system=f"只返回严格 StrategyArtifact JSON，不要解释。form={form}",
                 temperature=0.7,
-                max_tokens=2048,
+                # MiniMax reasoning and final JSON share the completion budget.
+                # 2048 can exhaust it before any executable artifact is emitted.
+                max_tokens=8192 if client.backend == "minimax" else 2048,
                 json_mode=True,
             )
         except Exception as exc:  # noqa: BLE001 - provider exceptions are not uniform.

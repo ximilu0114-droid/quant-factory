@@ -328,6 +328,8 @@ async def run_full_anti_overfit(
         n_plateau_samples: P5.6 样本数
         on_progress: 进度回调 (phase, info)
     """
+    if isinstance(data_session, DevDataSession):
+        data_session.assert_strategy_execution_allowed()
     cost_cfg = cost_cfg or CostConfig()
     started_at = datetime.now(UTC).isoformat()
     report = OrchestratorReport(

@@ -579,6 +579,7 @@ async def import_locked_chain(
                 candidate_id=request.candidate_id,
                 receipt=parsed_receipt,
                 evaluator_public_key=evaluator_key,
+                expected_request=request,
                 expected_evaluator_identity_hash=request.evaluator_identity_hash,
                 actor=actor,
                 reason=reason,
@@ -618,6 +619,9 @@ async def build_export_approval_request(
         registry = _registry(create=True)
         assert registry is not None
         state = registry.state(package.candidate_id)
+        campaign_hash = state.evidence_hashes[CandidateStage.ENGINEERING_VALID.value].get(
+            "campaign_binding_hash"
+        )
         request = LifecycleTransitionRequest(
             candidate_id=package.candidate_id,
             from_stage=state.stage,
@@ -627,6 +631,7 @@ async def build_export_approval_request(
                 "clean_replay_report_hash": package.clean_replay_report_hash,
                 "external_execution_contract_hash": package.execution_contract_hash,
                 "known_limitations_hash": package.known_limitations_hash,
+                **({"campaign_binding_hash": campaign_hash} if campaign_hash is not None else {}),
             },
             actor=actor,
             reason=reason,

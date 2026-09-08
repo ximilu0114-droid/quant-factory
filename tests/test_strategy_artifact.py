@@ -91,6 +91,24 @@ def test_frozen_response_builds_same_artifact_identity() -> None:
     assert first.credibility == "EXPERIMENTAL"
 
 
+def test_minimax_generation_reserves_budget_for_reasoning_and_final_artifact():
+    from src.strategy_factory.llm_client import LLMResponse
+
+    calls = []
+
+    class Client:
+        backend = "minimax"
+        model = "fixture"
+
+        def chat(self, prompt, **kwargs):
+            calls.append(kwargs)
+            return LLMResponse(content=_response(), backend=self.backend, model=self.model)
+
+    result = generate_strategy("简单动量", form="func", client=Client())
+    assert result.validation.ok
+    assert calls[0]["max_tokens"] == 8192
+
+
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [

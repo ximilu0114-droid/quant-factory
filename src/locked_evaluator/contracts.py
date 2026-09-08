@@ -103,6 +103,7 @@ class LockedEvaluationRequest:
     issued_at: str
     expires_at: str
     nonce: str
+    campaign_exposure_request_hash: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -129,13 +130,19 @@ class LockedEvaluationRequest:
         object.__setattr__(self, "issued_at", issued.isoformat(timespec="microseconds"))
         object.__setattr__(self, "expires_at", expires.isoformat(timespec="microseconds"))
         object.__setattr__(self, "nonce", _identifier(self.nonce, "nonce"))
+        if self.campaign_exposure_request_hash is not None:
+            object.__setattr__(
+                self,
+                "campaign_exposure_request_hash",
+                _sha256(self.campaign_exposure_request_hash, "campaign_exposure_request_hash"),
+            )
 
     @property
     def request_hash(self) -> str:
         return _hash(self.to_dict())
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload = {
             "schema_version": "quantfactory.locked-evaluation-request.v1",
             "reservation_id": self.reservation_id,
             "candidate_id": self.candidate_id,
@@ -152,6 +159,10 @@ class LockedEvaluationRequest:
             "expires_at": self.expires_at,
             "nonce": self.nonce,
         }
+        if self.campaign_exposure_request_hash is not None:
+            payload["schema_version"] = "quantfactory.locked-evaluation-request.v2"
+            payload["campaign_exposure_request_hash"] = self.campaign_exposure_request_hash
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,9 +502,16 @@ def locked_evaluation_request_from_dict(payload: Mapping[str, object]) -> Locked
         "expires_at",
         "nonce",
     }
+    if isinstance(payload, Mapping) and payload.get("schema_version") == (
+        "quantfactory.locked-evaluation-request.v2"
+    ):
+        required.add("campaign_exposure_request_hash")
     if not isinstance(payload, Mapping) or set(payload) != required:
         raise LockedEvaluationContractError("locked evaluation request 字段集非法")
-    if payload.get("schema_version") != "quantfactory.locked-evaluation-request.v1":
+    if payload.get("schema_version") not in {
+        "quantfactory.locked-evaluation-request.v1",
+        "quantfactory.locked-evaluation-request.v2",
+    }:
         raise LockedEvaluationContractError("locked evaluation request schema_version 非法")
     window = _window_from_dict(payload["window"])
     request = LockedEvaluationRequest(
@@ -511,6 +529,7 @@ def locked_evaluation_request_from_dict(payload: Mapping[str, object]) -> Locked
         issued_at=payload["issued_at"],  # type: ignore[arg-type]
         expires_at=payload["expires_at"],  # type: ignore[arg-type]
         nonce=payload["nonce"],  # type: ignore[arg-type]
+        campaign_exposure_request_hash=payload.get("campaign_exposure_request_hash"),  # type: ignore[arg-type]
     )
     if dict(payload) != request.to_dict():
         raise LockedEvaluationContractError("locked evaluation request 非规范")

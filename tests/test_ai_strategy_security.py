@@ -20,6 +20,27 @@ from src.strategy_factory.validator import (
 )
 
 
+def test_worker_honors_declared_twenty_name_selection_without_relaxing_default():
+    code = """
+class DeclaredPortfolio:
+    def generate_target(self, trade_date, current_holdings, history, cash):
+        instruments = history.index.get_level_values('instrument').unique()
+        return {str(code): 0.05 for code in instruments}
+"""
+    history = pd.DataFrame(
+        {"$close": [1.0] * 20},
+        index=pd.MultiIndex.from_product(
+            [[pd.Timestamp("2024-01-02")], [f"S{i:02d}" for i in range(20)]],
+            names=["datetime", "instrument"],
+        ),
+    )
+    strategy = ClassStrategy(code, selection_count=20)
+    assert len(strategy.generate_target(pd.Timestamp("2024-01-02"), {}, history, 1000.0)) == 20
+    default = ClassStrategy(code)
+    with pytest.raises(StrategyExecutionError, match="selection limit"):
+        default.generate_target(pd.Timestamp("2024-01-02"), {}, history, 1000.0)
+
+
 def test_import_alias_cannot_bypass_file_io_block() -> None:
     code = """
 from builtins import open as allowed_alias
@@ -47,6 +68,164 @@ def factor_func(df):
 
     assert not result.ok
     assert any("read_pickle" in issue for issue in result.issues)
+
+
+@pytest.mark.parametrize("method", ["agg", "aggregate", "apply", "transform"])
+@pytest.mark.parametrize(
+    "dispatch",
+    [
+        "'to_pickle'",
+        "'eval'",
+        "'shift'",
+        "'to_' + 'pickle'",
+        "['mean', 'to_pickle']",
+        "{'$close': 'to_pickle'}",
+        "callback",
+    ],
+)
+def test_pandas_dispatch_cannot_unlock_unchecked_methods(method: str, dispatch: str) -> None:
+    code = f"""
+def factor_func(df):
+    callback = 'to_pickle'
+    try:
+        df.{method}({dispatch}, path='probe.pkl')
+    except Exception:
+        pass
+    return df['$close']
+"""
+
+    result = ast_check(code, allow_strategy_class=False)
+
+    assert not result.ok
+    assert any("分派" in issue for issue in result.issues)
+
+
+def test_pandas_keyword_dispatch_cannot_hide_an_unchecked_method() -> None:
+    code = """
+def factor_func(df):
+    df.aggregate(func='to_pickle', path='probe.pkl')
+    return df['$close']
+"""
+
+    result = ast_check(code, allow_strategy_class=False)
+
+    assert not result.ok
+    assert any("分派" in issue for issue in result.issues)
+
+
+@pytest.mark.parametrize(
+    "dispatch",
+    ["'mean'", "['mean', 'std']", "{'$close': ['min', 'max']}", "np.mean", "normalize"],
+)
+def test_pandas_dispatch_preserves_checked_numeric_callbacks(dispatch: str) -> None:
+    code = f"""
+def normalize(values):
+    return values.mean()
+
+def factor_func(df):
+    df.aggregate({dispatch})
+    return df['$close']
+"""
+
+    result = ast_check(code, allow_strategy_class=False)
+
+    assert result.ok, result.issues
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "np.mean = 'to_pickle'",
+        "alias = np\n    alias.mean = 'to_pickle'",
+        "self = np\n    self.mean = 'to_pickle'",
+        "(normalize := 'to_pickle')",
+    ],
+)
+def test_pandas_callback_identity_cannot_be_rebound(rebind: str) -> None:
+    code = f"""
+def normalize(values):
+    return values.mean()
+
+def factor_func(df):
+    {rebind}
+    df.aggregate(np.mean)
+    return df['$close']
+"""
+
+    result = ast_check(code, allow_strategy_class=False)
+
+    assert not result.ok
+
+
+def test_pandas_callback_module_cannot_be_redefined_as_a_class() -> None:
+    code = """
+class np:
+    mean = 'to_pickle'
+
+class Example(Strategy):
+    def __init__(self):
+        self.weight = 1.0
+
+    def generate_target(self, trade_date, current_holdings, history, cash):
+        history.aggregate(np.mean)
+        return {}
+"""
+
+    result = ast_check(code)
+
+    assert not result.ok
+
+
+def test_pandas_callback_identity_cannot_be_shadowed_by_an_argument() -> None:
+    code = """
+def normalize(values):
+    return values.mean()
+
+def factor_func(df, normalize='to_pickle'):
+    df.aggregate(normalize)
+    return df['$close']
+"""
+
+    result = ast_check(code, allow_strategy_class=False)
+
+    assert not result.ok
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["callback", "{'key': callback}", "[*callback]", "{**callback}"],
+)
+def test_pattern_matching_cannot_rebind_a_checked_callback(pattern: str) -> None:
+    code = f"""
+def callback(values):
+    return values.mean()
+
+def factor_func(df):
+    match 'eval':
+        case {pattern}:
+            pass
+    df.aggregate(callback, expr='1 + 1')
+    return df['$close']
+"""
+
+    result = ast_check(code, allow_strategy_class=False)
+
+    assert not result.ok
+    assert any("受保护名称" in issue for issue in result.issues)
+
+
+@pytest.mark.parametrize("method", ["agg", "aggregate", "apply", "transform"])
+def test_pandas_dispatch_method_cannot_escape_as_a_first_class_callable(method: str) -> None:
+    code = f"""
+def factor_func(df):
+    list(map(df.{method}, ['to_pickle']))
+    return df['$close']
+"""
+
+    result = ast_check(code, allow_strategy_class=False)
+
+    assert not result.ok
+    assert any("分派" in issue for issue in result.issues)
 
 
 def test_user_function_name_cannot_unlock_same_named_object_method(

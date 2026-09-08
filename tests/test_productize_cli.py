@@ -22,6 +22,7 @@ def test_verify_candidate_prints_truthful_non_approved_boundary(
         candidate_id="a" * 64,
         package_id="b" * 64,
         manifest_hash="c" * 64,
+        manifest={"lifecycle_evidence": {"ENGINEERING_VALID": {}}},
         strategy_artifact_hash="d" * 64,
         execution_contract_hash="e" * 64,
         known_limitations_hash="f" * 64,
@@ -36,6 +37,7 @@ def test_verify_candidate_prints_truthful_non_approved_boundary(
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "EXPORT_CANDIDATE"
     assert payload["export_approved"] is False
+    assert payload["campaign_binding_hash"] is None
     assert payload["order_submission"] == "NONE"
     assert "不等于 EXPORT_APPROVED" in payload["approval_note"]
 

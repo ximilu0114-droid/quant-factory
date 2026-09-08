@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from src.anti_overfit.m7_gate import M7EngineeringReport
 from src.backtest.m2_gate import M2EngineeringReport
+from src.data_access import DateWindow
 from src.evaluation.evidence import SealedEvidenceBundle, verify_evidence_bundle
+from src.experiments.campaign import LockedExposureReceipt
 from src.experiments.m4_gate import M4EngineeringReport
 from src.forward_validation.ledger import (
     ForwardCampaign,
@@ -18,8 +24,13 @@ from src.locked_evaluator import (
     LockedEvaluationContractError,
     LockedEvaluationOutcomeStatus,
     LockedEvaluationReceipt,
+    LockedEvaluationRequest,
+    LockedEvaluationTrustPolicy,
+    SignedLockedEvaluationRequest,
     verify_locked_evaluation_receipt,
+    verify_signed_locked_evaluation_request,
 )
+from src.locked_evaluator.strategy_adapter import LockedStrategyPackage
 from src.optimization.orchestrator import (
     FrozenOptimizationCandidate,
     OptimizationCandidate,
@@ -28,6 +39,7 @@ from src.optimization.orchestrator import (
 )
 from src.strategy_factory.artifact import StrategyArtifact
 
+from .campaign_binding import CampaignPromotionBinding
 from .lifecycle import CandidateStage, LifecycleError, LifecycleTransitionRequest
 
 
@@ -79,6 +91,7 @@ def _m4_hash(report: M4EngineeringReport) -> str:
 
 
 def _m6_hash(result: OptimizationResult) -> str:
+    serialized = result.to_dict()
     body = {
         "schema_version": "quantfactory.bounded-optimization-result.v1",
         "family_id": result.family_id,
@@ -87,9 +100,11 @@ def _m6_hash(result: OptimizationResult) -> str:
         "ranked_candidate_ids": list(result.ranked_candidate_ids),
         "outcomes": [outcome.to_dict() for outcome in result.outcomes],
         "stopped_reason": result.stopped_reason,
-        "data_snapshot": dict(result.data_snapshot),
+        "data_snapshot": serialized["data_snapshot"],
         "run_contract": result.run_contract.to_dict(),
     }
+    if result.campaign_identity is not None:
+        body["campaign_identity"] = serialized["campaign_identity"]
     return _hash(body)
 
 
@@ -149,6 +164,7 @@ def engineering_valid_request(
     actor: str,
     reason: str,
     nonce: str,
+    campaign_binding: CampaignPromotionBinding | None = None,
 ) -> LifecycleTransitionRequest:
     """Bind the first lifecycle step to six verified engineering objects."""
     if not isinstance(m2_report, M2EngineeringReport) or m2_report.status != "ENGINEERING_VALID":
@@ -182,7 +198,25 @@ def engineering_valid_request(
         raise LifecycleError("M6 result_hash 与内容不一致")
     if not isinstance(m7_report, M7EngineeringReport) or m7_report.status != "ENGINEERING_VALID":
         raise LifecycleError("M7 必须是 ENGINEERING_VALID report")
-    if m7_report.candidate_id != candidate_id:
+    campaign_claims = {}
+    if m6_result.campaign_identity is not None:
+        from .certified_batch import CertifiedBatchPromotionReview
+
+        if not isinstance(
+            campaign_binding, (CampaignPromotionBinding, CertifiedBatchPromotionReview)
+        ):
+            raise LifecycleError("campaign M6 requires complete verified campaign M7 binding")
+        binding = campaign_binding.verify()
+        if (
+            binding["candidate_id"] != candidate_id
+            or binding["artifact_hash"] != strategy_artifact.artifact_hash
+            or binding["m6_result_hash"] != m6_result.result_hash
+            or binding["m7_gate_hash"] != m7_report.report_hash
+            or binding["trial_id"] != m7_report.candidate_id
+        ):
+            raise LifecycleError("campaign M7 alias/result/artifact 与工程候选不一致")
+        campaign_claims = {"campaign_binding_hash": campaign_binding.binding_hash}
+    elif campaign_binding is not None or m7_report.candidate_id != candidate_id:
         raise LifecycleError("M7 candidate_id 与 lifecycle candidate_id 不一致")
     if m7_report.report_hash != _m7_hash(m7_report):
         raise LifecycleError("M7 report_hash 与内容不一致")
@@ -197,6 +231,7 @@ def engineering_valid_request(
             "m5_strategy_artifact_hash": strategy_artifact.artifact_hash,
             "m6_optimization_result_hash": m6_result.result_hash,
             "m7_engineering_report_hash": m7_report.report_hash,
+            **campaign_claims,
         },
         actor=actor,
         reason=reason,
@@ -214,6 +249,7 @@ def research_candidate_request(
     actor: str,
     reason: str,
     nonce: str,
+    campaign_binding: CampaignPromotionBinding | None = None,
 ) -> LifecycleTransitionRequest:
     """Bind explicit freeze and independently supplied protocol/evaluator/vault identities."""
     if not isinstance(frozen_candidate, FrozenOptimizationCandidate):
@@ -230,6 +266,26 @@ def research_candidate_request(
     }
     if frozen_candidate.freeze_hash != _hash(freeze_body):
         raise LifecycleError("candidate freeze_hash 与内容不一致")
+    if campaign_binding is not None:
+        from .certified_batch import CertifiedBatchPromotionReview
+
+        details = campaign_binding.verify()
+        if not isinstance(campaign_binding, CertifiedBatchPromotionReview):
+            raise LifecycleError(
+                "campaign research execution capability requires certified batch promotion review"
+            )
+        if (
+            details["candidate_id"] != candidate_id
+            or details["m6_result_hash"] != frozen_candidate.optimization_result_hash
+            or details["family_id"] != frozen_candidate.family_id
+            or details["protocol_hash"] != sealed_protocol_hash
+            or details["deployment"]["evaluator_identity_hash"] != external_evaluator_identity_hash
+            or details["deployment"]["locked_vault_reservation_hash"]
+            != locked_vault_reservation_hash
+        ):
+            raise LifecycleError(
+                "certified frozen candidate, source, or evaluator identity differs"
+            )
     return LifecycleTransitionRequest(
         candidate_id=candidate_id,
         from_stage=CandidateStage.ENGINEERING_VALID,
@@ -239,6 +295,11 @@ def research_candidate_request(
             "candidate_freeze_hash": frozen_candidate.freeze_hash,
             "external_evaluator_identity_hash": external_evaluator_identity_hash,
             "locked_vault_reservation_hash": locked_vault_reservation_hash,
+            **(
+                {"campaign_binding_hash": campaign_binding.binding_hash}
+                if campaign_binding is not None
+                else {}
+            ),
         },
         actor=actor,
         reason=reason,
@@ -255,17 +316,52 @@ def locked_oos_pass_request(
     actor: str,
     reason: str,
     nonce: str,
+    expected_request: LockedEvaluationRequest | None = None,
+    signed_owner_request: SignedLockedEvaluationRequest | None = None,
+    owner_trust_policy: LockedEvaluationTrustPolicy | None = None,
+    campaign_binding: CampaignPromotionBinding | None = None,
+    exposure_receipt: LockedExposureReceipt | None = None,
+    frozen_package: LockedStrategyPackage | None = None,
 ) -> LifecycleTransitionRequest:
-    """Bind LOCKED_OOS_PASS to one verified, successful independent-evaluator receipt."""
+    """Bind a legacy pass or independently reverify the complete campaign exposure chain."""
     if not isinstance(receipt, LockedEvaluationReceipt):
         raise LifecycleError("locked OOS 必须提供 LockedEvaluationReceipt")
+    if signed_owner_request is not None:
+        try:
+            owner_request = verify_signed_locked_evaluation_request(
+                signed_owner_request, trust_policy=owner_trust_policy
+            )
+        except (LockedEvaluationContractError, TypeError) as exc:
+            raise LifecycleError(f"campaign owner signature invalid: {exc}") from None
+        if expected_request is not None and owner_request != expected_request:
+            raise LifecycleError("campaign owner request 与 expected request 不一致")
+        expected_request = owner_request
     try:
         verified = verify_locked_evaluation_receipt(
             receipt,
             evaluator_public_key=evaluator_public_key,
+            expected_request=expected_request,
         )
     except LockedEvaluationContractError as exc:
         raise LifecycleError(f"locked OOS evaluator receipt 校验失败: {exc}") from None
+    campaign_claims = {}
+    if (
+        (
+            expected_request is not None
+            and expected_request.campaign_exposure_request_hash is not None
+        )
+        or any(key.startswith("campaign_") for key in verified.outcome.evidence_hashes)
+        or campaign_binding is not None
+    ):
+        campaign_claims = _verify_locked_campaign(
+            verified,
+            expected_request,
+            signed_owner_request,
+            campaign_binding,
+            exposure_receipt,
+            frozen_package,
+            evaluator_public_key,
+        )
     if verified.outcome.status is not LockedEvaluationOutcomeStatus.PASSED:
         raise LifecycleError("locked OOS evaluator outcome 必须是 PASSED")
     if verified.candidate_id != candidate_id:
@@ -281,11 +377,102 @@ def locked_oos_pass_request(
             "one_time_credential_consumption_hash": verified.credential_consumption_hash,
             "locked_vault_audit_head_hash": verified.locked_vault_audit_head_hash,
             "independent_evaluator_environment_hash": verified.evaluator_environment_hash,
+            **campaign_claims,
         },
         actor=actor,
         reason=reason,
         nonce=nonce,
     )
+
+
+def _verify_locked_campaign(
+    receipt, request, signed, binding, exposure_receipt, package, public_key
+):
+    from .certified_batch import CertifiedBatchPromotionReview
+
+    if (
+        not isinstance(binding, (CampaignPromotionBinding, CertifiedBatchPromotionReview))
+        or not isinstance(exposure_receipt, LockedExposureReceipt)
+        or not isinstance(signed, SignedLockedEvaluationRequest)
+        or request is None
+        or request.campaign_exposure_request_hash is None
+        or not isinstance(package, LockedStrategyPackage)
+    ):
+        raise LifecycleError(
+            "campaign Locked requires owner signature, trusted registry, full binding and exposure/package"
+        )
+    details = binding.verify(exposure_receipt=exposure_receipt)
+    exposure = binding.registry.verify_locked_exposure_receipt(exposure_receipt)
+    if isinstance(binding, CertifiedBatchPromotionReview):
+        deployment = details["deployment"]
+        if (
+            request.request_hash != deployment["locked_vault_reservation_hash"]
+            or request.evaluator_identity_hash != deployment["evaluator_identity_hash"]
+            or request.evaluator_environment_hash != deployment["evaluator_environment_hash"]
+            or exposure.window.to_dict() != deployment["locked_window"]
+        ):
+            raise LifecycleError("Locked request differs from independently frozen reservation")
+    expected = {
+        "campaign_id": details["campaign_id"],
+        "campaign_revision_hash": details["revision_hash"],
+        "artifact_hash": details["artifact_hash"],
+        "authority_hash": details["authority_hash"],
+        "expected_ledger_head_hash": details["ledger_head_hash"],
+        "window": DateWindow(
+            package.window.start - timedelta(days=package.warmup_days), package.window.end
+        ),
+    }
+    if any(getattr(exposure, key) != value for key, value in expected.items()):
+        raise LifecycleError("campaign persistent Locked exposure identity/window mismatch")
+    if request.campaign_exposure_request_hash != exposure.content_hash:
+        raise LifecycleError("campaign owner request does not bind persistent exposure")
+    if exposure_receipt.signed_request.key_id != receipt.evaluator_key_id:
+        raise LifecycleError("campaign independent evaluator key identity mismatch")
+    try:
+        Ed25519PublicKey.from_public_bytes(public_key).verify(
+            exposure_receipt.signed_request.signature,
+            json.dumps(
+                exposure.to_dict(),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode(),
+        )
+    except (InvalidSignature, ValueError) as exc:
+        raise LifecycleError(
+            "campaign exposure and outcome require the same trusted evaluator key"
+        ) from exc
+    package_expected = {
+        "candidate_id": details["candidate_id"],
+        "protocol_hash": details["protocol_hash"],
+        "snapshot_id": package.snapshot_id,
+        "window": package.window,
+        "candidate_package_hash": package.package_hash,
+    }
+    if (
+        any(getattr(request, key) != value for key, value in package_expected.items())
+        or package.candidate_id != details["candidate_id"]
+        or package.protocol_hash != details["protocol_hash"]
+        or package.strategy_artifact.artifact_hash != details["artifact_hash"]
+    ):
+        raise LifecycleError("campaign Locked package/candidate/artifact/protocol mismatch")
+    claims = {
+        key: value
+        for key, value in receipt.outcome.evidence_hashes.items()
+        if key.startswith("campaign_")
+    }
+    if claims != {
+        "campaign_locked_exposure": exposure_receipt.event_hash,
+        "campaign_locked_request": exposure.content_hash,
+    }:
+        raise LifecycleError("campaign signed outcome does not bind exact persistent claim/request")
+    return {
+        "campaign_binding_hash": binding.binding_hash,
+        "campaign_locked_exposure_hash": exposure_receipt.event_hash,
+        "campaign_locked_request_hash": exposure.content_hash,
+        "campaign_locked_receipt_hash": _hash(exposure_receipt.to_dict()),
+    }
 
 
 def forward_observed_request(
@@ -296,6 +483,7 @@ def forward_observed_request(
     actor: str,
     reason: str,
     nonce: str,
+    campaign_binding_hash: str | None = None,
 ) -> LifecycleTransitionRequest:
     """Record optional LIVE_FORWARD evidence after both configured windows complete."""
     if not isinstance(report, ForwardObservationReport):
@@ -329,6 +517,11 @@ def forward_observed_request(
             "forward_report_hash": report.report_hash,
             "forward_ledger_head_hash": report.chain_head_hash,
             "forward_campaign_id": report.campaign_id,
+            **(
+                {"campaign_binding_hash": campaign_binding_hash}
+                if campaign_binding_hash is not None
+                else {}
+            ),
         },
         actor=actor,
         reason=reason,

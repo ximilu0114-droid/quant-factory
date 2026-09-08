@@ -30,6 +30,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "python-multipart>=0.0.9",
     "cryptography>=42.0",
+    "psutil>=5.9",
 ]
 
 [project.optional-dependencies]

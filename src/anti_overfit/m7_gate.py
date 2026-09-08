@@ -38,6 +38,19 @@ def _probability(value: object, field: str) -> float:
     return result
 
 
+def _verify_report_hash(payload: dict[str, object], field: str) -> None:
+    """Recompute the sealed body before using any reported gate conclusion."""
+    declared = payload.pop("report_hash", None)
+    payload.pop("research_ready", None)
+    payload.pop("blockers", None)
+    try:
+        computed = _canonical_hash(payload)
+    except (TypeError, ValueError) as exc:
+        raise M7GateError(f"{field} report_hash 内容无法规范化") from exc
+    if declared != computed:
+        raise M7GateError(f"{field} report_hash 与内容不一致")
+
+
 @dataclass(frozen=True, slots=True)
 class M7EngineeringReport:
     """One identity-bound development gate; never a locked-OOS decision."""
@@ -123,6 +136,16 @@ def evaluate_m7_engineering_gate(
         or family_statistics.family_candidate_count != pbo.family_candidate_count
     ):
         raise M7GateError("家族统计与 PBO 必须使用同一日历和完整候选家族")
+
+    for field, report in (
+        ("family_statistics", family_statistics),
+        ("pbo", pbo),
+        ("perturbation", perturbation),
+        ("capacity_surface", capacity_surface),
+    ):
+        _verify_report_hash(report.to_dict(), field)
+    for index, surface_slice in enumerate(capacity_surface.slices):
+        _verify_report_hash(surface_slice.capacity.to_dict(), f"capacity_surface.slices[{index}]")
 
     reality_threshold = _probability(
         maximum_family_reality_check_p_value,

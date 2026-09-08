@@ -17,13 +17,22 @@ from types import MappingProxyType
 import pandas as pd
 from pyarrow import parquet
 
-from src.research_protocol.runtime import RunAuthorization
+from src.research_protocol.runtime import (
+    RunAuthorization,
+    RunBlockedError,
+    verify_research_run_authorization,
+)
 from src.utils.paths import DEV_SNAPSHOTS_DIR, QLIB_DIR, RAW_DIR
 
 from .audit import AuditLedger
 from .gateway import DataAccessDenied, DevDataGateway, DevDataPermit, DevSnapshot
 from .paths import default_audit_path
-from .snapshot import DevSnapshotManifestEntry, ImmutableDevSnapshotStore
+from .snapshot import (
+    DevSnapshotManifest,
+    DevSnapshotManifestEntry,
+    ImmutableDevSnapshotStore,
+    SnapshotIntegrityError,
+)
 from .types import (
     UNSEALED_DEMO_PROTOCOL,
     AccessPurpose,
@@ -76,9 +85,95 @@ class DevDataSession:
         repr=False,
         compare=False,
     )
+    _research_authorization: RunAuthorization | None = field(
+        default=None, repr=False, compare=False
+    )
+    _sealed_manifest: DevSnapshotManifest | None = field(default=None, repr=False, compare=False)
+    _snapshot_store: ImmutableDevSnapshotStore | None = field(
+        default=None, repr=False, compare=False
+    )
+    _snapshot_locked_oos_start: date | str | None = field(default=None, repr=False, compare=False)
+
+    def _verified_research_identity(self) -> dict[str, object] | None:
+        authorization = getattr(self, "_research_authorization", None)
+        if authorization is None:
+            if self.context.purpose is AccessPurpose.RESEARCH:
+                raise DataAccessDenied("RESEARCH session 缺少认证运行 capability")
+            return None
+        try:
+            identity = verify_research_run_authorization(authorization)
+        except RunBlockedError as exc:
+            raise DataAccessDenied(str(exc)) from exc
+        authorized = identity["authorized_window"]
+        assert isinstance(authorized, dict)
+        if (
+            self.context.run_id != authorization.run_id
+            or self.context.protocol_hash != authorization.protocol_hash
+            or self.context.snapshot_id != identity["snapshot_id"]
+            or self.context.actor != identity["actor"]
+            or self.context.plane is not DataPlane.DEV
+            or self.context.purpose is not AccessPurpose.RESEARCH
+            or DateWindow(**authorized) != self.window
+            or self.raw_permit.snapshot_manifest_hash != identity["manifest_hash"]
+            or self.qlib_permit.snapshot_manifest_hash != identity["manifest_hash"]
+        ):
+            raise DataAccessDenied("RESEARCH session 与已批准的数据范围/身份不一致")
+        return identity
+
+    def assert_strategy_execution_allowed(self) -> None:
+        """Keep a certified data-read grant out of uncertified strategy execution."""
+        if self._verified_research_identity() is not None:
+            from src.research_protocol.execution import assert_execution_session_scope
+
+            try:
+                assert_execution_session_scope(self)
+            except RunBlockedError as exc:
+                raise DataAccessDenied(str(exc)) from exc
+
+    def physical_snapshot_window(self) -> DateWindow:
+        """Reverify the complete root coverage before binding campaign exposure.
+
+        A DEMO logical slice still exposes whole RAW/Qlib roots. The physical
+        range includes reference events before the market calendar and the
+        existing information watermark (including retrieval dates) after it.
+        """
+        self._verified_research_identity()
+        manifest = self._sealed_manifest
+        store = self._snapshot_store
+        if (
+            not isinstance(manifest, DevSnapshotManifest)
+            or not isinstance(store, ImmutableDevSnapshotStore)
+            or manifest.snapshot_id != self.context.snapshot_id
+            or manifest.manifest_hash != self.raw_permit.snapshot_manifest_hash
+            or manifest.manifest_hash != self.qlib_permit.snapshot_manifest_hash
+            or manifest.max_event_date != self.raw_permit.snapshot_max_event_date
+            or manifest.max_event_date != self.qlib_permit.snapshot_max_event_date
+            or not manifest.coverage.contains(self.window)
+        ):
+            raise DataAccessDenied("physical snapshot 缺少与两个 permits 一致的封存 manifest")
+        roots = {"raw": self.raw_root(), "qlib": self.qlib_root()}
+        try:
+            published = store.load(
+                context=self.context,
+                window=self.window,
+                locked_oos_start=self._snapshot_locked_oos_start,
+            )
+        except (SnapshotIntegrityError, OSError, ValueError) as exc:
+            raise DataAccessDenied(f"physical snapshot 无法重新认证: {exc}") from exc
+        if published.manifest.manifest_hash != manifest.manifest_hash or any(
+            published.roots.get(root_id) != root for root_id, root in roots.items()
+        ):
+            raise DataAccessDenied("physical snapshot 实际 root/manifest 与 session 不一致")
+        if self.raw_root() != roots["raw"] or self.qlib_root() != roots["qlib"]:
+            raise DataAccessDenied("physical snapshot root 在复验时发生替换")
+        return DateWindow(
+            min(manifest.coverage.start, *(entry.event_time.start for entry in manifest.entries)),
+            max(manifest.coverage.end, manifest.max_event_date),
+        )
 
     def raw_root(self) -> Path:
         """Verify and return the authorized RAW root at point of use."""
+        self._verified_research_identity()
         return self.gateway.verify_permit(
             self.raw_permit,
             context=self.context,
@@ -87,6 +182,7 @@ class DevDataSession:
 
     def qlib_root(self) -> Path:
         """Verify and return the authorized Qlib root at point of use."""
+        self._verified_research_identity()
         return self.gateway.verify_permit(
             self.qlib_permit,
             context=self.context,
@@ -95,6 +191,7 @@ class DevDataSession:
 
     def raw_resource(self, relative_path: str | Path) -> Path:
         """Authorize and immediately verify one resource below the RAW root."""
+        self._verified_research_identity()
         permit = self.gateway.authorize_read(
             context=self.context,
             window=self.window,
@@ -237,6 +334,7 @@ class DevDataSession:
 
     def qlib_resource(self, relative_path: str | Path) -> Path:
         """Authorize and immediately verify one resource below the Qlib root."""
+        self._verified_research_identity()
         permit = self.gateway.authorize_read(
             context=self.context,
             window=self.window,
@@ -251,11 +349,29 @@ class DevDataSession:
 
     def to_manifest_dict(self) -> dict[str, object]:
         """Return the immutable data identity that run artifacts must record."""
-        return {
+        identity = self._verified_research_identity()
+        result: dict[str, object] = {
             "snapshot_id": self.context.snapshot_id,
             "manifest_hash": self.qlib_permit.snapshot_manifest_hash,
             "authorized_window": self.window.to_dict(),
         }
+        if identity is not None:
+            # Keep stable data/campaign identity independent of per-run signatures
+            # so changing run_id cannot reset an optimization family budget.
+            result["research_data_certification"] = {
+                key: identity[key]
+                for key in (
+                    "certificate_hash",
+                    "scope_hash",
+                    "snapshot_inventory_hash",
+                    "data_trust_policy_hash",
+                    "evidence_class",
+                    "verifier_version",
+                    "campaign_name",
+                    "campaign_protocol_hash",
+                )
+            }
+        return result
 
 
 def open_legacy_dev_session(
@@ -344,10 +460,23 @@ def open_sealed_dev_session(
         raise TypeError("authorization 必须是 RunAuthorization")
     if not isinstance(snapshot_store, ImmutableDevSnapshotStore):
         raise TypeError("snapshot_store 必须是 ImmutableDevSnapshotStore")
-    if authorization.label != "DEMO":
-        raise ValueError("当前 sealed DEV session 只接受 DEMO authorization")
-
     window = DateWindow(start, end)
+    research_identity: dict[str, object] | None = None
+    if authorization.label != "DEMO":
+        try:
+            research_identity = verify_research_run_authorization(authorization)
+        except RunBlockedError as exc:
+            raise DataAccessDenied(str(exc)) from exc
+        authorized = research_identity["authorized_window"]
+        assert isinstance(authorized, dict)
+        if (
+            snapshot_id != research_identity["snapshot_id"]
+            or actor != research_identity["actor"]
+            or not DateWindow(**authorized).contains(window)
+        ):
+            raise DataAccessDenied("RESEARCH session 不能更换 snapshot/actor 或扩展签名 DEV 窗口")
+        if window != DateWindow(**authorized):
+            raise DataAccessDenied("RESEARCH session 窗口必须等于已批准的完整物理根目录覆盖")
     protocol_hash = authorization.protocol_hash or UNSEALED_DEMO_PROTOCOL
     context = RunDataContext(
         run_id=authorization.run_id,
@@ -355,13 +484,37 @@ def open_sealed_dev_session(
         protocol_hash=protocol_hash,
         snapshot_id=snapshot_id,
         plane=DataPlane.DEV,
-        purpose=AccessPurpose.DEMO,
+        purpose=AccessPurpose.RESEARCH if research_identity is not None else AccessPurpose.DEMO,
     )
     published = snapshot_store.load(
         context=context,
         window=window,
         locked_oos_start=authorization.locked_oos_start,
     )
+    if research_identity is not None:
+        coverage = research_identity["certificate_window"]
+        protocol_window = research_identity["protocol_dev_window"]
+        assert isinstance(coverage, dict)
+        assert isinstance(protocol_window, dict)
+        inventory_hash = hashlib.sha256(
+            json.dumps(
+                [
+                    {"object_key": entry.object_key, "content_hash": entry.content_hash}
+                    for entry in published.manifest.entries
+                ],
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if (
+            published.manifest.manifest_hash != research_identity["manifest_hash"]
+            or published.manifest.coverage != DateWindow(**coverage)
+            or published.manifest.max_event_date > DateWindow(**protocol_window).end
+            or inventory_hash != research_identity["snapshot_inventory_hash"]
+        ):
+            raise DataAccessDenied("RESEARCH snapshot manifest/物理范围与认证证书不一致")
     gateway = DevDataGateway(
         roots={"raw": published.roots["raw"], "qlib": published.roots["qlib"]},
         snapshots={snapshot_id: published.snapshot},
@@ -392,6 +545,10 @@ def open_sealed_dev_session(
                 if entry.root_id == "raw"
             }
         ),
+        _research_authorization=authorization if research_identity is not None else None,
+        _sealed_manifest=published.manifest,
+        _snapshot_store=snapshot_store,
+        _snapshot_locked_oos_start=authorization.locked_oos_start,
     )
 
 

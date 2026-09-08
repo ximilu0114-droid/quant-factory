@@ -12,12 +12,72 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
+from datetime import date
 
 import pandas as pd
 
 
 class CorporateActionInstructionError(ValueError):
     """An explicit instruction is incomplete, ambiguous, or inconsistent."""
+
+
+@dataclass(frozen=True, slots=True)
+class FreshAccountCorporateActionInitialization:
+    """Explicitly create a new cash-only account without historical entitlements.
+
+    This is an account boundary, never a substitute for missing source facts.
+    Its identity binds the unchanged complete corporate-action schedule.
+    """
+
+    account_start: pd.Timestamp
+    initial_cash: float
+    corporate_action_schedule_hash: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.account_start, (str, date, pd.Timestamp)):
+            raise CorporateActionInstructionError("account_start 必须为明确日期")
+        try:
+            start = pd.Timestamp(self.account_start)
+        except (ValueError, TypeError) as exc:
+            raise CorporateActionInstructionError("account_start 不是有效日期") from exc
+        if pd.isna(start) or start.tzinfo is not None or start != start.normalize():
+            raise CorporateActionInstructionError("account_start 必须为非 NaT、无时区的日频日期")
+        cash = _nonnegative(self.initial_cash, "initial_cash")
+        if cash <= 0:
+            raise CorporateActionInstructionError("initial_cash 必须为有限正数")
+        digest = self.corporate_action_schedule_hash
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise CorporateActionInstructionError("corporate_action_schedule_hash 必须为 SHA-256")
+        object.__setattr__(self, "account_start", start)
+        object.__setattr__(self, "initial_cash", cash)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": "quantfactory.fresh-account-corporate-actions.v1",
+            "account_start": self.account_start.date().isoformat(),
+            "initial_cash": self.initial_cash,
+            "corporate_action_schedule_hash": self.corporate_action_schedule_hash,
+            "opening_holdings": "EMPTY",
+            "opening_receivables": "ZERO",
+            "prestart_record_entitlements": "ZERO_FOR_NEW_ACCOUNT_ONLY",
+            "record_on_or_after_start": "OBSERVED_RECORD_CLOSE_HOLDINGS",
+        }
+
+    @property
+    def contract_hash(self) -> str:
+        return hashlib.sha256(
+            json.dumps(
+                self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode()
+        ).hexdigest()
+
+    @property
+    def ledger_derivation(self) -> str:
+        return "quantfactory.fresh-account-zero-entitlement.v1:" + self.contract_hash
 
 
 def _date(value: object, field: str) -> pd.Timestamp:
@@ -145,5 +205,6 @@ def hash_explicit_corporate_action_schedule(
 __all__ = [
     "CorporateActionInstructionError",
     "ExplicitCorporateActionInstruction",
+    "FreshAccountCorporateActionInitialization",
     "hash_explicit_corporate_action_schedule",
 ]

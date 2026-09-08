@@ -116,6 +116,113 @@ def test_environment_sdk_initialization_error_does_not_chain_secret(
     assert error.__context__ is None
 
 
+def test_direct_client_route_is_explicit_and_keeps_existing_allowlist_and_limiter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = []
+    raw_body = b'{"code":0,"data":{"fields":[],"items":[]}}'
+
+    def fake_post(url, payload, *, proxy_mode):
+        calls.append((url, proxy_mode))
+        return raw_body, 200, "application/json"
+
+    monkeypatch.setenv("TUSHARE_TOKEN", "secret-token-value")
+    monkeypatch.setattr(staged_ingest, "_post_tushare_json", fake_post)
+    monkeypatch.setattr(staged_ingest, "TUSHARE_RATE_LIMIT_PATH", tmp_path / "rate" / "state")
+    client = staged_ingest._open_environment_client(proxy_mode="direct")
+    response = client.request(TushareEndpoint.TRADE_CAL, params={"fields": ""})
+    assert response.body == raw_body
+    assert calls == [("https://api.waditu.com/dataapi/trade_cal", "direct")]
+    assert staged_ingest._has_account_request_start_limiter(client)
+    assert client.transport_identity["proxy_mode"] == "direct"
+    assert client.transport_identity["tls_certificate_verification"] is True
+    assert client.transport_identity["automatic_route_fallback"] is False
+    with pytest.raises(TypeError):
+        client.transport_identity["proxy_mode"] = "system"
+    with pytest.raises(staged_ingest.TushareEndpointBlockedError, match="2100"):
+        client.request("stock_st", params={})
+    assert len(calls) == 1
+
+
+def test_unknown_transport_cannot_open_client_or_read_credentials(monkeypatch):
+    monkeypatch.setattr(staged_ingest.os, "getenv", lambda *_: pytest.fail("credential read"))
+    with pytest.raises(staged_ingest.StagedIngestError, match="proxy_mode"):
+        staged_ingest._open_environment_client(proxy_mode="auto-fallback")
+
+
+def test_direct_transport_disables_proxy_only_on_its_own_opener(monkeypatch):
+    from urllib.request import ProxyHandler
+
+    seen_handlers = []
+    url = "https://api.waditu.com/dataapi/trade_cal"
+
+    class Response:
+        def __init__(self):
+            self.headers = {"Content-Type": "application/json"}
+
+        def getcode(self):
+            return 200
+
+        def geturl(self):
+            return url
+
+        def read(self):
+            return b'{"code":0,"data":{"fields":[],"items":[]}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Opener:
+        def open(self, request, *, timeout):
+            assert request.full_url == url
+            assert timeout == staged_ingest._HTTP_TIMEOUT_SECONDS
+            return Response()
+
+    def build(*handlers):
+        seen_handlers.append(handlers)
+        return Opener()
+
+    before = dict(os.environ)
+    monkeypatch.setattr(staged_ingest, "build_opener", build)
+    staged_ingest._post_tushare_json(url, {}, proxy_mode="direct")
+    staged_ingest._post_tushare_json(url, {})
+    assert any(isinstance(item, ProxyHandler) and item.proxies == {} for item in seen_handlers[0])
+    assert not any(isinstance(item, ProxyHandler) for item in seen_handlers[1])
+    assert all(
+        any(isinstance(item, staged_ingest._NoRedirectHandler) for item in group)
+        for group in seen_handlers
+    )
+    assert dict(os.environ) == before
+
+
+def test_environment_publication_passes_explicit_transport_to_client_factory(monkeypatch):
+    seen = []
+
+    def factory(*, proxy_mode):
+        seen.append(proxy_mode)
+        return object()
+
+    monkeypatch.setattr(staged_ingest, "_open_environment_client", factory)
+    monkeypatch.setattr(
+        staged_ingest, "publish_tushare_dev_snapshot", lambda **kwargs: kwargs["client_factory"]()
+    )
+    staged_ingest.publish_tushare_dev_snapshot_from_environment(
+        context=object(),
+        snapshot_store=object(),
+        staging_parent="unused",
+        window=object(),
+        pool=(),
+        tables=(),
+        fields=(),
+        locked_oos_start=None,
+        proxy_mode="direct",
+    )
+    assert seen == ["direct"]
+
+
 @pytest.mark.parametrize(
     "body",
     [

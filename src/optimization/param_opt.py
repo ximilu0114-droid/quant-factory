@@ -33,10 +33,11 @@ from optuna.samplers import GridSampler, TPESampler
 from src.backtest.costs import CostConfig
 from src.backtest.file_exchange import FileFeatureExchange
 from src.backtest.runner import DailyBacktestRunner, Strategy
-from src.data_access import DevDataSession
+from src.data_access import DateWindow, DevDataSession
 from src.data_layer.index_universe import PointInTimeIndexUniverse
 from src.evaluation.evidence import normalize_metric_mapping, strategy_identity
 from src.experiments import (
+    ExperimentIntegrityError,
     ExperimentRegistry,
     ExperimentStatus,
     TemporalStrategyContract,
@@ -144,6 +145,8 @@ class BacktestContext:
     init_cash: float = 1_000_000.0
 
     def __post_init__(self) -> None:
+        if isinstance(self.data_session, DevDataSession):
+            self.data_session.assert_strategy_execution_allowed()
         if not self.pool:
             raise ValueError("pool 不能为空")
         if not math.isfinite(float(self.init_cash)) or float(self.init_cash) <= 0:
@@ -482,6 +485,7 @@ def _register_optimization_family(
     *,
     experiment_context: Mapping[str, Any] | object | None,
     definition: Mapping[str, Any],
+    campaign_revision_hash: str | None,
 ) -> str | None:
     if registry is None:
         return None
@@ -491,7 +495,29 @@ def _register_optimization_family(
         context=experiment_context,
         experiment_type="parameter_optimization",
         definition=definition,
+        campaign_revision_hash=campaign_revision_hash,
     ).family_id
+
+
+def _claim_optimization_attempt(
+    registry: ExperimentRegistry | None,
+    *,
+    experiment_context: Mapping[str, Any] | object | None,
+    family_id: str | None,
+    attempt_number: int,
+    stage: str,
+) -> None:
+    if registry is None:
+        return
+    if experiment_context is None or family_id is None:
+        raise ExperimentIntegrityError("experiment registry 缺少 context/family_id")
+    registry.claim_attempt(
+        context=experiment_context,
+        family_id=family_id,
+        attempt_number=attempt_number,
+        stage=stage,
+        payload={"evaluation_stage": stage},
+    )
 
 
 def _record_optimization_attempt(
@@ -545,6 +571,7 @@ def optimize(
     timeout: float | None = None,
     experiment_registry: ExperimentRegistry | None = None,
     experiment_context: Mapping[str, Any] | object | None = None,
+    campaign_revision_hash: str | None = None,
 ) -> OptResult:
     """在 train 段寻优，可选在 valid 段做最终验证。
 
@@ -563,6 +590,18 @@ def optimize(
         study_path: 可选保存 study 的 sqlite/journal 路径
         timeout: 全局超时（秒）
     """
+    if isinstance(context.data_session, DevDataSession):
+        context.data_session.assert_strategy_execution_allowed()
+    from src.optimization.campaign_binding import verify_campaign_binding
+
+    verify_campaign_binding(
+        experiment_registry,
+        campaign_revision_hash,
+        data_session=context.data_session,
+        window=DateWindow(context.start, context.end),
+        pool=context.pool,
+        point_in_time_universe=context.point_in_time_universe,
+    )
     _validate_objective(objective)
     if n_trials <= 0:
         raise ValueError("n_trials 必须为正整数")
@@ -587,6 +626,7 @@ def optimize(
     family_id = _register_optimization_family(
         experiment_registry,
         experiment_context=experiment_context,
+        campaign_revision_hash=campaign_revision_hash,
         definition=_optimization_definition(
             spec=spec,
             context=context,
@@ -620,6 +660,13 @@ def optimize(
     records_by_number: dict[int, TrialRecord] = {}
 
     def _objective(trial: optuna.Trial) -> float:
+        _claim_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=trial.number,
+            stage="train",
+        )
         params = _sample_dict(spec.space, trial)
         try:
             train_metrics = _run_slice(
@@ -695,6 +742,8 @@ def optimize(
         raise RuntimeError("所有 trial 的优化目标均未定义")
     best_params = dict(best_trial.params)
     recorded_best = records_by_number.get(best_trial.number)
+    if recorded_best is None and experiment_registry is not None:
+        raise ExperimentIntegrityError("best trial has no claimed evaluation in this run")
     best_train_metrics = (
         recorded_best.train_metrics
         if recorded_best is not None
@@ -707,6 +756,13 @@ def optimize(
         )
     )
     best_valid_metrics: dict[str, float] | None = None
+    _claim_optimization_attempt(
+        experiment_registry,
+        experiment_context=experiment_context,
+        family_id=family_id,
+        attempt_number=best_trial.number,
+        stage="valid",
+    )
     try:
         best_valid_metrics = _run_slice(
             spec,
@@ -773,12 +829,25 @@ def optimize_grid(
     valid_end: str | None = None,
     experiment_registry: ExperimentRegistry | None = None,
     experiment_context: Mapping[str, Any] | object | None = None,
+    campaign_revision_hash: str | None = None,
 ) -> OptResult:
     """网格搜索：参数名 -> 候选值列表。
 
     与 ``optimize`` 共享 train/valid 切分与评估逻辑；只是 sampler 换为
     :class:`optuna.samplers.GridSampler`。
     """
+    if isinstance(context.data_session, DevDataSession):
+        context.data_session.assert_strategy_execution_allowed()
+    from src.optimization.campaign_binding import verify_campaign_binding
+
+    verify_campaign_binding(
+        experiment_registry,
+        campaign_revision_hash,
+        data_session=context.data_session,
+        window=DateWindow(context.start, context.end),
+        pool=context.pool,
+        point_in_time_universe=context.point_in_time_universe,
+    )
     _validate_objective(objective)
     if not grid:
         raise ValueError("grid 不能为空")
@@ -796,6 +865,7 @@ def optimize_grid(
     family_id = _register_optimization_family(
         experiment_registry,
         experiment_context=experiment_context,
+        campaign_revision_hash=campaign_revision_hash,
         definition=_optimization_definition(
             spec=spec,
             context=context,
@@ -827,6 +897,13 @@ def optimize_grid(
     records_by_number: dict[int, TrialRecord] = {}
 
     def _objective(trial: optuna.Trial) -> float:
+        _claim_optimization_attempt(
+            experiment_registry,
+            experiment_context=experiment_context,
+            family_id=family_id,
+            attempt_number=trial.number,
+            stage="train",
+        )
         params = _sample_dict(spec.space, trial)
         try:
             train_metrics = _run_slice(
@@ -900,6 +977,8 @@ def optimize_grid(
         raise RuntimeError("所有 trial 的优化目标均未定义")
     best_params = dict(best_trial.params)
     recorded_best = records_by_number.get(best_trial.number)
+    if recorded_best is None and experiment_registry is not None:
+        raise ExperimentIntegrityError("best trial has no claimed evaluation in this run")
     best_train_metrics = (
         recorded_best.train_metrics
         if recorded_best is not None
@@ -910,6 +989,13 @@ def optimize_grid(
             slice_start=train_start,
             slice_end=train_end_iso,
         )
+    )
+    _claim_optimization_attempt(
+        experiment_registry,
+        experiment_context=experiment_context,
+        family_id=family_id,
+        attempt_number=best_trial.number,
+        stage="valid",
     )
     try:
         best_valid_metrics: dict[str, float] | None = _run_slice(

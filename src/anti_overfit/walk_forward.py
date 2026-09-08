@@ -369,6 +369,8 @@ async def evaluate_walk_forward(
         on_window_done: 每完成一个窗口的回调（用于推送 WS 进度）
         data_session: 由上层授权并覆盖所有子窗口的 DEV 数据会话
     """
+    if isinstance(data_session, DevDataSession):
+        data_session.assert_strategy_execution_allowed()
     if not windows:
         raise ValueError("windows 不能为空")
     if not pool:
