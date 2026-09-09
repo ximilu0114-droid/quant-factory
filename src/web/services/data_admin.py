@@ -7,10 +7,9 @@ import json
 import os
 import sys
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
 
@@ -309,29 +308,23 @@ async def publish(
 __all__ = ["DataAdminError", "options", "plan", "publish"]
 
 
-async def refresh(*, idempotency_key: str):
+async def refresh(*, idempotency_key: str, start: str = "2024-01-01", end: str = "2026-01-31"):
     """One-click refresh via the same bounded, auditable ingestion pipeline."""
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
-    end = (now.date() - timedelta(days=1)).isoformat()
-    from src.web.services.studio import _profile
-
-    profile = _profile()
-    start = now.date() - timedelta(days=1096)
-    if profile.get("start"):
-        start = min(start, datetime.fromisoformat(profile["start"]).date() - timedelta(days=365))
-    snapshot_id = f"studio-csi300-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:24]}"
+    window = DateWindow(start, end)
+    history_start = window.start - timedelta(days=365)
+    snapshot_id = f"studio-market-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:24]}"
     spec = TerminableProcessSpec(
         argv=(
             str(Path(sys.executable).resolve()),
             "-B",
             "-m",
-            "cli.studio_data",
+            "cli.market_data",
             "--snapshot-id",
             snapshot_id,
             "--end",
-            end,
+            str(window.end),
             "--start",
-            start.isoformat(),
+            history_start.isoformat(),
         ),
         cwd=PROJECT_ROOT.resolve(),
         termination_grace_seconds=10,
@@ -342,5 +335,5 @@ async def refresh(*, idempotency_key: str):
         "studio.data_refresh",
         spec,
         idempotency_key=idempotency_key,
-        request_hash=_request_hash({"snapshot_id": snapshot_id, "end": end}),
+        request_hash=_request_hash({"snapshot_id": snapshot_id, "start": start, "end": end}),
     )

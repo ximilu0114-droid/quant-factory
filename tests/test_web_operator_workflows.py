@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from pydantic import ValidationError
 
 import src.research_protocol.paths as protocol_paths
 from src.data_access import DateWindow
+from src.data_layer import universe
 from src.locked_evaluator import LockedEvaluationRequest
 from src.productization import (
     ApprovalRole,
@@ -136,7 +138,17 @@ def test_protocol_web_service_saves_seals_and_revises_immutably(
     assert len(list((root / draft.name).glob("*.yaml"))) == 2
 
 
-def test_snapshot_plan_is_explicit_and_performs_no_network_or_publication() -> None:
+def test_snapshot_plan_is_explicit_and_performs_no_network_or_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A clean checkout has no owner's local stock pools; supply the test's own inputs.
+    pool_root = tmp_path / "universe"
+    pool_root.mkdir()
+    (pool_root / "test.csv").write_text("ts_code\n000001.SZ\n600000.SH\n", encoding="utf-8")
+    (pool_root / "pools.json").write_text(
+        json.dumps({"pools": {"default": {"file": "test.csv"}}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(universe, "UNIVERSE_DIR", pool_root)
     payload = DataSnapshotRequest.model_validate(
         {
             "snapshot_id": "web-plan-only",
@@ -155,7 +167,7 @@ def test_snapshot_plan_is_explicit_and_performs_no_network_or_publication() -> N
     assert result["status"] == "PLAN_READY"
     assert result["network_started"] is False
     assert result["snapshot_created"] is False
-    assert result["request_count"] == 11
+    assert result["request_count"] == 3  # One calendar request plus one per stock.
     assert result["protocol_binding"]["sealed"] is False
 
     with pytest.raises(ValidationError, match="必须同时提供"):

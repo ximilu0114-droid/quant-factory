@@ -666,12 +666,17 @@ class DailyBacktestRunner:
         )
         self.strict_target_validation = strict_target_validation
         self.max_stale_mark_sessions = max_stale_mark_sessions
+        from src.data_layer.market_universe import PointInTimeMarketUniverse
+
         if point_in_time_universe is not None and not isinstance(
             point_in_time_universe,
-            PointInTimeIndexUniverse,
+            (PointInTimeIndexUniverse, PointInTimeMarketUniverse),
         ):
-            raise TypeError("point_in_time_universe 必须是 PointInTimeIndexUniverse")
+            raise TypeError("point_in_time_universe 必须是已验证的历史指数或全市场股票池")
         self.point_in_time_universe = point_in_time_universe
+        self._requires_execution_membership = isinstance(
+            point_in_time_universe, PointInTimeMarketUniverse
+        )
         if corporate_action_mode not in (
             "factor_receivable",
             "factor_cash",
@@ -1149,6 +1154,15 @@ class DailyBacktestRunner:
         execution_day_outside_universe = (
             execution_universe is not None and order.code not in execution_universe.members
         )
+        if self._requires_execution_membership and execution_day_outside_universe:
+            self._append_order_result(
+                order,
+                dealt_shares=0,
+                price=np.nan,
+                status="rejected",
+                reason="not_listed_on_execution_day",
+            )
+            return
         quote = self._get_quote_at(order.code, order.execution_date)
         market_state_reason = self._opening_market_state_rejection_reason(quote)
         if market_state_reason is not None:
@@ -1465,6 +1479,10 @@ class DailyBacktestRunner:
         universe = self._universe_snapshot(order.submitted_date)
         if universe is not None and order.code not in universe.members:
             return 0, 0.0
+        if self._requires_execution_membership:
+            execution_universe = self._universe_snapshot(order.execution_date)
+            if order.code not in execution_universe.members:
+                return 0, 0.0
         quote = self._get_quote_at(order.code, order.execution_date)
         open_price = quote.get("$open", np.nan)
         if (
@@ -2913,7 +2931,9 @@ class DailyBacktestRunner:
         diagnostics.update(
             {
                 "execution_membership_rule": (
-                    "opening buy eligibility uses latest index_weight.trade_date "
+                    "listing lifecycle required on signal and execution dates"
+                    if self._requires_execution_membership
+                    else "opening buy eligibility uses latest index_weight.trade_date "
                     "<= order submitted/signal date"
                 ),
                 "outside_universe_buy_rejections": sum(

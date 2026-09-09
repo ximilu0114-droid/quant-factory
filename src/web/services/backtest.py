@@ -69,8 +69,19 @@ def resolve_run_universe(
     pool_name: str | None = None,
     pool_csv: str | None = None,
     index_universe: str | None = None,
+    all_market: bool = False,
 ) -> tuple[list[str], str, PointInTimeIndexUniverse | None]:
     """Resolve either a static pool or a point-in-time index membership schedule."""
+    if all_market:
+        from src.data_layer.market_universe import load_point_in_time_market_universe
+
+        if any(value is not None for value in (pool, pool_name, pool_csv, index_universe)):
+            raise ValueError("全市场不能与外部股票池同时设置")
+        schedule = load_point_in_time_market_universe(data_session)
+        codes = sorted(schedule.members_between(start, end))
+        if not codes:
+            raise ValueError("所选时段没有上市股票")
+        return codes, "point_in_time_all_a_share", schedule
     if index_universe and any(value is not None for value in (pool, pool_name, pool_csv)):
         raise ValueError("index_universe 不能与静态股票池同时设置")
     if index_universe:
@@ -118,6 +129,7 @@ async def _run_strategy_backtest(
     strategy_params: dict[str, Any] | None = None,
     strategy_artifact_hash: str | None = None,
     prepared_corporate_actions=None,
+    history_start_time: str | None = None,
 ) -> dict:
     """Run and persist one generated strategy through the shared daily kernel."""
     session = require_dev_data_session(data_session, operation="strategy backtest")
@@ -140,7 +152,7 @@ async def _run_strategy_backtest(
 
         pool = get_default_universe()
 
-    history_start = (
+    history_start = history_start_time or (
         __import__("pandas").Timestamp(start) - __import__("pandas").Timedelta(days=120)
     ).strftime("%Y-%m-%d")
     ex = FileFeatureExchange(

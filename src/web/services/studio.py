@@ -33,7 +33,7 @@ from src.utils.paths import (
 from src.utils.redaction import redact_secrets
 from src.web import jobs
 from src.web.runtime_config import data_audit_ledger_path
-from src.web.services import backtest, settings, studio_activity
+from src.web.services import backtest, settings, studio_activity, studio_library
 from src.web.services.optimize import _load_generated_artifact
 
 SCHEMA = "quantfactory.studio.v1"
@@ -67,7 +67,7 @@ def _prepare_actions(session, scenario):
     result = prepare_dev_corporate_actions(
         session,
         window=DateWindow(scenario["start"], scenario["end"]),
-        index_code="000300.SH",
+        index_code=scenario.get("index_universe", "000300.SH"),
         cash_policy="DEV_PROVIDER_REPORTED_NET",
         reviewed_references=references,
         reviewed_corrections=corrections,
@@ -90,7 +90,7 @@ def _snapshot_metadata(path: Path, identity: tuple) -> dict:
     }
 
 
-def _scenario() -> dict:
+def _scenario(start: str | None = None, end: str | None = None) -> dict:
     """Discover an original publication ledger; actual opening rechecks all bytes."""
     ledgers = [data_audit_ledger_path(), *sorted(LOGS_DIR.glob("data_access*.sqlite3"))]
     available = []
@@ -111,32 +111,32 @@ def _scenario() -> dict:
         except (OSError, ValueError, RuntimeError):
             continue
     profile = _profile()
-    if profile.get("start") and profile.get("end"):
-        required_start = (date.fromisoformat(profile["start"]) - timedelta(days=365)).isoformat()
-        available = [
-            (item, ledger)
-            for item, ledger in available
-            if item["coverage"]["start"] <= required_start
-            and item["coverage"]["end"] >= profile["end"]
-        ]
+    # Names are discovery hints only. The sealed lifecycle and complete market
+    # request coverage are reverified before strategy execution.
+    available = [
+        (item, ledger)
+        for item, ledger in available
+        if item["snapshot_id"].startswith("studio-market-")
+        or item["snapshot_id"] == profile.get("all_market_snapshot")
+    ]
+    requested = DateWindow(start or "2024-01-01", end or "2026-01-31")
+    required_start = (requested.start - timedelta(days=365)).isoformat()
+    available = [
+        (item, ledger)
+        for item, ledger in available
+        if item["coverage"]["start"] <= required_start
+        and item["coverage"]["end"] >= str(requested.end)
+    ]
     if not available:
-        raise ValueError("暂时没有可用历史行情，请稍后重试。")
+        raise ValueError(
+            "所选日期的全市场数据尚未准备完成，请在“数据”页查看整理进度；不会用沪深300子集替代全市场。"
+        )
     # Prefer the greatest market coverage, independently of any strategy returns.
     available.sort(
         key=lambda pair: (pair[0]["coverage"]["end"], pair[0]["created_at"]), reverse=True
     )
     item, ledger = available[0]
-    coverage_start = date.fromisoformat(item["coverage"]["start"])
-    end = date.fromisoformat(item["coverage"]["end"])
-    start = max(coverage_start + timedelta(days=365), end - timedelta(days=730))
-    if profile.get("start") and profile.get("end"):
-        start, end = date.fromisoformat(profile["start"]), date.fromisoformat(profile["end"])
-        if start - timedelta(days=365) < coverage_start or end > date.fromisoformat(
-            item["coverage"]["end"]
-        ):
-            raise ValueError("已核对的回测时段缺少完整行情，请更新数据。")
-    if (end - start).days < 120:
-        raise ValueError("可用历史行情太短，暂时无法完成回测和优化。")
+    start, end = requested.start, requested.end
     train_end = start + timedelta(days=int((end - start).days * 0.75))
     return {
         "data_snapshot": item["snapshot_id"],
@@ -147,7 +147,9 @@ def _scenario() -> dict:
         "train_end": train_end.isoformat(),
         "validation_start": (train_end + timedelta(days=1)).isoformat(),
         "cash": 1_000_000.0,
-        "index_universe": "000300.SH",
+        "index_universe": None,
+        "universe_mode": "all_a_share",
+        "coverage": item["coverage"],
         "execution_contract_hash": CORE_EXECUTION_CONTRACT.contract_hash,
         "notice_reference_sources": profile.get("notice_reference_sources", []),
         "notice_correction_directories": profile.get("notice_correction_directories", []),
@@ -167,21 +169,34 @@ def _backend() -> str:
 
 def _validation_exposed(scenario: dict) -> bool:
     """Changing the source job must not reopen already displayed development scores."""
-    fields = ("manifest_hash", "start", "end", "train_end", "validation_start")
+    wanted_start, wanted_end = scenario["validation_start"], scenario["end"]
     for item in jobs.list_jobs():
         if item["name"] != "studio" or item["status"] != "done":
             continue
         history = jobs.get_job_history(item["job_id"])
         result = (history or {}).get("job", {}).get("result", {})
-        if result.get("validation") is not None and all(
-            result.get("scenario", {}).get(key) == scenario.get(key) for key in fields
-        ):
-            return True
+        previous = result.get("scenario", {})
+        replays = [result.get("validation"), result.get("backtest")]
+        replays += [row.get("backtest") for row in result.get("rounds", [])]
+        for replay in replays:
+            if not replay:
+                continue
+            metrics = replay.get("metrics", {})
+            first = str(metrics.get("start_date") or previous.get("start", ""))[:10]
+            last = str(metrics.get("end_date") or previous.get("end", ""))[:10]
+            if first and last and first <= wanted_end and last >= wanted_start:
+                return True
     return False
 
 
 def prepare(
-    idea: str, rounds: int, source_job_id: str | None, optimization_mode: str = "auto"
+    idea: str,
+    rounds: int,
+    source_job_id: str | None,
+    optimization_mode: str = "auto",
+    strategy_name: str = "",
+    start: str | None = None,
+    end: str | None = None,
 ) -> dict:
     """Freeze server-selected inputs before registering the durable job."""
     source = None
@@ -191,9 +206,17 @@ def prepare(
         source = record.get("result", {})
         if record.get("status") != "done" or source.get("schema_version") != SCHEMA:
             raise ValueError("请先完成一次策略回测，再开始优化。")
-        if rounds < 1:
-            raise ValueError("请选择至少 1 轮优化。")
-    scenario = dict(source["scenario"]) if source else _scenario()
+    if start is not None or end is not None:
+        scenario = _scenario(start, end)
+    elif source:
+        scenario = _scenario(source["scenario"]["start"], source["scenario"]["end"])
+    else:
+        scenario = _scenario()
+    if (
+        rounds
+        and (date.fromisoformat(scenario["end"]) - date.fromisoformat(scenario["start"])).days < 120
+    ):
+        raise ValueError("优化至少需要120个日历日；较短时段请使用单独回测。")
     if scenario["execution_contract_hash"] != CORE_EXECUTION_CONTRACT.contract_hash:
         raise ValueError("回测设置已经更新，请重新生成策略。")
     return {
@@ -202,7 +225,14 @@ def prepare(
         "source_job_id": source_job_id,
         "source_artifact_hash": source["artifact_hash"] if source else None,
         "scenario": scenario,
-        "backend": _backend(),
+        "backend": "NO_GENERATION" if source and rounds == 0 else _backend(),
+        "replay_full_period": rounds == 0,
+        "strategy_name": (
+            (source.get("strategy_name") or source["idea"][:28])
+            if source
+            else strategy_name.strip() or idea.strip()[:28] or "AI 自动策略"
+        ),
+        "strategy_id": studio_library.identity(source) if source else None,
         "optimization_mode": optimization_mode,
         "validation_disabled": bool(source and source.get("optimization_completed"))
         or _validation_exposed(scenario),
@@ -216,11 +246,21 @@ async def options() -> dict:
             "ready": True,
             "backend": backend,
             "period": f"{scenario['start']} — {scenario['end']}",
-            "universe": "沪深 300 历史成分",
+            "universe": "全市场 A 股（沪、深、北；按历史上市/退市日期）",
+            "start": scenario["start"],
+            "end": scenario["end"],
+            "data_ready": True,
             "message": "历史行情已就绪",
         }
     except Exception:  # noqa: BLE001 - do not surface infrastructure paths in the simple UI
-        return {"ready": False, "message": "运行前会自动检查行情和 AI 连接。"}
+        return {
+            "ready": False,
+            "data_ready": False,
+            "start": "2024-01-01",
+            "end": "2026-01-31",
+            "universe": "全市场 A 股（沪、深、北；按历史上市/退市日期）",
+            "message": "全市场数据准备中；可以先查看已有策略代码和报告，在数据页查看整理进度。",
+        }
 
 
 def prepare_validation_retry(source_job_id: str) -> dict:
@@ -244,6 +284,8 @@ def prepare_validation_retry(source_job_id: str) -> dict:
         "source_artifact_hash": frozen["artifact_hash"],
         "backend": "NO_GENERATION",
         "frozen_result": frozen,
+        "strategy_id": studio_library.identity(frozen),
+        "strategy_name": frozen.get("strategy_name") or frozen["idea"][:28],
     }
 
 
@@ -271,7 +313,8 @@ async def check_data(job: jobs.Job) -> dict:
         data_session=session,
         start=scenario["start"],
         end=scenario["end"],
-        index_universe="000300.SH",
+        index_universe=scenario["index_universe"],
+        all_market=scenario.get("universe_mode") == "all_a_share",
     )
     await asyncio.to_thread(_prepare_actions, session, scenario)
     return {"message": "历史行情检查完成，可以开始生成和回测。", "research_ready": False}
@@ -351,6 +394,7 @@ async def run(job: jobs.Job, *, plan: dict) -> dict:
             start=scenario["start"],
             end=scenario["end"],
             index_universe=scenario["index_universe"],
+            all_market=scenario.get("universe_mode") == "all_a_share",
         )
         result = await backtest._run_strategy_backtest(
             instantiate_strategy_artifact(artifact),
@@ -366,6 +410,9 @@ async def run(job: jobs.Job, *, plan: dict) -> dict:
             strategy_artifact_hash=artifact.artifact_hash,
             strategy_params={"artifact_hash": artifact.artifact_hash},
             prepared_corporate_actions=prepared_actions,
+            history_start_time=(
+                date.fromisoformat(scenario["start"]) - timedelta(days=365)
+            ).isoformat(),
         )
         if result.get("error"):
             raise ValueError(result["error"])
@@ -446,7 +493,11 @@ async def run(job: jobs.Job, *, plan: dict) -> dict:
                     else f"第 {number}/{plan['rounds']} 轮：回测并比较"
                 ),
             )
-            training = await replay(artifact, scenario["start"], scenario["train_end"])
+            training = await replay(
+                artifact,
+                scenario["start"],
+                scenario["end"] if plan.get("replay_full_period") else scenario["train_end"],
+            )
             score = float(training["metrics"]["total_return"])
             if not math.isfinite(score):
                 raise ValueError("回测收益无效")
@@ -538,6 +589,8 @@ async def run(job: jobs.Job, *, plan: dict) -> dict:
     return {
         "schema_version": SCHEMA,
         "idea": plan["idea"],
+        "strategy_name": plan.get("strategy_name") or plan["idea"][:28],
+        "strategy_id": plan.get("strategy_id") or job.job_id,
         "scenario": scenario,
         "artifact_hash": best["artifact_hash"],
         "backtest": best["backtest"],
@@ -545,6 +598,7 @@ async def run(job: jobs.Job, *, plan: dict) -> dict:
         "validation": validation,
         "validation_error": validation_error,
         "optimization_completed": bool(plan["rounds"]),
+        "replay_full_period": bool(plan.get("replay_full_period")),
         "optimization_mode": plan.get("optimization_mode", "auto"),
         "source_job_id": plan.get("source_job_id"),
         "validation_disabled": bool(plan.get("validation_disabled")),

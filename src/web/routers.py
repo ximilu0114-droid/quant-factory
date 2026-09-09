@@ -59,7 +59,10 @@ from src.web.contracts import (
     ProtocolSealRequest,
     RuntimeSettingsUpdateRequest,
     SignedLifecycleImportRequest,
+    StudioPeriodRequest,
+    StudioRenameRequest,
     StudioRequest,
+    StudioStopRequest,
     StudioValidationRetryRequest,
 )
 from src.web.job_registry import PersistentJobError
@@ -94,6 +97,7 @@ from src.web.services import (
     strategies as strategies_svc,
 )
 from src.web.services import studio as studio_svc
+from src.web.services import studio_library, studio_process, studio_reports
 from src.web.services import (
     universe as universe_svc,
 )
@@ -110,6 +114,39 @@ def register_routers(app: FastAPI) -> None:
     """注册全部业务路由到 app。"""
 
     # ============= Dashboard =============
+
+    @app.get("/api/studio/strategies")
+    async def api_studio_strategies() -> dict:
+        return {"strategies": await asyncio.to_thread(studio_library.public_groups)}
+
+    @app.get("/api/studio/code/{job_id}")
+    async def api_studio_code(job_id: str, artifact_hash: str | None = None) -> dict:
+        try:
+            return await asyncio.to_thread(studio_library.strategy_code, job_id, artifact_hash)
+        except (ValueError, OSError, TypeError) as exc:
+            raise HTTPException(404, "策略代码不存在、校验失败或版本不属于此记录") from exc
+
+    @app.post("/api/studio/strategies/rename")
+    async def api_studio_rename(payload: StudioRenameRequest) -> dict:
+        try:
+            await asyncio.to_thread(studio_library.rename, payload.strategy_id, payload.name)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"ok": True}
+
+    @app.get("/api/studio/reports/{strategy_id}/{report_id}")
+    async def api_studio_report(strategy_id: str, report_id: str) -> dict:
+        try:
+            return await asyncio.to_thread(studio_reports.detail, strategy_id, report_id)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(404, "报告不可用或不在最近三次记录内") from exc
+
+    @app.post("/api/studio/jobs/{job_id}/stop")
+    async def api_studio_stop(job_id: str, payload: StudioStopRequest) -> dict:
+        try:
+            return {"ok": await studio_process.stop(job_id, payload.mode)}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/studio/options")
     async def api_studio_options() -> dict:
@@ -142,22 +179,34 @@ def register_routers(app: FastAPI) -> None:
             plan = studio_svc.prepare_validation_retry(payload.source_job_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        job = await _run_persistent_job(
-            "studio", plan, idempotency_key, lambda job: studio_svc.run(job, plan=plan)
-        )
+        job = await studio_process.submit(plan, idempotency_key)
         return {"job_id": job.job_id, "name": job.name}
 
     @app.post("/api/studio/data/refresh")
     async def api_studio_data_refresh(
         idempotency_key: str = Header(alias="Idempotency-Key"),
+        payload: StudioPeriodRequest | None = None,
     ) -> dict:
         try:
-            job = await data_admin_svc.refresh(idempotency_key=idempotency_key)
+            job = await data_admin_svc.refresh(
+                idempotency_key=idempotency_key,
+                start=(payload.start if payload else None) or "2024-01-01",
+                end=(payload.end if payload else None) or "2026-01-31",
+            )
             return {"job_id": job.job_id, "name": job.name}
         except (ValueError, RuntimeError) as exc:
             from src.utils.redaction import redact_secrets
 
             raise HTTPException(422, redact_secrets(exc)) from None
+
+    @app.get("/api/studio/data/status")
+    async def api_studio_data_status() -> dict:
+        from src.data_layer.market_ingest import latest_status
+
+        status = await asyncio.to_thread(latest_status)
+        records = [item for item in jobs.list_jobs() if item["name"] == "studio.data_refresh"]
+        latest = max(records, key=lambda item: item["submitted_at"]) if records else None
+        return {"data": status, "job": latest}
 
     @app.post("/api/studio/run")
     async def api_studio_run(
@@ -170,9 +219,7 @@ def register_routers(app: FastAPI) -> None:
             from src.utils.redaction import redact_secrets
 
             raise HTTPException(422, redact_secrets(exc)) from None
-        job = await _run_persistent_job(
-            "studio", plan, idempotency_key, lambda job: studio_svc.run(job, plan=plan)
-        )
+        job = await studio_process.submit(plan, idempotency_key)
         return {"job_id": job.job_id, "name": job.name}
 
     @app.get("/api/dashboard")

@@ -65,6 +65,8 @@ exclude = ["tests", "tests.*"]
     "static/*.css",
     "static/*.html",
     "static/*.js",
+    "static/vendor/*.js",
+    "static/vendor/*LICENSE*",
     "static/vendor/phosphor/LICENSE",
     "static/vendor/phosphor/regular/*.css",
     "static/vendor/phosphor/regular/*.woff2",

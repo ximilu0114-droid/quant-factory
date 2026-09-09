@@ -56,6 +56,7 @@ _LOCAL_MUTATION_ROUTES = frozenset(
         ("POST", "/api/studio/retry-validation"),
         ("POST", "/api/studio/data/check"),
         ("POST", "/api/studio/data/refresh"),
+        ("POST", "/api/studio/strategies/rename"),
         ("POST", "/api/backtest"),
         ("POST", "/api/optimize/artifact-family"),
         ("POST", "/api/anti-overfit/m7"),
@@ -79,6 +80,7 @@ _PROTOCOL_MUTATION_PATH_RE = re.compile(
 )
 _EXPORT_APPROVAL_PATH_RE = re.compile(r"^/api/exports/[0-9a-f]{64}/approval-request$")
 _JOB_CANCEL_PATH_RE = re.compile(r"^/api/jobs/[0-9a-f]{64}/cancel$")
+_STUDIO_STOP_PATH_RE = re.compile(r"^/api/studio/jobs/[0-9a-f]{64}/stop$")
 _REPORT_TRASH_PATH_RE = re.compile(r"^/api/reports/.+$")
 _LOCAL_WEB_ORIGINS = frozenset({"http://127.0.0.1:8000", "http://localhost:8000"})
 _WEB_MUTATION_BLOCKED_REASON = (
@@ -110,7 +112,10 @@ def _is_allowed_demo_mutation(method: str, path: str) -> bool:
     if normalized_method == "POST" and _EXPORT_APPROVAL_PATH_RE.fullmatch(path):
         return True
     if normalized_method == "POST":
-        return _JOB_CANCEL_PATH_RE.fullmatch(path) is not None
+        return (
+            _JOB_CANCEL_PATH_RE.fullmatch(path) is not None
+            or _STUDIO_STOP_PATH_RE.fullmatch(path) is not None
+        )
     return normalized_method == "DELETE" and _REPORT_TRASH_PATH_RE.fullmatch(path) is not None
 
 
@@ -124,7 +129,9 @@ async def lifespan(app: FastAPI):
     if recovered:
         logger.warning(f"Web 启动恢复了 {len(recovered)} 个失联作业为 interrupted")
     logger.info("QuantFactory Web 启动")
-    from src.web.services import daily
+    from src.web.services import daily, studio_library
+
+    await asyncio.to_thread(studio_library.prune_details)
 
     daily_task = asyncio.create_task(daily.scheduler())
     try:

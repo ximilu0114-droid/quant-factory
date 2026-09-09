@@ -270,6 +270,7 @@ def test_stop_prevents_next_generation_and_validation(pipeline):
 def test_completed_optimization_continues_without_observed_validation(pipeline, monkeypatch):
     plan, prompts, calls = pipeline
     source = asyncio.run(studio.run(jobs.Job(job_id="a" * 64, name="studio"), plan=plan))
+    monkeypatch.setattr(studio, "_scenario", lambda start, end: dict(source["scenario"]))
     monkeypatch.setattr(studio, "_backend", lambda: "mock")
     monkeypatch.setattr(
         jobs,
@@ -324,7 +325,8 @@ def test_old_source_cannot_reopen_same_displayed_validation(pipeline, monkeypatc
         },
     )
     assert studio._validation_exposed(plan["scenario"])
-    assert not studio._validation_exposed({**plan["scenario"], "manifest_hash": "f" * 64})
+    # Re-downloading the same dates cannot make observed market outcomes unseen.
+    assert studio._validation_exposed({**plan["scenario"], "manifest_hash": "f" * 64})
 
 
 def test_analysis_failure_consumes_round_without_generating_revision(pipeline, monkeypatch):

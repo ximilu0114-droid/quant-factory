@@ -7,7 +7,7 @@ import re
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from src.backtest.core_contract import CORE_EXECUTION_CONTRACT
 
@@ -372,10 +372,29 @@ class DemoGenerateRequest(DemoRunContext):
     auto_backtest: bool = True
 
 
-class StudioRequest(_StrictModel):
+class StudioPeriodRequest(_StrictModel):
+    """Inclusive owner-selected calendar dates."""
+
+    start: str | None = None
+    end: str | None = None
+
+    @model_validator(mode="after")
+    def validate_period(self) -> StudioPeriodRequest:
+        if (self.start is None) != (self.end is None):
+            raise ValueError("请同时选择回测开始和结束日期")
+        if self.start is not None:
+            from src.data_access import DateWindow
+
+            window = DateWindow(self.start, self.end)
+            self.start, self.end = str(window.start), str(window.end)
+        return self
+
+
+class StudioRequest(StudioPeriodRequest):
     """Simple owner input; execution and data policy are resolved on the server."""
 
     idea: str = Field(default="", max_length=4000)
+    strategy_name: str = Field(default="", max_length=80)
     rounds: int = Field(default=0, ge=0, le=50, strict=True)
     source_job_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     optimization_mode: Literal["auto", "parameters", "logic"] = "auto"
@@ -383,6 +402,22 @@ class StudioRequest(_StrictModel):
 
 class StudioValidationRetryRequest(_StrictModel):
     source_job_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class StudioStopRequest(_StrictModel):
+    mode: Literal["kill", "finish_step"]
+
+
+class StudioRenameRequest(_StrictModel):
+    strategy_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    name: str = Field(min_length=1, max_length=80)
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, value):
+        if not value.strip():
+            raise ValueError("策略名称不能为空")
+        return value.strip()
 
 
 OptimizationMetric = Literal[

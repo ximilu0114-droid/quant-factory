@@ -98,7 +98,7 @@ def prepare_dev_corporate_actions(
     data_session: DevDataSession,
     *,
     window: DateWindow,
-    index_code: str,
+    index_code: str | None,
     cash_policy: str,
     reviewed_references: tuple[ReviewedCorporateReference, ...] = (),
     reviewed_corrections: tuple[ReviewedCorporateCorrection, ...] = (),
@@ -147,10 +147,17 @@ def prepare_dev_corporate_actions(
     ledger = load_dividend_event_ledger(data_session)
     identity = data_session.to_manifest_dict()
     ledger.assert_same_data_identity(identity)
-    universe = load_point_in_time_index_universe(data_session, index_code)
+    if index_code is None:
+        from src.data_layer.market_universe import load_point_in_time_market_universe
+
+        universe = load_point_in_time_market_universe(data_session)
+    else:
+        universe = load_point_in_time_index_universe(data_session, index_code)
     codes = tuple(sorted(universe.members_between(str(window.start), str(window.end))))
     if not set(codes) <= set(ledger.requested_securities):
-        raise CorporateActionReadinessError("指数窗口证券集缺少 dividend 请求")
+        raise CorporateActionReadinessError(
+            "股票池窗口证券集缺少 dividend 请求，当前数据未覆盖全部股票"
+        )
     calendar_shards = data_session.read_sealed_raw_parquet_table("trade_cal")
     sessions = validate_sealed_trade_calendar_shards(calendar_shards, window=data_session.window)
     previous = dict(zip(sessions[1:], sessions[:-1], strict=True))

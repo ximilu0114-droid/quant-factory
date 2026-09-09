@@ -32,3 +32,26 @@
 #studio-source, #studio-mode { padding: 10px; color: inherit; background: #09141f; border: 1px solid #293746; border-radius: 6px; max-width: 100%; }
 #studio-source { width: 100%; }
 #studio-go-optimize { padding: 12px 22px; }
+#studio-name { display: block; width: 100%; box-sizing: border-box; margin: 0 0 22px; padding: 12px; color: inherit; background: #09141f; border: 1px solid #293746; border-radius: 8px; font: inherit; }
+#studio-stop-dialog { max-width: 600px; color: #dce7ed; background: #101c27; border: 1px solid #466675; border-radius: 16px; padding: 26px; }
+#studio-stop-dialog::backdrop { background: #000a; }
+#studio-stop-kill { background: #943c48; color: white; }
+.report-shell { max-width: 1200px; }
+.report-stat-grid { display: grid; grid-template-columns: repeat(5,1fr); gap: 12px; margin: 24px 0; }
+.report-stat-grid > div { padding: 16px; border: 1px solid #293746; border-radius: 8px; }
+.report-stat-grid span { display: block; color: #96a4b5; font-size: 12px; margin-bottom: 10px; }
+.report-stat-grid strong { font-size: 21px; }
+.report-chart { height: 430px; margin: 20px 0; border: 1px solid #293746; border-radius: 10px; overflow: hidden; }
+.report-drawdown { height: 245px; }
+.report-name-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 22px; }
+.report-name-row input { padding: 10px; color: inherit; background: #09141f; border: 1px solid #293746; border-radius: 6px; }
+.report-table-wrap { overflow: auto; max-height: 360px; }
+.report-table { width: 100%; border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+.report-table th, .report-table td { text-align: right; padding: 10px; border-bottom: 1px solid #253443; }
+@media(max-width: 760px) { .report-stat-grid { grid-template-columns: repeat(3,1fr); } }
+@media(max-width: 450px) { .report-stat-grid { grid-template-columns: repeat(2,1fr); } }
+
+#strategy-code-dialog { width:min(1000px,92vw); max-height:90vh; color:var(--text,#e5edf4); background:#101b28; border:1px solid #425266; border-radius:14px; padding:24px; }
+#strategy-code-content { max-height:55vh; overflow:auto; background:#08121e; padding:18px; font:13px/1.65 ui-monospace,monospace; white-space:pre; border-radius:8px; }
+#strategy-code-dialog::backdrop {background:#0009;}
+.studio-composer input[type=date] {color-scheme:dark; padding:8px;}
