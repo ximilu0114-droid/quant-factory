@@ -1948,11 +1948,11 @@ class DailyBacktestRunner:
         if self._strategy_history is None:
             history = self._get_history().copy()
             if self.use_adjusted_signal_prices:
-                for field in ("open", "high", "low", "close", "pre_close"):
-                    adjusted = f"$adj_{field}"
-                    raw = f"${field}"
+                for price_field in ("open", "high", "low", "close", "pre_close"):
+                    adjusted = f"$adj_{price_field}"
+                    raw = f"${price_field}"
                     if adjusted in history.columns and raw in history.columns:
-                        history[f"$raw_{field}"] = history[raw]
+                        history[f"$raw_{price_field}"] = history[raw]
                         history[raw] = history[adjusted]
             self._strategy_history = history
         return self._strategy_history
